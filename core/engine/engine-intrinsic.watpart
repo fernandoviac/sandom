@@ -108,6 +108,7 @@
     ;; to compute the BUDGET (this node's own resolved height) and call it.
     (local $isFlexColumn i32) (local $colWrapBudget f32) (local $heightTagI i32)
     (local $pt f32) (local $pb f32) (local $bt f32) (local $bb f32) (local $edgesY f32)
+    (local $ownHeightDef i32) (local $ownHeight f32) (local $ratioW f32)
     ;; design/inline-layout.md: IFC-root segment scan (see its own branch).
     (local $iMapBase i32) (local $iGlyphCount i32) (local $ii i32)
     (local $savedInlineEdgeBasis f32)
@@ -189,6 +190,18 @@
     (local.set $bt (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_TOP))))
     (local.set $bb (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_BOTTOM))))
     (local.set $edgesY (f32.add (f32.add (local.get $pt) (local.get $pb)) (f32.add (local.get $bt) (local.get $bb))))
+    ;; This box's content height where it is definite without a containing
+    ;; block: a child's percentage height resolves against it, and so does
+    ;; a child's inline size through its aspect ratio ($intrinsicRatioWidth).
+    (local.set $ownHeightDef (call $lengthPairIsDefinite (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG)))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT))) (i32.const 0)))
+    (if (local.get $ownHeightDef)
+      (then
+        (local.set $ownHeight (call $resolveLengthPair (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT))) (f32.const 0)))
+        (if (i32.eq (local.get $boxSizing) (i32.const 1))
+          (then (local.set $ownHeight (call $fmax (f32.sub (local.get $ownHeight) (local.get $edgesY)) (f32.const 0)))))))
     (local.set $contentMaxLayout (f32.const -1))
     (local.set $isMulticolumn (call $isMulticolumnContainer (local.get $nodePtr)
       (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY)))))
@@ -351,6 +364,9 @@
                 (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MIN)))))
               (local.set $childMax (call $luToPx (i32.load (i32.add
                 (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MAX)))))
+              (call $intrinsicRatioContribution (local.get $childPtr) (local.get $ownHeightDef) (local.get $ownHeight)
+                (local.get $childMin) (local.get $childMax))
+              (local.set $childMax) (local.set $childMin)
               ;; Add the child's horizontal (main-axis) margins (auto → 0 here).
               (local.set $childMargins (f32.add
                 (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_LEFT))
@@ -378,9 +394,12 @@
                   ;; flex base (border-box). mainSize=0: percentage flex-basis is
                   ;; indefinite during intrinsic sizing → contributes 0 (same as
                   ;; percent width). isRow=1.
+                  ;; The container's cross size is indefinite here: a percentage
+                  ;; height gives no ratio base ($flexBaseMain).
                   (local.set $cBase (call $flexBaseMain (local.get $childIdx) (local.get $childPtr)
                     (i32.const 1) (local.get $cBasisTag) (f32.const 0) (local.get $cEdgesMain)
-                    (f32.const -1)))   ;; measuredMain: column-only, n/a on this row path
+                    (f32.const -1)   ;; measuredMain: column-only, n/a on this row path
+                    (i32.const 0) (f32.const 0) (call $intrinsicVerticalEdges (local.get $childPtr))))
                   ;; hypothetical = base clamped to used min/max main.
                   (local.set $cHyp (local.get $cBase))
                   (local.set $w (call $flexMaxMain (local.get $childPtr) (i32.const 1) (local.get $cEdgesMain)))
@@ -388,7 +407,7 @@
                     (then (local.set $cHyp (local.get $w))))
                   (local.set $w (call $flexMinMain (local.get $childIdx) (local.get $childPtr)
                     (i32.const 1) (local.get $cEdgesMain) (local.get $cBase)
-                    (f32.const -1)))
+                    (f32.const -1) (i32.const 0) (f32.const 0) (call $intrinsicVerticalEdges (local.get $childPtr))))
                   (if (f32.lt (local.get $cHyp) (local.get $w)) (then (local.set $cHyp (local.get $w))))
                   ;; used flex-basis indefinite? basis auto AND width auto → yes;
                   ;; basis percent → yes (no definite container); else no.
@@ -423,6 +442,9 @@
                   ;; child's contribution honors its own fixed min/max-width.
                   (local.set $childMin (call $intrinsicContributionPx (local.get $childIdx) (global.get $INTRINSIC_MIN)))
                   (local.set $childMax (call $intrinsicContributionPx (local.get $childIdx) (global.get $INTRINSIC_MAX)))
+                  (call $intrinsicRatioContribution (local.get $childPtr) (local.get $ownHeightDef) (local.get $ownHeight)
+                    (local.get $childMin) (local.get $childMax))
+                  (local.set $childMax) (local.set $childMin)
                   ;;
                   ;; F1 floats (port of Blink BlockLayoutAlgorithm::
                   ;; ComputeMinMaxSizes' float handling): consecutive floats
@@ -1677,7 +1699,7 @@
           ;; text fuzz case ever diverges on it).
           (local.set $cBase (call $flexBaseMain (local.get $childIdx) (local.get $childPtr)
             (i32.const 0) (local.get $cBasisTag) (f32.const 0) (local.get $cEdgesMain)
-            (f32.const -1)))
+            (f32.const -1) (i32.const 0) (f32.const 0) (call $intrinsicHorizontalEdges (local.get $childPtr))))
           (local.set $cMarginMain (f32.add
             (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_TOP))
             (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_BOTTOM))))
@@ -1868,6 +1890,52 @@
       (call $fontMetricPx (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_LINE_GAP))) (local.get $scale))))
     (f32.add (call $fmax (local.get $normal) (f32.mul (f32.const 1.2) (local.get $fontSize)))
       (f32.mul (f32.const 0.75) (local.get $fontSize))))
+
+  ;; The border and padding of a box on each axis as the intrinsic pass
+  ;; reads them: a percentage padding is 0 ($usedFixedLength).
+  (func $intrinsicVerticalEdges (param $nodePtr i32) (result f32)
+    (f32.add
+      (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_TOP)))
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_BOTTOM))))
+      (f32.add (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_TOP))
+        (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_BOTTOM)))))
+  (func $intrinsicHorizontalEdges (param $nodePtr i32) (result f32)
+    (f32.add
+      (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_LEFT)))
+        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_RIGHT))))
+      (f32.add (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_LEFT))
+        (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_RIGHT)))))
+
+  ;; The min- and max-content contributions ($min, $max, border-box) of a
+  ;; child with a preferred aspect ratio, an auto width and a definite
+  ;; preferred height: the inline size its content height gives through
+  ;; the ratio (CSS Sizing 4 §5.1), its height resolved against its
+  ;; parent's content height ($heightDef, $height) as layout resolves it.
+  ;; Replaced content without natural dimensions takes that size alone;
+  ;; another box keeps its min-content size as its automatic minimum (CSS
+  ;; Sizing 4 §5.3). Replaced content with natural dimensions keeps its
+  ;; own contributions ($resolveReplacedSize sizes it), and so do other
+  ;; children.
+  (func $intrinsicRatioContribution (param $childPtr i32) (param $heightDef i32) (param $height f32)
+    (param $min f32) (param $max f32) (result f32 f32)
+    (local $edgesX f32) (local $w f32) (local $defaultObject i32)
+    (local.set $defaultObject (i32.ne (i32.and (i32.load16_u (i32.add (local.get $childPtr) (global.get $NODE_FLAGS)))
+      (global.get $FLAG_DEFAULT_OBJECT_SIZE)) (i32.const 0)))
+    (if (i32.or
+          (i32.or
+            (i32.ne (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_TAG))) (global.get $TAG_AUTO))
+            (i32.eqz (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_ASPECT_RATIO_HAS)))))
+          (i32.and (call $replacedContent (local.get $childPtr)) (i32.eqz (local.get $defaultObject))))
+      (then (return (local.get $min) (local.get $max))))
+    (local.set $edgesX (call $intrinsicHorizontalEdges (local.get $childPtr)))
+    (local.set $w (call $gridRatioInlineSize (local.get $childPtr) (local.get $heightDef) (local.get $height)
+      (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_BOX_SIZING)))
+      (local.get $edgesX) (call $intrinsicVerticalEdges (local.get $childPtr))))
+    (if (f32.lt (local.get $w) (f32.const 0)) (then (return (local.get $min) (local.get $max))))
+    (local.set $w (f32.add (local.get $w) (local.get $edgesX)))
+    (if (local.get $defaultObject) (then (return (local.get $w) (local.get $w))))
+    (local.set $w (call $fmax (local.get $w) (local.get $min)))
+    (local.get $w) (local.get $w))
 
   ;; The box sizing a preferred aspect ratio relates (Blink's
   ;; BoxSizingForAspectRatio): box-sizing for a ratio alone (ASPECT_RATIO_HAS

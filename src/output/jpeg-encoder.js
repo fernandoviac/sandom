@@ -1,6 +1,4 @@
 import { readPackageAsset } from "../package-assets.js";
-import createMozJpegModule from "../../vendor/jsquash-jpeg/mozjpeg_enc.js";
-import { initEmscriptenModule } from "../../vendor/jsquash-jpeg/utils.js";
 import * as jpegContainerBinary from "../wasm/jpeg-container-binary.js";
 import { moduleLayoutConstants } from "../wasm/layout-table.js";
 
@@ -36,19 +34,52 @@ function containerCheck(exports, length) {
 }
 
 let encoderInitialization = null;
+// MozJPEG's encoder (vendor/mozjpeg.wasm, vendor/mozjpeg-wasm), which
+// imports nothing, and its instance; a trap of libjpeg's error discards the
+// instance.
+let encoderModule = null;
 let encoder = null;
 
 export async function initializeJpegEncoder() {
   if (encoderInitialization === null) {
     encoderInitialization = (async () => {
-      const bytes = await readPackageAsset(
-        new URL("../../vendor/jsquash-jpeg/mozjpeg_enc.wasm", import.meta.url),
-      );
-      const module = await WebAssembly.compile(bytes);
-      encoder = await initEmscriptenModule(createMozJpegModule, module);
+      const bytes = await readPackageAsset(new URL("../../vendor/mozjpeg.wasm", import.meta.url));
+      encoderModule = await WebAssembly.compile(bytes);
     })();
   }
   await encoderInitialization;
+}
+
+function encoderExports() {
+  if (encoder === null) {
+    const { exports } = new WebAssembly.Instance(encoderModule, {});
+    exports._initialize();
+    encoder = exports;
+  }
+  return encoder;
+}
+
+// The JPEG of the `width` x `height` RGBA `pixels` at `quality`, with the
+// MozJPEG settings of every encode (mozjpeg_encode takes squoosh's
+// MozJpegOptions in their order).
+function mozjpegEncode(pixels, width, height, quality) {
+  const exports = encoderExports();
+  try {
+    const at = exports.mozjpeg_input(pixels.length);
+    if (at === 0) throw new Error(`JPEG encoder: MozJPEG could not allocate ${pixels.length} bytes of pixels`);
+    new Uint8Array(exports.memory.buffer, at, pixels.length).set(pixels);
+    const length = exports.mozjpeg_encode(width, height, quality, MOZJPEG.BASELINE, MOZJPEG.ARITHMETIC, MOZJPEG.PROGRESSIVE,
+      MOZJPEG.OPTIMIZE_CODING, MOZJPEG.SMOOTHING, MOZJPEG.COLOR_SPACE, MOZJPEG.QUANT_TABLE, MOZJPEG.TRELLIS_MULTIPASS,
+      MOZJPEG.TRELLIS_OPT_ZERO, MOZJPEG.TRELLIS_OPT_TABLE, MOZJPEG.TRELLIS_LOOPS, MOZJPEG.AUTO_SUBSAMPLE,
+      MOZJPEG.CHROMA_SUBSAMPLE, MOZJPEG.SEPARATE_CHROMA_QUALITY, quality);
+    return new Uint8Array(exports.memory.buffer, exports.mozjpeg_output(), length).slice();
+  } catch (error) {
+    encoder = null;
+    if (!(error instanceof WebAssembly.RuntimeError)) throw error;
+    const bytes = new Uint8Array(exports.memory.buffer, exports.mozjpeg_error());
+    const message = new TextDecoder().decode(bytes.subarray(0, bytes.indexOf(0)));
+    throw new Error(`JPEG encoder: MozJPEG failed: ${message || error.message}`, { cause: error });
+  }
 }
 
 export const JPEG_ENCODER_OPTIONS = Object.freeze({
@@ -78,25 +109,8 @@ function encodingRequest(image, options) {
 }
 
 function encodeReady({ image, profile, quality }) {
-  if (encoder === null) throw new Error("JPEG encoder: initializeJpegEncoder() must complete before synchronous encoding");
-  const encoded = encoder.encode(image.pixels, image.width, image.height, {
-    quality,
-    baseline: MOZJPEG.BASELINE === 1,
-    progressive: MOZJPEG.PROGRESSIVE === 1,
-    arithmetic: MOZJPEG.ARITHMETIC === 1,
-    optimize_coding: MOZJPEG.OPTIMIZE_CODING === 1,
-    smoothing: MOZJPEG.SMOOTHING,
-    color_space: MOZJPEG.COLOR_SPACE,
-    quant_table: MOZJPEG.QUANT_TABLE,
-    trellis_multipass: MOZJPEG.TRELLIS_MULTIPASS === 1,
-    trellis_opt_zero: MOZJPEG.TRELLIS_OPT_ZERO === 1,
-    trellis_opt_table: MOZJPEG.TRELLIS_OPT_TABLE === 1,
-    trellis_loops: MOZJPEG.TRELLIS_LOOPS,
-    auto_subsample: MOZJPEG.AUTO_SUBSAMPLE === 1,
-    chroma_subsample: MOZJPEG.CHROMA_SUBSAMPLE,
-    separate_chroma_quality: MOZJPEG.SEPARATE_CHROMA_QUALITY === 1,
-    chroma_quality: quality,
-  });
+  if (encoderModule === null) throw new Error("JPEG encoder: initializeJpegEncoder() must complete before synchronous encoding");
+  const encoded = mozjpegEncode(image.pixels, image.width, image.height, quality);
   return profile === undefined ? encoded : withIccProfile(encoded, profile);
 }
 

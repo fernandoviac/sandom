@@ -35,6 +35,8 @@
 //   evaluates it again, after the call's effects on memory);
 // - control flow is folded (`block`, `loop` and `if` forms, not `end`).
 
+import { parseForms, walk } from "./wat-forms.js";
+
 const SEQUENCE_HEADS = new Set(["block", "loop", "then", "else"]);
 const HEADER_HEADS = new Set(["export", "import", "type", "param", "result", "local"]);
 const VALUE_TYPES = new Set(["i32", "i64", "f32", "f64", "v128"]);
@@ -49,87 +51,6 @@ const PURE_OPERATION = new RegExp(
 );
 
 export const FRAME_STACK_LIMIT = 128;
-
-// ---- Reading WAT ----
-
-function tokenize(source) {
-  const tokens = [];
-  let at = 0;
-  const length = source.length;
-  while (at < length) {
-    const character = source[at];
-    if (character === " " || character === "\t" || character === "\n" || character === "\r") {
-      at += 1;
-    } else if (character === ";" && source[at + 1] === ";") {
-      const end = source.indexOf("\n", at);
-      at = end === -1 ? length : end + 1;
-    } else if (character === "(" && source[at + 1] === ";") {
-      let depth = 0;
-      while (at < length) {
-        if (source[at] === "(" && source[at + 1] === ";") {
-          depth += 1;
-          at += 2;
-        } else if (source[at] === ";" && source[at + 1] === ")") {
-          depth -= 1;
-          at += 2;
-          if (depth === 0) break;
-        } else {
-          at += 1;
-        }
-      }
-    } else if (character === "(" || character === ")") {
-      tokens.push({ text: character, start: at, end: at + 1 });
-      at += 1;
-    } else if (character === '"') {
-      let end = at + 1;
-      while (end < length && source[end] !== '"') end += source[end] === "\\" ? 2 : 1;
-      tokens.push({ text: source.slice(at, end + 1), start: at, end: end + 1 });
-      at = end + 1;
-    } else {
-      let end = at;
-      while (end < length) {
-        const next = source[end];
-        if (
-          next === " " || next === "\t" || next === "\n" || next === "\r" || next === "(" || next === ")" ||
-          (next === ";" && source[end + 1] === ";")
-        ) break;
-        end += 1;
-      }
-      tokens.push({ text: source.slice(at, end), start: at, end });
-      at = end;
-    }
-  }
-  return tokens;
-}
-
-// The forms of a source as trees. A list is { items, start, end, head }, an
-// atom { atom: text, start, end }; `end` is the index after the form.
-function parseForms(source) {
-  const tokens = tokenize(source);
-  const root = { items: [] };
-  const stack = [root];
-  for (const token of tokens) {
-    if (token.text === "(") {
-      stack.push({ items: [], start: token.start, end: 0, head: null });
-    } else if (token.text === ")") {
-      const list = stack.pop();
-      if (stack.length === 0) throw new Error("Unbalanced WAT: a closing parenthesis without an opening one");
-      list.end = token.end;
-      list.head = list.items[0]?.atom ?? null;
-      stack[stack.length - 1].items.push(list);
-    } else {
-      stack[stack.length - 1].items.push({ atom: token.text, start: token.start, end: token.end });
-    }
-  }
-  if (stack.length !== 1) throw new Error("Unbalanced WAT: an opening parenthesis without a closing one");
-  return root.items;
-}
-
-function walk(node, visit) {
-  if (node.atom !== undefined) return;
-  visit(node);
-  for (const item of node.items) walk(item, visit);
-}
 
 function typesOf(list) {
   // (param $name type) or (param type ...); the same for result and local.

@@ -10,6 +10,11 @@
 // presents from that device, and sizes it there. The host does not use the
 // canvas afterwards.
 //
+// A WebGL 2 device (src/webgl2-device.js) presents into the default
+// framebuffer of its shared context, then hands the frame to the visible
+// canvas with transferToImageBitmap and a bitmaprenderer context. No frame
+// reaches the processor.
+//
 // A server host presents onto a canvas of its own, such as the
 // OffscreenCanvas of sandom-gpu-host (bindings/canvas.js), whose
 // getContext("webgpu") gives a GPUCanvasContext; its device may be a
@@ -17,15 +22,16 @@
 import { createGpuBinding } from "./gpu-binding.js";
 import { isNativeGpuDevice, nativeGpuHostOf } from "./native-gpu-host.js";
 import { composeShaderBytes } from "./shaders/compose.js";
-import { instantiateRendererCore } from "./wasm/renderer-core-binary.js";
+import { rendererHelperCore } from "./wasm/renderer-helper-core.js";
 import { adoptGpuThreadCanvas, flushGpuThread, gpuThreadResource, sizeGpuThreadCanvas } from "./dom/webgpu-facade.js";
+import { gpuRefusalError } from "./gpu-capabilities.js";
+import { isWebgl2Device } from "./webgl2-device.js";
 
 const TEXTURE_FORMATS = Object.freeze({
   rgba8unorm: 0,
   rgba16float: 1,
   bgra8unorm: 7,
 });
-let presentationCore;
 // The host's canvas types and WebGPU, taken when the module loads:
 // renderComponent() replaces these globals in its realm, and a host presents
 // onto its own canvas, such as one that a page transferred to the worker.
@@ -50,8 +56,9 @@ export function createCanvasPresenter({
       'createCanvasPresenter: canvas must be an HTMLCanvasElement, an OffscreenCanvas, or a server host\'s canvas with getContext("webgpu")',
     );
   }
+  if (isWebgl2Device(device)) return createWebgl2CanvasPresenter({ canvas, device, renderMode, colorSpace });
   if (!device || typeof device.createShaderModule !== "function") {
-    throw new TypeError("createCanvasPresenter: device must be a GPUDevice");
+    throw new TypeError("createCanvasPresenter: device must be a GPUDevice or a WebGL 2 device");
   }
   const nativeDevice = isNativeGpuDevice(device);
   if (renderMode !== "standard" && renderMode !== "high-dynamic-range") {
@@ -103,7 +110,7 @@ export function createCanvasPresenter({
     toneMapping: { mode: extended ? "extended" : "standard" },
   });
 
-  const core = presentationCore ??= instantiateRendererCore().exports;
+  const core = rendererHelperCore();
   const gpu = createGpuBinding(core, device, { label: "canvas presentation" });
   const shader = composeShaderBytes(core, "canvas-presentation");
   const state = core.gpu_presentation_create(
@@ -114,6 +121,11 @@ export function createCanvasPresenter({
     renderMode === "high-dynamic-range" ? 1 : 0,
     colorSpace === "display-p3" ? 1 : 0,
   );
+  if (state === 0) {
+    const error = gpuRefusalError(core, gpu.stream, "high-dynamic-range presentation");
+    gpu.close();
+    throw error;
+  }
   gpu.execute();
   let destroyed = false;
   // The canvas's size, on the GPU thread for an adopted canvas.
@@ -155,6 +167,81 @@ export function createCanvasPresenter({
       core.gpu_presentation_destroy(state);
       gpu.close();
       context.unconfigure();
+    },
+  });
+}
+
+// The presenter of a WebGL 2 device: renderer-core records the presentation
+// pass into the default framebuffer of the device's shared context
+// (device.defaultFramebuffer), and the visible canvas takes the frame
+// through a bitmaprenderer context.
+function createWebgl2CanvasPresenter({ canvas, device, renderMode, colorSpace }) {
+  if (renderMode !== "standard" && renderMode !== "high-dynamic-range") {
+    throw new RangeError(`createCanvasPresenter: unknown render mode "${renderMode}"`);
+  }
+  if (colorSpace !== "srgb" && colorSpace !== "display-p3") {
+    throw new RangeError(`createCanvasPresenter: unknown canvas color space "${colorSpace}"`);
+  }
+  const shared = device.canvas;
+  if (typeof shared?.transferToImageBitmap !== "function") {
+    throw new TypeError("createCanvasPresenter: this WebGL 2 device has no OffscreenCanvas to present from; a native OpenGL ES context presents no canvas");
+  }
+  const visible = canvas?.getContext?.("bitmaprenderer");
+  if (!visible) throw new TypeError("createCanvasPresenter: the canvas gave no bitmaprenderer context for a WebGL 2 frame");
+  const { gl } = device;
+  if (colorSpace === "display-p3" && !("drawingBufferColorSpace" in gl)) {
+    throw new Error("createCanvasPresenter: this WebGL 2 context has no drawingBufferColorSpace; present display-p3 on a context that has it, or present srgb");
+  }
+  if ("drawingBufferColorSpace" in gl) gl.drawingBufferColorSpace = colorSpace;
+  const core = rendererHelperCore();
+  // The presentation program of the current epoch of the device: a
+  // restoration of the lost context records it again.
+  const build = () => {
+    const binding = createGpuBinding(core, device, { label: "canvas presentation" });
+    const shader = composeShaderBytes(core, "canvas-presentation", {}, "glsl");
+    const presentation = core.gpu_presentation_create(binding.stream, shader.pointer, shader.length, TEXTURE_FORMATS.rgba8unorm,
+      renderMode === "high-dynamic-range" ? 1 : 0, colorSpace === "display-p3" ? 1 : 0);
+    if (presentation === 0) {
+      const error = gpuRefusalError(core, binding.stream, "high-dynamic-range presentation");
+      binding.close();
+      throw error;
+    }
+    binding.execute();
+    return { gpu: binding, state: presentation, epoch: device.epoch };
+  };
+  let current = build();
+  let destroyed = false;
+  return Object.freeze({
+    format: "rgba8unorm",
+    dynamicRange: "standard",
+    present(textureImage) {
+      if (destroyed) throw new Error("canvas presenter is destroyed");
+      if (!textureImage?.texture) throw new TypeError("canvas presenter requires a GPU texture image");
+      const { width, height } = textureImage.texture;
+      if (shared.width !== width || shared.height !== height) {
+        shared.width = width;
+        shared.height = height;
+      }
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      if (current.epoch !== device.epoch) {
+        core.gpu_presentation_destroy(current.state);
+        current.gpu.close();
+        current = build();
+      }
+      const { gpu, state } = current;
+      gpu.beginFrame();
+      core.gpu_presentation_present(state, gpu.importResource(textureImage.texture), gpu.importResource(device.defaultFramebuffer));
+      gpu.execute();
+      visible.transferFromImageBitmap(shared.transferToImageBitmap());
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      core.gpu_presentation_destroy(current.state);
+      current.gpu.close();
     },
   });
 }

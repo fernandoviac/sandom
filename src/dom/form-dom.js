@@ -7,9 +7,11 @@
 // Every collection here is live: it reads the tree at each access. The form
 // owner of a control is the DOM core's (`input_control_form`); the list of
 // options of a select is the DOM core's (`input_control_options`).
+import { hasHostState } from "./host-slots.js";
 import { createTokenList } from "./node-collections.js";
 import { decodeDomString } from "../dom-wasm/dom-string-transport.js";
 import { formTargets } from "./node-members.js";
+import { recordInstalledBinding } from "./dom-bindings.generated.js";
 
 const HTML_NS = "http://www.w3.org/1999/xhtml";
 const INDEX = /^(0|[1-9][0-9]*)$/;
@@ -476,7 +478,7 @@ function installElementProperties(prototype, lookup) {
   const target = Object.create(parent);
   Object.setPrototypeOf(prototype, new Proxy(target, {
     get(target, property, receiver) {
-      if (typeof property === "string" && Object.hasOwn(receiver, "_coreHandle") && !Reflect.has(target, property)) {
+      if (typeof property === "string" && hasHostState(receiver) && !Reflect.has(target, property)) {
         return lookup(receiver, property);
       }
       return Reflect.get(target, property, receiver);
@@ -542,17 +544,6 @@ const list = {
   configurable: true,
 };
 
-// The output element's default value override (HTML output): undefined in
-// the default mode.
-const outputOverrides = new WeakMap();
-
-// The reset algorithm of an output element: its text becomes its default
-// value, and its default value override goes away.
-export function resetOutput(output) {
-  const value = outputOverrides.get(output) ?? output.textContent;
-  outputOverrides.delete(output);
-  output.textContent = value;
-}
 
 // The list of options of a select (input_control_options).
 function selectOptions(select) {
@@ -709,6 +700,7 @@ export function installFormDomBindings({
       configurable: true,
     },
   });
+  recordInstalledBinding(SDHTMLOptionElement.prototype, "OptionValue");
 
   Object.defineProperties(SDHTMLFieldSetElement.prototype, {
     type: {
@@ -739,18 +731,18 @@ export function installFormDomBindings({
       },
       // The value mode: the default value stays what it was.
       set(value) {
-        if (!outputOverrides.has(this)) outputOverrides.set(this, this.textContent);
-        this.textContent = String(value);
+        const text = String(value);
+        this._runTreeOperation(() => this._domCore.status("output_value_set", this._coreHandle, ...this._domCore.input(text)));
       },
       configurable: true,
     },
     defaultValue: {
       get() {
-        return outputOverrides.get(this) ?? this.textContent;
+        return this._domCore.string("output_default_value", this._coreHandle);
       },
       set(value) {
-        if (outputOverrides.has(this)) outputOverrides.set(this, String(value));
-        else this.textContent = String(value);
+        const text = String(value);
+        this._runTreeOperation(() => this._domCore.status("output_default_value_set", this._coreHandle, ...this._domCore.input(text)));
       },
       configurable: true,
     },

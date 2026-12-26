@@ -11,8 +11,8 @@
 (module
   (memory (export "memory") 1)
 
-  (global $MESSAGE i32 (i32.const 1024))
-  (global $INPUT i32 (i32.const 4096))
+  (global $MESSAGE i32 (i32.const 1024)) (; host ;)
+  (global $INPUT i32 (i32.const 4096)) (; host ;)
   (global $inputLength (mut i32) (i32.const 0))
   (global $messageLength (mut i32) (i32.const 0))
   (global $output (mut i32) (i32.const 0))
@@ -21,20 +21,20 @@
   (global $outputHeight (mut i32) (i32.const 0))
 
   ;; Formats of image_format.
-  (global $FORMAT_UNKNOWN i32 (i32.const 0))
-  (global $FORMAT_JPEG i32 (i32.const 1))
-  (global $FORMAT_PNG i32 (i32.const 2))
-  (global $FORMAT_WEBP i32 (i32.const 3))
-  (global $FORMAT_JXL i32 (i32.const 4))
-  (global $FORMAT_SVG i32 (i32.const 5))
-  (global $FORMAT_XML i32 (i32.const 6))
+  (global $FORMAT_UNKNOWN i32 (i32.const 0)) (; host ;)
+  (global $FORMAT_JPEG i32 (i32.const 1)) (; host ;)
+  (global $FORMAT_PNG i32 (i32.const 2)) (; host ;)
+  (global $FORMAT_WEBP i32 (i32.const 3)) (; host ;)
+  (global $FORMAT_JXL i32 (i32.const 4)) (; host ;)
+  (global $FORMAT_SVG i32 (i32.const 5)) (; host ;)
+  (global $FORMAT_XML i32 (i32.const 6)) (; host ;)
   ;; Results of jpeg_icc_profile and orient.
-  (global $ICC_PROFILE_ABSENT i32 (i32.const 0))
+  (global $ICC_PROFILE_ABSENT i32 (i32.const 0)) (; host ;)
   (global $ICC_PROFILE_PRESENT i32 (i32.const 1))
-  (global $ICC_PROFILE_INVALID i32 (i32.const 2))
-  (global $ORIENT_MEMORY_FAILED i32 (i32.const 0))
+  (global $ICC_PROFILE_INVALID i32 (i32.const 2)) (; host ;)
+  (global $ORIENT_MEMORY_FAILED i32 (i32.const 0)) (; host ;)
   (global $ORIENT_MOVED i32 (i32.const 1))
-  (global $ORIENT_UNCHANGED i32 (i32.const 2))
+  (global $ORIENT_UNCHANGED i32 (i32.const 2)) (; host ;)
 
   (data (i32.const 2048) "JPEG declares an ICC profile in ")
   (data (i32.const 2096) " chunks but ")

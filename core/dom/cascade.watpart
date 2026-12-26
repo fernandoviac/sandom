@@ -5,8 +5,9 @@
   ;; 16 value length, 20 important, 24 origin, 28 32 36 specificity, 40
   ;; layer order, 48 source order, 56 encapsulation context: the shadow
   ;; depth of the tree whose rule declared it (0 a document, 1 a shadow tree
-  ;; of a document element, ...), 60 whether a revert-layer excluded it
-  ;; while its property resolves, 64 the hash of its property name
+  ;; of a document element, ...), 60 its exclusion: 1 by a revert-layer
+  ;; while its property resolves, 2 as a native declaration of a devolved
+  ;; widget ($cascadeDevolve), 64 the hash of its property name
   ;; ($storeNameHash), which settles most compares of two properties, 68
   ;; the next candidate of its bucket ($cascadeBucketsBuild).
   ;; CSS Cascade 5 orders origin and
@@ -153,10 +154,10 @@
                 (local.get $excludedOrigin))))
           (then
             (if
-              (i32.or (i32.eqz (local.get $best))
-                (i32.ge_s
+              (if (result i32) (i32.eqz (local.get $best)) (then (i32.const 1))
+                (else (i32.ge_s
                   (call $cascadeCompare (local.get $current) (local.get $best))
-                  (i32.const 0)))
+                  (i32.const 0))))
               (then (local.set $best (local.get $current))))))
         (local.set $current (i32.load offset=68 (local.get $current)))
         (br $candidates)))
@@ -194,7 +195,8 @@
                     (f64.eq (f64.load offset=40 (local.get $current)) (f64.load offset=40 (local.get $best)))))
                 (i32.eq (i32.eq (i32.load offset=28 (local.get $current)) (i32.const 0x7fffffff))
                   (i32.eq (i32.load offset=28 (local.get $best)) (i32.const 0x7fffffff)))))
-          (then (i32.store offset=60 (local.get $current) (i32.const 1))))
+          (then (if (i32.eqz (i32.load offset=60 (local.get $current)))
+            (then (i32.store offset=60 (local.get $current) (i32.const 1))))))
         (local.set $current (i32.load offset=68 (local.get $current)))
         (br $candidates)))
       (local.set $best
@@ -212,11 +214,14 @@
         (local.set $best
           (call $cascadeBestForProperty
             (local.get $candidate) (local.get $excludedOrigin)))))
-    ;; The exclusions hold for this property's resolution only.
+    ;; The revert-layer exclusions (1) hold for this property's resolution
+    ;; only; a devolved widget's native declarations (2,
+    ;; $cascadeDevolve) stay excluded.
     (local.set $current (call $cascadeBucketHead (local.get $candidate)))
     (block $cleared (loop $clear
       (br_if $cleared (i32.eqz (local.get $current)))
-      (if (call $cascadeSameProperty (local.get $candidate) (local.get $current))
+      (if (i32.and (call $cascadeSameProperty (local.get $candidate) (local.get $current))
+            (i32.eq (i32.load offset=60 (local.get $current)) (i32.const 1)))
         (then (i32.store offset=60 (local.get $current) (i32.const 0))))
       (local.set $current (i32.load offset=68 (local.get $current)))
       (br $clear)))
@@ -427,6 +432,7 @@
       (call $allocate (i32.mul (global.get $cascadeCandidateCount) (i32.const 4))))
     (global.set $cascadeResultCount (i32.const 0))
     (call $cascadeBucketsBuild)
+    (call $cascadeDevolve)
     (local.set $candidate (global.get $cascadeCandidateHead))
     (block $collected
       (loop $candidates
@@ -476,6 +482,64 @@
         (br $outer)))
     (call $cascadeTopLayerAdjust)
     (global.get $cascadeResultCount))
+
+  ;; ---- Devolved widgets (CSS UI 4 §7.2.1) ------------------------------
+  ;; A user agent declaration whose value is
+  ;; -internal-native-appearance(<value>) belongs to the native appearance
+  ;; of a devolvable widget (HTML §15.5.3: a button and the button inputs).
+  ;; When the author origin cascades a value, after rolling back revert and
+  ;; revert-layer, for a property that disables native appearance, the
+  ;; widget is devolved: those declarations leave the cascade (exclusion 2
+  ;; at offset 60), and each property resolves to the user agent's other
+  ;; declarations or the author's. Otherwise the function substitutes its
+  ;; value (computed.watpart $computedSubstituteFunction). The list holds
+  ;; the properties of §7.2.1 as candidate names, and border-radius, which
+  ;; the cascade keeps whole; an entry ending in * names the properties it
+  ;; starts.
+  (data (i32.const 0x036d4600) "-internal-native-appearance")
+  (data (i32.const 0x036d4640) "\0fbackgroundColor\0fbackgroundImage\14backgroundAttachment\13backgroundPosition*\0ebackgroundClip\10backgroundOrigin\0ebackgroundSize\0aborderTop*\0cborderRight*\0dborderBottom*\0bborderLeft*\0cborderBlock*\0dborderInline*\0cborderStart*\0aborderEnd*\0cborderImage*\0cborderRadius\00")
+  ;; Whether a candidate's value is -internal-native-appearance(...).
+  (func $cascadeNativeValue (param $candidate i32) (result i32)
+    (local $start i32)
+    (local.set $start (call $computedTrimStart (i32.load offset=12 (local.get $candidate))
+      (i32.add (i32.load offset=12 (local.get $candidate)) (i32.load offset=16 (local.get $candidate)))))
+    (if (i32.lt_u (i32.sub (i32.add (i32.load offset=12 (local.get $candidate)) (i32.load offset=16 (local.get $candidate))) (local.get $start))
+          (i32.const 28))
+      (then (return (i32.const 0))))
+    (i32.and (call $htmlEqualInsensitive (local.get $start) (i32.const 27) (i32.const 0x036d4600) (i32.const 27))
+      (i32.eq (i32.load8_u offset=27 (local.get $start)) (i32.const 40))))
+  (func $cascadeDevolve
+    (local $candidate i32) (local $native i32) (local $winner i32)
+    ;; Only an element with native declarations can devolve.
+    (local.set $candidate (global.get $cascadeCandidateHead))
+    (block $found (loop $scan
+      (br_if $found (i32.eqz (local.get $candidate)))
+      (if (i32.and (i32.eqz (i32.load offset=24 (local.get $candidate))) (call $cascadeNativeValue (local.get $candidate)))
+        (then (local.set $native (i32.const 1)) (br $found)))
+      (local.set $candidate (i32.load (local.get $candidate)))
+      (br $scan)))
+    (if (i32.eqz (local.get $native)) (then (return)))
+    (local.set $native (i32.const 0))
+    (local.set $candidate (global.get $cascadeCandidateHead))
+    (block $devolved (loop $authored
+      (if (i32.eqz (local.get $candidate)) (then (return)))
+      (if (i32.and (i32.eq (i32.load offset=24 (local.get $candidate)) (i32.const 1))
+            (call $cascadePropertyListed (i32.const 0x036d4640)
+              (i32.load offset=4 (local.get $candidate)) (i32.load offset=8 (local.get $candidate))))
+        (then
+          (local.set $winner (call $cascadeResolvedWinner (local.get $candidate)))
+          (br_if $devolved (if (result i32) (local.get $winner)
+            (then (i32.eq (i32.load offset=24 (local.get $winner)) (i32.const 1)))
+            (else (i32.const 0))))))
+      (local.set $candidate (i32.load (local.get $candidate)))
+      (br $authored)))
+    (local.set $candidate (global.get $cascadeCandidateHead))
+    (block $marked (loop $natives
+      (br_if $marked (i32.eqz (local.get $candidate)))
+      (if (i32.and (i32.eqz (i32.load offset=24 (local.get $candidate))) (call $cascadeNativeValue (local.get $candidate)))
+        (then (i32.store offset=60 (local.get $candidate) (i32.const 2))))
+      (local.set $candidate (i32.load (local.get $candidate)))
+      (br $natives))))
 
   ;; Set by the collection of an element in the top layer; the next finish
   ;; adjusts its result (CSS Positioned Layout 4, T12): display: contents

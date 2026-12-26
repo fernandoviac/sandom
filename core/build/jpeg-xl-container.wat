@@ -8,7 +8,7 @@
   ;; empty, the call's output and its error message.
   (memory (export "memory") 1)
 
-  (global $INPUT i32 (i32.const 16384))
+  (global $INPUT i32 (i32.const 16384)) (; host ;)
   (global $transientBase (mut i32) (i32.const 16384))
   (global $transientEnd (mut i32) (i32.const 16384))
   (global $outputPointer (mut i32) (i32.const 0))
@@ -82,19 +82,19 @@
   ;; empty for arrays and objects when the binding omits composite JSON).
   ;; The elements of an array follow its entry; the key (a string entry) and
   ;; value of each field follow an object's entry.
-  (global $HOST_VALUE_TAG i32 (i32.const 0))
-  (global $HOST_VALUE_NUMBER i32 (i32.const 4))
-  (global $HOST_VALUE_TEXT_LENGTH i32 (i32.const 12))
-  (global $HOST_VALUE_TEXT i32 (i32.const 16))
-  (global $HOST_VALUE_JSON_LENGTH_SIZE i32 (i32.const 4))
-  (global $HOST_VALUE_TAG_UNDEFINED i32 (i32.const 0))
-  (global $HOST_VALUE_TAG_NULL i32 (i32.const 1))
-  (global $HOST_VALUE_TAG_NUMBER i32 (i32.const 2))
-  (global $HOST_VALUE_TAG_STRING i32 (i32.const 3))
-  (global $HOST_VALUE_TAG_BOOLEAN i32 (i32.const 4))
-  (global $HOST_VALUE_TAG_OBJECT i32 (i32.const 5))
-  (global $HOST_VALUE_TAG_ARRAY i32 (i32.const 6))
-  (global $HOST_VALUE_TAG_OTHER i32 (i32.const 7))
+  (global $HOST_VALUE_TAG i32 (i32.const 0)) (; host ;)
+  (global $HOST_VALUE_NUMBER i32 (i32.const 4)) (; host ;)
+  (global $HOST_VALUE_TEXT_LENGTH i32 (i32.const 12)) (; host ;)
+  (global $HOST_VALUE_TEXT i32 (i32.const 16)) (; host ;)
+  (global $HOST_VALUE_JSON_LENGTH_SIZE i32 (i32.const 4)) (; host ;)
+  (global $HOST_VALUE_TAG_UNDEFINED i32 (i32.const 0)) (; host ;)
+  (global $HOST_VALUE_TAG_NULL i32 (i32.const 1)) (; host ;)
+  (global $HOST_VALUE_TAG_NUMBER i32 (i32.const 2)) (; host ;)
+  (global $HOST_VALUE_TAG_STRING i32 (i32.const 3)) (; host ;)
+  (global $HOST_VALUE_TAG_BOOLEAN i32 (i32.const 4)) (; host ;)
+  (global $HOST_VALUE_TAG_OBJECT i32 (i32.const 5)) (; host ;)
+  (global $HOST_VALUE_TAG_ARRAY i32 (i32.const 6)) (; host ;)
+  (global $HOST_VALUE_TAG_OTHER i32 (i32.const 7)) (; host ;)
   (global $hostValuesStart (mut i32) (i32.const 0))
   (global $hostValuesEnd (mut i32) (i32.const 0))
   ;; The last entry that $hostValueAt reached and its index: a read at or
@@ -682,6 +682,15 @@
     (call $cssNumberTextWithPrecision (local.get $value) (i32.const 0)))
   (func $cssNumberTextSixDigits (param $value f64) (result i32)
     (call $cssNumberTextWithPrecision (local.get $value) (i32.const 1)))
+  ;; CSSOM "serialize a CSS component value" of a <number>: the shortest
+  ;; base-ten form, rounded to no more than six decimals. A value too large
+  ;; to have decimals at double precision keeps its shortest form.
+  (func $cssNumberTextSixDecimals (param $value f64) (result i32)
+    (local $scaled f64)
+    (local.set $scaled (f64.mul (local.get $value) (f64.const 1e6)))
+    (if (f64.lt (f64.abs (local.get $scaled)) (f64.const 9007199254740992))
+      (then (local.set $value (f64.add (f64.div (f64.nearest (local.get $scaled)) (f64.const 1e6)) (f64.const 0)))))
+    (call $cssNumberTextWithPrecision (local.get $value) (i32.const 0)))
   (func $cssNumberTextColor (param $value f64) (result i32)
     (call $cssNumberTextWithPrecision (local.get $value) (i32.const 2)))
 
@@ -979,70 +988,70 @@
   ;; sample action (0 none, 1 pack the float samples to integer bits,
   ;; 2 round them to binary16), i32 codec sample kind (0 uint8, 1 uint16,
   ;; 2 float32).
-  (global $SETTINGS_SIZE i32 (i32.const 24))
-  (global $SETTINGS_COLOR_SPACE i32 (i32.const 0))
-  (global $SETTINGS_EXPONENT_BITS i32 (i32.const 4))
-  (global $SETTINGS_BITS i32 (i32.const 8))
-  (global $SETTINGS_ACTION i32 (i32.const 16))
-  (global $SETTINGS_SAMPLE_KIND i32 (i32.const 20))
+  (global $SETTINGS_SIZE i32 (i32.const 24)) (; host ;)
+  (global $SETTINGS_COLOR_SPACE i32 (i32.const 0)) (; host ;)
+  (global $SETTINGS_EXPONENT_BITS i32 (i32.const 4)) (; host ;)
+  (global $SETTINGS_BITS i32 (i32.const 8)) (; host ;)
+  (global $SETTINGS_ACTION i32 (i32.const 16)) (; host ;)
+  (global $SETTINGS_SAMPLE_KIND i32 (i32.const 20)) (; host ;)
   ;; The jxl_decoded_color output (DECODED_COLOR_*): the primaries,
   ;; transfer and white point pieces, whether the encoding keeps the ICC
   ;; profile (the icc transfer), the curve parameter and the reference
   ;; white luminance.
-  (global $DECODED_COLOR_SIZE i32 (i32.const 32))
-  (global $DECODED_COLOR_PRIMARIES i32 (i32.const 0))
-  (global $DECODED_COLOR_TRANSFER i32 (i32.const 4))
-  (global $DECODED_COLOR_PARAMETER i32 (i32.const 8))
-  (global $DECODED_COLOR_WHITE_POINT i32 (i32.const 16))
-  (global $DECODED_COLOR_PROFILE i32 (i32.const 20))
-  (global $DECODED_COLOR_LUMINANCE i32 (i32.const 24))
+  (global $DECODED_COLOR_SIZE i32 (i32.const 32)) (; host ;)
+  (global $DECODED_COLOR_PRIMARIES i32 (i32.const 0)) (; host ;)
+  (global $DECODED_COLOR_TRANSFER i32 (i32.const 4)) (; host ;)
+  (global $DECODED_COLOR_PARAMETER i32 (i32.const 8)) (; host ;)
+  (global $DECODED_COLOR_WHITE_POINT i32 (i32.const 16)) (; host ;)
+  (global $DECODED_COLOR_PROFILE i32 (i32.const 20)) (; host ;)
+  (global $DECODED_COLOR_LUMINANCE i32 (i32.const 24)) (; host ;)
   (global $WHITE_POINT_D65_PIECE i32 (i32.const 88))
   (global $REFERENCE_WHITE_LUMINANCE f64 (f64.const 203))
   ;; The sample actions of a settings record.
-  (global $SETTINGS_ACTION_PACK i32 (i32.const 1))
-  (global $SETTINGS_ACTION_HALF i32 (i32.const 2))
+  (global $SETTINGS_ACTION_PACK i32 (i32.const 1)) (; host ;)
+  (global $SETTINGS_ACTION_HALF i32 (i32.const 2)) (; host ;)
   ;; The codec calls of jxl_check and the operation name pieces of
   ;; jxl_decoded_color.
-  (global $JXL_CALL_DECODE i32 (i32.const 0))
-  (global $JXL_CALL_DECODE_SEQUENCE i32 (i32.const 1))
-  (global $JXL_CALL_BOXES i32 (i32.const 2))
-  (global $JXL_CALL_ENCODE i32 (i32.const 3))
-  (global $JXL_CALL_SESSION_OPEN i32 (i32.const 4))
-  (global $JXL_CALL_SESSION_BOX i32 (i32.const 5))
-  (global $JXL_CALL_SESSION_FRAME i32 (i32.const 6))
-  (global $JXL_CALL_SESSION_FINISH i32 (i32.const 7))
-  (global $JXL_LABEL_DECODE i32 (i32.const 8))
-  (global $JXL_LABEL_DECODE_SEQUENCE i32 (i32.const 9))
+  (global $JXL_CALL_DECODE i32 (i32.const 0)) (; host ;)
+  (global $JXL_CALL_DECODE_SEQUENCE i32 (i32.const 1)) (; host ;)
+  (global $JXL_CALL_BOXES i32 (i32.const 2)) (; host ;)
+  (global $JXL_CALL_ENCODE i32 (i32.const 3)) (; host ;)
+  (global $JXL_CALL_SESSION_OPEN i32 (i32.const 4)) (; host ;)
+  (global $JXL_CALL_SESSION_BOX i32 (i32.const 5)) (; host ;)
+  (global $JXL_CALL_SESSION_FRAME i32 (i32.const 6)) (; host ;)
+  (global $JXL_CALL_SESSION_FINISH i32 (i32.const 7)) (; host ;)
+  (global $JXL_LABEL_DECODE i32 (i32.const 8)) (; host ;)
+  (global $JXL_LABEL_DECODE_SEQUENCE i32 (i32.const 9)) (; host ;)
   ;; The words of one frame's metadata in a decoded sequence (the libjxl
   ;; binding's jxl_anim_meta_ptr rows, jxl_anim_meta_words long): duration
   ;; ticks, x and y (signed), width, height, blend mode, blend source and
   ;; whether the frame is saved as a reference.
-  (global $FRAME_META_DURATION i32 (i32.const 0))
-  (global $FRAME_META_X i32 (i32.const 1))
-  (global $FRAME_META_Y i32 (i32.const 2))
-  (global $FRAME_META_WIDTH i32 (i32.const 3))
-  (global $FRAME_META_HEIGHT i32 (i32.const 4))
-  (global $FRAME_META_BLEND_MODE i32 (i32.const 5))
-  (global $FRAME_META_BLEND_SOURCE i32 (i32.const 6))
-  (global $FRAME_META_SAVE_AS_REFERENCE i32 (i32.const 7))
+  (global $FRAME_META_DURATION i32 (i32.const 0)) (; host ;)
+  (global $FRAME_META_X i32 (i32.const 1)) (; host ;)
+  (global $FRAME_META_Y i32 (i32.const 2)) (; host ;)
+  (global $FRAME_META_WIDTH i32 (i32.const 3)) (; host ;)
+  (global $FRAME_META_HEIGHT i32 (i32.const 4)) (; host ;)
+  (global $FRAME_META_BLEND_MODE i32 (i32.const 5)) (; host ;)
+  (global $FRAME_META_BLEND_SOURCE i32 (i32.const 6)) (; host ;)
+  (global $FRAME_META_SAVE_AS_REFERENCE i32 (i32.const 7)) (; host ;)
   ;; The jxl_animation_request output (ANIMATION_*) after the settings, and
   ;; its box rows (ANIMATION_BOX_*); the u32 frame ticks follow the boxes.
-  (global $ANIMATION_TICKS_PER_SECOND i32 (i32.const 24))
-  (global $ANIMATION_EXACT i32 (i32.const 32))
-  (global $ANIMATION_LOOPS i32 (i32.const 36))
-  (global $ANIMATION_WORST_ERROR i32 (i32.const 40))
-  (global $ANIMATION_BOX_COUNT i32 (i32.const 48))
-  (global $ANIMATION_FRAME_COUNT i32 (i32.const 52))
-  (global $ANIMATION_BOXES i32 (i32.const 56))
-  (global $ANIMATION_BOX_SIZE i32 (i32.const 8))
-  (global $ANIMATION_BOX_TYPE i32 (i32.const 0))
-  (global $ANIMATION_BOX_COMPRESSED i32 (i32.const 4))
+  (global $ANIMATION_TICKS_PER_SECOND i32 (i32.const 24)) (; host ;)
+  (global $ANIMATION_EXACT i32 (i32.const 32)) (; host ;)
+  (global $ANIMATION_LOOPS i32 (i32.const 36)) (; host ;)
+  (global $ANIMATION_WORST_ERROR i32 (i32.const 40)) (; host ;)
+  (global $ANIMATION_BOX_COUNT i32 (i32.const 48)) (; host ;)
+  (global $ANIMATION_FRAME_COUNT i32 (i32.const 52)) (; host ;)
+  (global $ANIMATION_BOXES i32 (i32.const 56)) (; host ;)
+  (global $ANIMATION_BOX_SIZE i32 (i32.const 8)) (; host ;)
+  (global $ANIMATION_BOX_TYPE i32 (i32.const 0)) (; host ;)
+  (global $ANIMATION_BOX_COMPRESSED i32 (i32.const 4)) (; host ;)
   ;; The text piece of the first metadata box type; box type index i is
   ;; piece BOX_TYPE_PIECE + i.
-  (global $BOX_TYPE_PIECE i32 (i32.const 74))
-  (global $SAMPLE_UINT8 i32 (i32.const 0))
-  (global $SAMPLE_UINT16 i32 (i32.const 1))
-  (global $SAMPLE_FLOAT32 i32 (i32.const 2))
+  (global $BOX_TYPE_PIECE i32 (i32.const 74)) (; host ;)
+  (global $SAMPLE_UINT8 i32 (i32.const 0)) (; host ;)
+  (global $SAMPLE_UINT16 i32 (i32.const 1)) (; host ;)
+  (global $SAMPLE_FLOAT32 i32 (i32.const 2)) (; host ;)
 
   ;; Writes the settings of $primaries, $transfer and $bitDepth (host
   ;; values) for samples of $sampleType (0 uint8, 1 uint16, 2 float32) at
@@ -1336,8 +1345,8 @@
           (call $appendPiece (i32.const 71))
           (return (call $fail))))
       (local.set $value (call $field (local.get $box) (i32.const 79)))
-      (if (i32.eqz (i32.and (i32.ne (local.get $value) (i32.const 0))
-          (i32.and (i32.eq (call $hostValueTag (local.get $value)) (i32.const 4)) (f64.ne (call $hostValueNumber (local.get $value)) (f64.const 0)))))
+      (if (i32.eqz (if (result i32) (i32.ne (local.get $value) (i32.const 0))
+          (then (i32.and (i32.eq (call $hostValueTag (local.get $value)) (i32.const 4)) (f64.ne (call $hostValueNumber (local.get $value)) (f64.const 0)))) (else (i32.const 0))))
         (then (call $appendBoxOpening (local.get $index)) (call $appendPiece (i32.const 72)) (return (call $fail))))
       ;; compressed ?? false must be a boolean.
       (local.set $value (call $field (local.get $box) (i32.const 80)))

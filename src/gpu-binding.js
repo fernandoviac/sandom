@@ -1,6 +1,9 @@
 import { mapGpuBufferSync } from './gpu-thread.js';
 import { gpuPassPurposeName, gpuPassTimestampWrites, noteGpuTextureOperation, submitTimed } from './gpu-pass-timing.js';
 import { createNativeGpuBinding, isNativeGpuDevice } from './native-gpu-host.js';
+import { createWebgl2GpuBinding } from './gpu-binding-webgl2.js';
+import { isWebgl2Device } from './webgl2-device.js';
+import { reportGpuDeviceCapabilities } from './gpu-capabilities.js';
 // WebGPU's constants, which a server runtime without WebGPU lacks as globals.
 import { GPUMapMode } from './dom/webgpu-facade.js';
 
@@ -12,7 +15,10 @@ import { GPUMapMode } from './dom/webgpu-facade.js';
 // passes by purpose.
 export function createGpuBinding(core, device, effects = {}) {
   if (isNativeGpuDevice(device)) return createNativeGpuBinding(core, device, effects);
+  // A WebGL 2 device (webgl2-device.js) executes the stream through its context.
+  if (isWebgl2Device(device)) return createWebgl2GpuBinding(core, device, effects);
   const stream = core.gpu_stream_create();
+  reportGpuDeviceCapabilities(core, stream, device);
   const resources = new Map();
   const owned = new Set();
   const imported = new WeakMap();
@@ -30,7 +36,7 @@ export function createGpuBinding(core, device, effects = {}) {
   let inputView = null;
   let memoryBytes = null;
   const formats = ['rgba8unorm', 'rgba16float', 'rgba16uint', 'rgba32float',
-    'r8unorm', 'r8uint', 'depth24plus-stencil8', 'bgra8unorm', 'rgba8unorm-srgb', 'bgra8unorm-srgb'];
+    'r8unorm', 'r8uint', 'depth24plus-stencil8', 'bgra8unorm', 'rgba8unorm-srgb', 'bgra8unorm-srgb', 'rgba32uint'];
   const decoder = new TextDecoder();
   function text(pointer, length) {
     requireSpan(pointer, length);
@@ -564,8 +570,20 @@ export function createGpuBinding(core, device, effects = {}) {
       closed = true;
     }
   }
+  // After the loss or the destruction of the device: releases the native
+  // state of the stream and performs no GPU work, since the device holds
+  // none of its objects any more.
+  function abandon() {
+    if (closed) return;
+    core.gpu_stream_abort(stream);
+    resources.clear();
+    owned.clear();
+    imports.clear();
+    core.gpu_stream_destroy(stream);
+    closed = true;
+  }
   return {
-    core, stream, importResource, resource: requireResource, execute, close,
+    core, stream, importResource, resource: requireResource, execute, close, abandon,
     completion(token, operation) {
       if (closed) throw new Error('GPU binding is closed');
       if (completions.has(token)) throw new Error(`GPU operation ${token} already has a completion receiver`);

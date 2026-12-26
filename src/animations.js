@@ -70,7 +70,7 @@ const EASING = animationRecord("ANIMATION_EASING",
 const COMPONENT = animationRecord("ANIMATION_COMPONENT", ["SIZE", "KIND", "PARAMETERS"]);
 const DECLARATION = animationRecord("ANIMATION_DECLARATION", ["SIZE", "NODE", "PROPERTY", "FILL", "DIRECTION",
   "TRANSITION", "COMPOSITE", "VALUE_KIND", "FRAME_COUNT", "START", "DURATION", "DELAY", "ITERATIONS", "EASING",
-  "BASE_TAG", "BASE_VALUES", "STACK", "PRECEDES_COUNT", "OWNER", "FRAMES", "PRECEDES", "FLAGS", "DEFERRED_BASE"]);
+  "BASE_TAG", "BASE_VALUES", "STACK", "PRECEDES_COUNT", "OWNER", "FRAMES", "PRECEDES", "FLAGS", "DEFERRED_BASE", "ITERATION_START"]);
 const FRAME = animationRecord("ANIMATION_FRAME", ["SIZE", "OFFSET", "EASING", "VALUES", "COMPONENT_COUNT", "COMPONENTS", "COMPOSITE"]);
 const BEGIN = animationRecord("ANIMATION_BEGIN", ["SIZE", "STACK", "NODE", "PROPERTY", "KIND", "TIME", "FLAGS",
   "TARGET_COUNT", "TARGET", "CALLER_VALUES", "HAS_CALLER_VALUES", "ROWS_OWNED"]);
@@ -137,13 +137,6 @@ export function createAnimationController(engine, options = {}) {
     if (!computedSamples || sampleTime === null) return;
     const { core, owner, publication } = computedSamples;
     core.status("computed_samples_capture_tracks", owner, trackTable, publication, sampleTime);
-  }
-  // `generatedRows`: the rows of the scene's ::before and ::after boxes,
-  // or undefined for a scene that does not list them.
-  function captureComputedPseudos(nodes, boxes, generatedRows) {
-    if (!computedSamples) return;
-    const { core, owner } = computedSamples;
-    core.captureComputedPseudos(engine, owner, nodes, boxes, generatedRows);
   }
   function captureComputedGeometry(boxes) {
     if (!computedSamples) return;
@@ -217,12 +210,7 @@ export function createAnimationController(engine, options = {}) {
   // owner's tracks at a time and suspends the others' (animation_acquire).
   // An acquisition does not hold across an await: another controller can
   // acquire the table meanwhile.
-  // Each acquisition counts: every change of the tracks or their time
-  // acquires first, so an unchanged count proves the samples unchanged
-  // (`revision`, which a held synchronous layout keeps).
-  let revision = 0;
   function acquire() {
-    revision++;
     engine.exports.animation_acquire(owner);
   }
 
@@ -512,6 +500,7 @@ export function createAnimationController(engine, options = {}) {
     const duration = animationNumber(timing.duration ?? 0, "The duration");
     const delay = animationNumber(timing.delay ?? 0, "The delay");
     const iterations = animationNumber(timing.iterations ?? 1, "The iteration count", 2);
+    const iterationStart = animationNumber(timing.iterationStart ?? 0, "The iteration start");
     const fillMode = animationFillMode(timing.fill);
     const directionMode = animationDirectionMode(timing.direction);
     const easingPoints = (easing) => easing.kind === EASING_KIND_LINEAR ? easing.points.length : 0;
@@ -550,6 +539,7 @@ export function createAnimationController(engine, options = {}) {
     input.setFloat64(DECLARATION.DURATION, duration, true);
     input.setFloat64(DECLARATION.DELAY, delay, true);
     input.setFloat64(DECLARATION.ITERATIONS, iterations, true);
+    input.setFloat64(DECLARATION.ITERATION_START, iterationStart, true);
     writeEasingBlock(DECLARATION.EASING, declaration.easing);
     input.setUint32(DECLARATION.BASE_TAG, declaration.base.tag, true);
     for (let index = 0; index < 6; index++) {
@@ -948,7 +938,6 @@ export function createAnimationController(engine, options = {}) {
     captureTrackSamples,
     captureLiveValues,
     captureComputedGeometry,
-    captureComputedPseudos,
     animate,
     transition,
     declareTrack,
@@ -961,8 +950,11 @@ export function createAnimationController(engine, options = {}) {
     cancelAll,
     dispose,
     ownsRows: ownsLayoutRows,
+    // Every acquisition of the engine's track table, the frame surface's
+    // too, counts (animation_acquire_revision): an unchanged count proves
+    // the samples unchanged, which a held synchronous layout keeps.
     get revision() {
-      return revision;
+      return engine.exports.animation_acquire_revision();
     },
   });
 }

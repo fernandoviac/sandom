@@ -461,8 +461,7 @@
     ;; Filter Effects 1, "The filter property": a url() that does not name
     ;; a filter element of the document makes the whole chain apply no
     ;; filter. A reference to another document is such a url(), as in
-    ;; Chrome. A same-document reference stays, and its function fails as
-    ;; unsupported.
+    ;; Chrome. A same-document reference stays for $paintFilterReferences.
     (if (call $paintFilterHasExternalReference (global.get $paintFilterItems) (local.get $count))
       (then (return)))
     (global.set $paintFilterCount (local.get $count)))
@@ -493,41 +492,175 @@
     (i32.const 0))
   (data (i32.const 0x036ffe00) "url(")
 
-  ;; filter, then backdrop-filter, in one filter block: the backdrop
-  ;; entries follow the filter entries.
-  (func $paintWriteFilters (param $store i32) (result i32)
+  ;; A same-document url() of the chain at the $count spans at $items
+  ;; (Filter Effects 1, "The filter property"): one that names no element,
+  ;; or an element that is not an SVG <filter>, makes the whole chain apply
+  ;; no filter. With $programs, a url() that names a <filter> compiles to
+  ;; the stages of a filter program (svg-filter-program.watpart): row
+  ;; $index of $programs (8 bytes) holds a copy of its stages and their
+  ;; count. Without it (backdrop-filter), such a url() fails the paint with
+  ;; an error that names the url(), the filter and its primitives. Returns 1
+  ;; when the chain applies no filter, 0 when it names no element of the
+  ;; document or compiled, -1 after the error.
+  (func $paintFilterReferences (param $node i32) (param $items i32) (param $count i32) (param $programs i32) (result i32)
+    (local $index i32) (local $start i32) (local $length i32) (local $cursor i32) (local $end i32)
+    (local $target i32) (local $child i32) (local $childNode i32) (local $size i32) (local $output i32) (local $first i32)
+    (local $stages i32)
+    (block $done (loop $spans
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $start (i32.load (i32.add (local.get $items) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $length (i32.load offset=4 (i32.add (local.get $items) (i32.shl (local.get $index) (i32.const 3)))))
+      (if (i32.and (i32.gt_u (local.get $length) (i32.const 5))
+            (call $htmlEqualInsensitive (local.get $start) (i32.const 4) (i32.const 0x036ffe00) (i32.const 4)))
+        (then
+          ;; The reference between url( and ), without whitespace and quotes.
+          (local.set $cursor (i32.add (local.get $start) (i32.const 4)))
+          (local.set $end (i32.sub (i32.add (local.get $start) (local.get $length)) (i32.const 1)))
+          (block $front (loop $skip
+            (br_if $front (i32.ge_u (local.get $cursor) (local.get $end)))
+            (br_if $front (i32.eqz (call $paintFilterReferenceSpace (i32.load8_u (local.get $cursor)))))
+            (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+            (br $skip)))
+          (block $back (loop $trim
+            (br_if $back (i32.le_u (local.get $end) (local.get $cursor)))
+            (br_if $back (i32.eqz (call $paintFilterReferenceSpace (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
+            (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+            (br $trim)))
+          (local.set $target (call $svgPaintTarget (local.get $node) (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor))))
+          (if (i32.or (i32.eqz (local.get $target))
+                (i32.eqz (i32.and
+                  (call $stringsEqual (i32.load offset=60 (local.get $target)) (i32.load offset=64 (local.get $target))
+                    (i32.const 0x03607644) (i32.const 26))
+                  (call $stringsEqual (i32.load offset=52 (local.get $target)) (i32.load offset=56 (local.get $target))
+                    (i32.const 0x036ffea0) (i32.const 6)))))
+            (then (return (i32.const 1))))
+          (if (local.get $programs) (then
+            (local.set $stages (call $svgFilterCompile (local.get $target) (local.get $start) (local.get $length)))
+            (if (i32.lt_s (local.get $stages) (i32.const 0)) (then (return (i32.const -1))))
+            (local.set $output (call $allocateTransient (i32.mul (local.get $stages) (global.get $SVG_FILTER_STAGE_BYTES))))
+            (memory.copy (local.get $output) (global.get $svgFilterStages) (i32.mul (local.get $stages) (global.get $SVG_FILTER_STAGE_BYTES)))
+            (i32.store (i32.add (local.get $programs) (i32.shl (local.get $index) (i32.const 3))) (local.get $output))
+            (i32.store offset=4 (i32.add (local.get $programs) (i32.shl (local.get $index) (i32.const 3))) (local.get $stages))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $spans)))
+          ;; The message: its fixed text, the url(), then each element
+          ;; child's local name.
+          (local.set $size (i32.add (i32.const 60) (local.get $length)))
+          (local.set $child (i32.load offset=20 (local.get $target)))
+          (block $measured (loop $measure
+            (br_if $measured (i32.eqz (local.get $child)))
+            (local.set $childNode (call $scopeNode (local.get $child)))
+            (if (i32.eq (i32.load (local.get $childNode)) (i32.const 1))
+              (then (local.set $size (i32.add (local.get $size) (i32.add (i32.load offset=56 (local.get $childNode)) (i32.const 2))))))
+            (local.set $child (i32.load offset=32 (local.get $childNode)))
+            (br $measure)))
+          (local.set $output (call $allocateTransient (local.get $size)))
+          (memory.copy (local.get $output) (i32.const 0x036ffe58) (i32.const 39))
+          (memory.copy (i32.add (local.get $output) (i32.const 39)) (local.get $start) (local.get $length))
+          (local.set $cursor (i32.add (local.get $output) (i32.add (i32.const 39) (local.get $length))))
+          (memory.copy (local.get $cursor) (i32.const 0x036ffe80) (i32.const 21))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 21)))
+          (local.set $first (i32.const 1))
+          (local.set $child (i32.load offset=20 (local.get $target)))
+          (block $written (loop $write
+            (br_if $written (i32.eqz (local.get $child)))
+            (local.set $childNode (call $scopeNode (local.get $child)))
+            (if (i32.eq (i32.load (local.get $childNode)) (i32.const 1))
+              (then
+                (if (i32.eqz (local.get $first))
+                  (then
+                    (memory.copy (local.get $cursor) (i32.const 0x036ffe98) (i32.const 2))
+                    (local.set $cursor (i32.add (local.get $cursor) (i32.const 2)))))
+                (local.set $first (i32.const 0))
+                (memory.copy (local.get $cursor) (i32.load offset=52 (local.get $childNode)) (i32.load offset=56 (local.get $childNode)))
+                (local.set $cursor (i32.add (local.get $cursor) (i32.load offset=56 (local.get $childNode))))))
+            (local.set $child (i32.load offset=32 (local.get $childNode)))
+            (br $write)))
+          (call $setError (i32.const 9) (local.get $output) (i32.sub (local.get $cursor) (local.get $output)) (i32.const 0) (i32.const 0))
+          (return (i32.const -1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $spans)))
+    (i32.const 0))
+  ;; Whitespace or a quote around a url() reference.
+  (func $paintFilterReferenceSpace (param $byte i32) (result i32)
+    (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9)))
+      (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))))
+  (data (i32.const 0x036ffe58) "SVG filter elements are not supported: ")
+  (data (i32.const 0x036ffe80) " names a <filter> of ")
+  (data (i32.const 0x036ffe98) ", ")
+  (data (i32.const 0x036ffea0) "filter")
+
+  ;; filter, then backdrop-filter, of element $node, in one filter
+  ;; block: the backdrop entries follow the filter entries.
+  (func $paintWriteFilters (param $store i32) (param $node i32) (result i32)
     (local $filterItems i32) (local $filterCount i32) (local $backdropItems i32) (local $backdropCount i32)
     (local $count i32) (local $index i32) (local $items i32) (local $item i32) (local $slot i32) (local $block i32)
+    (local $references i32) (local $programs i32) (local $filterEntries i32) (local $entry i32) (local $stages i32)
     (call $paintFilterSpans (local.get $store) (i32.const 0x03607fb8) (i32.const 6))
     (local.set $filterItems (global.get $paintFilterItems)) (local.set $filterCount (global.get $paintFilterCount))
+    (if (i32.gt_s (local.get $filterCount) (i32.const 0)) (then
+      (local.set $programs (call $allocateTransient (i32.shl (local.get $filterCount) (i32.const 3))))
+      (memory.fill (local.get $programs) (i32.const 0) (i32.shl (local.get $filterCount) (i32.const 3)))
+      (local.set $references (call $paintFilterReferences (local.get $node) (local.get $filterItems) (local.get $filterCount) (local.get $programs)))
+      (if (i32.lt_s (local.get $references) (i32.const 0)) (then (return (i32.const 0))))
+      (if (local.get $references) (then (local.set $filterCount (i32.const 0))))
+      ;; The entries of the filter list: one for a function, those of the
+      ;; stages for a program.
+      (block $counted (loop $entries
+        (br_if $counted (i32.ge_u (local.get $index) (local.get $filterCount)))
+        (local.set $filterEntries (i32.add (local.get $filterEntries)
+          (select (i32.mul (i32.load offset=4 (i32.add (local.get $programs) (i32.shl (local.get $index) (i32.const 3)))) (global.get $ENGINE_FILTER_SVG_STAGE_ENTRIES))
+            (i32.const 1)
+            (i32.load (i32.add (local.get $programs) (i32.shl (local.get $index) (i32.const 3)))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+      (local.set $index (i32.const 0))))
     (call $paintFilterSpans (local.get $store) (i32.const 0x036d4130) (i32.const 14))
     (local.set $backdropItems (global.get $paintFilterItems)) (local.set $backdropCount (global.get $paintFilterCount))
+    (if (i32.gt_s (local.get $backdropCount) (i32.const 0)) (then
+      (local.set $references (call $paintFilterReferences (local.get $node) (local.get $backdropItems) (local.get $backdropCount) (i32.const 0)))
+      (if (i32.lt_s (local.get $references) (i32.const 0)) (then (return (i32.const 0))))
+      (if (local.get $references) (then (local.set $backdropCount (i32.const 0))))))
     (if (i32.or (i32.lt_s (local.get $filterCount) (i32.const 0)) (i32.lt_s (local.get $backdropCount) (i32.const 0)))
       (then (return (call $gridFail (i32.const 0x03607f80) (i32.const 27)))))
-    (local.set $count (i32.add (local.get $filterCount) (local.get $backdropCount)))
+    (local.set $count (i32.add (local.get $filterEntries) (local.get $backdropCount)))
     (if (i32.eqz (local.get $count)) (then (return (i32.const 1))))
+    ;; The engine counts the filter entries in a byte.
+    (if (i32.gt_u (local.get $filterEntries) (i32.const 255))
+      (then (return (i32.add (call $svgFilterFail (global.get $SVG_FILTER_REASON_LIMIT) (i32.const 0) (i32.const 0)) (i32.const 1)))))
     (local.set $block (call $engineBlockBegin (i32.const 6)))
     (if (i32.eqz (call $engineBlockReserve (local.get $block) (i32.mul (local.get $count) (global.get $ENGINE_FILTER_ENTRY_SIZE))))
       (then (return (i32.const 0))))
+    (memory.fill (local.get $block) (i32.const 0) (i32.mul (local.get $count) (global.get $ENGINE_FILTER_ENTRY_SIZE)))
     (block $done (loop $functions
-      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (br_if $done (i32.ge_u (local.get $index) (i32.add (local.get $filterCount) (local.get $backdropCount))))
       (local.set $items (local.get $filterItems)) (local.set $item (local.get $index))
       (if (i32.ge_u (local.get $index) (local.get $filterCount))
         (then (local.set $items (local.get $backdropItems)) (local.set $item (i32.sub (local.get $index) (local.get $filterCount)))))
-      (local.set $slot (i32.add (local.get $block) (i32.mul (local.get $index) (global.get $ENGINE_FILTER_ENTRY_SIZE))))
-      (memory.fill (local.get $slot) (i32.const 0) (global.get $ENGINE_FILTER_ENTRY_SIZE))
-      (if (i32.eqz (call $paintFilterFunction
-          (i32.load (i32.add (local.get $items) (i32.mul (local.get $item) (i32.const 8))))
-          (i32.load offset=4 (i32.add (local.get $items) (i32.mul (local.get $item) (i32.const 8))))
-          (local.get $slot)))
-        (then (return (call $gridFail (i32.const 0x03607f80) (i32.const 27)))))
+      (local.set $slot (i32.add (local.get $block) (i32.mul (local.get $entry) (global.get $ENGINE_FILTER_ENTRY_SIZE))))
+      (local.set $stages (i32.const 0))
+      (if (i32.lt_u (local.get $index) (local.get $filterCount))
+        (then (local.set $stages (i32.load offset=4 (i32.add (local.get $programs) (i32.shl (local.get $index) (i32.const 3)))))))
+      (if (local.get $stages)
+        (then
+          ;; A program's stages, each ENGINE_FILTER_SVG_STAGE_ENTRIES entries.
+          (memory.copy (local.get $slot) (i32.load (i32.add (local.get $programs) (i32.shl (local.get $index) (i32.const 3))))
+            (i32.mul (local.get $stages) (global.get $SVG_FILTER_STAGE_BYTES)))
+          (local.set $entry (i32.add (local.get $entry) (i32.mul (local.get $stages) (global.get $ENGINE_FILTER_SVG_STAGE_ENTRIES)))))
+        (else
+          (if (i32.eqz (call $paintFilterFunction
+              (i32.load (i32.add (local.get $items) (i32.mul (local.get $item) (i32.const 8))))
+              (i32.load offset=4 (i32.add (local.get $items) (i32.mul (local.get $item) (i32.const 8))))
+              (local.get $slot)))
+            (then (return (call $gridFail (i32.const 0x03607f80) (i32.const 27)))))
+          (local.set $entry (i32.add (local.get $entry) (i32.const 1)))))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $functions)))
-    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FILTER_COUNT) (local.get $filterCount))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FILTER_COUNT) (local.get $filterEntries))
     (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FILTER_OFFSET) (i32.const 0))
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_BACKDROP_FILTER_COUNT) (local.get $backdropCount))
     (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_BACKDROP_FILTER_OFFSET)
-      (i32.mul (local.get $filterCount) (global.get $ENGINE_FILTER_ENTRY_SIZE)))
+      (i32.mul (local.get $filterEntries) (global.get $ENGINE_FILTER_ENTRY_SIZE)))
     (call $engineBlockEnd (local.get $block) (i32.mul (local.get $count) (global.get $ENGINE_FILTER_ENTRY_SIZE)))
     (i32.const 1))
   (data (i32.const 0x03607f20) "\0abrightness\08contrast\08saturate\09grayscale\05sepia\06invert\0ahue-rotate\07opacity\04blur\0bdrop-shadow")

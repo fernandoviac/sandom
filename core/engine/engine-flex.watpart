@@ -177,9 +177,11 @@
   ;; flex-basis lengths size the content box.
   ;; $measuredMain is the item's natural content block size (border-box, from
   ;; $measureItemHeight) when Pass A ran a column measure for it, else -1.
+  ;; $crossDef/$crossAvail: the container's content-box cross size when
+  ;; definite ($flexItemCross), and $edgesCross the item's cross edges.
   (func $flexBaseMain (param $childIdx i32) (param $childPtr i32) (param $isRow i32)
         (param $basisTag i32) (param $mainSize f32) (param $edgesMain f32)
-        (param $measuredMain f32) (result f32)
+        (param $measuredMain f32) (param $crossDef i32) (param $crossAvail f32) (param $edgesCross f32) (result f32)
     (local $sizeTag i32) (local $sizeTagOff i32) (local $sizeOff i32)
     (local $percentageOff i32) (local $boxSizing i32) (local $v f32)
     ;; The item's main-size style field (width for row, height for column).
@@ -249,6 +251,13 @@
         (if (f32.ge (local.get $measuredMain) (f32.const 0))
           (then (return (local.get $measuredMain))))
         (return (local.get $edgesMain))))
+    ;; A preferred aspect ratio and a definite cross size give the flex
+    ;; base size through the ratio (css-flexbox-1 §9.2.3.B).
+    (if (i32.eq (local.get $sizeTag) (global.get $TAG_AUTO))
+      (then
+        (local.set $v (call $flexRatioMain (local.get $childIdx) (local.get $childPtr) (local.get $isRow)
+          (local.get $crossDef) (local.get $crossAvail) (local.get $edgesMain) (local.get $edgesCross)))
+        (if (f32.ge (local.get $v) (f32.const 0)) (then (return (local.get $v))))))
     ;; auto + auto main size → max-content. For row that's the intrinsic MAX
     ;; (border-box width). For column the main is BLOCK size — Pass A ran a
     ;; measure layout ($measureItemHeight at the item's resolved cross width,
@@ -262,14 +271,38 @@
       (then (return (local.get $measuredMain))))
     (local.get $edgesMain))
 
+;; The border-box main size that an item with a preferred aspect ratio
+  ;; and a definite cross size takes through the ratio from its inner cross
+  ;; size (css-flexbox-1 §9.2.3.B, the transferred size of §4.5): an svg
+  ;; sized by its viewBox, or an empty box with aspect-ratio, beside a
+  ;; definite height. -1 for an item without a ratio or a definite cross
+  ;; size ($flexItemCross, against $crossDef/$crossAvail).
+  (func $flexRatioMain (param $childIdx i32) (param $childPtr i32) (param $isRow i32)
+        (param $crossDef i32) (param $crossAvail f32) (param $edgesMain f32) (param $edgesCross f32) (result f32)
+    (local $cross f32) (local $boxSizing i32)
+    (if (i32.eqz (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_ASPECT_RATIO_HAS))))
+      (then (return (f32.const -1))))
+    (local.set $cross (call $flexItemCross (local.get $childIdx) (local.get $childPtr) (local.get $isRow)
+      (local.get $crossDef) (local.get $crossAvail)))
+    (if (f32.lt (local.get $cross) (f32.const 0)) (then (return (f32.const -1))))
+    (local.set $cross (call $fmax (f32.sub (local.get $cross) (local.get $edgesCross)) (f32.const 0)))
+    (local.set $boxSizing (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_BOX_SIZING))))
+    (f32.add (local.get $edgesMain)
+      (if (result f32) (local.get $isRow)
+        (then (call $aspectRatioContentWidth (local.get $childPtr) (local.get $cross)
+          (local.get $boxSizing) (local.get $edgesMain) (local.get $edgesCross)))
+        (else (call $aspectRatioContentHeight (local.get $childPtr) (local.get $cross)
+          (local.get $boxSizing) (local.get $edgesCross) (local.get $edgesMain))))))
+
   ;; Min MAIN size (border-box): explicit length min, else automatic minimum =
   ;; min(content-size, specified-size). Row content-size = intrinsic MIN;
   ;; column content-size = the measured content block size ($measuredMain,
   ;; from Pass A's $measureItemHeight run; -1 when no measure happened).
   (func $flexMinMain (param $childIdx i32) (param $childPtr i32) (param $isRow i32)
-        (param $edgesMain f32) (param $base f32) (param $measuredMain f32) (result f32)
+        (param $edgesMain f32) (param $base f32) (param $measuredMain f32)
+        (param $crossDef i32) (param $crossAvail f32) (param $edgesCross f32) (result f32)
     (local $minTag i32) (local $minOff i32) (local $sizeTag i32) (local $contentSug f32) (local $specSug f32)
-    (local $boxSizing i32) (local $minV f32)
+    (local $boxSizing i32) (local $minV f32) (local $transferred f32)
     (local.set $boxSizing (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_BOX_SIZING))))
     (if (local.get $isRow)
       (then (local.set $minTag (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_MIN_W_TAG))))
@@ -376,7 +409,18 @@
     (if (call $lengthPairIsDefinite (local.get $sizeTag)
           (f32.load (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_PERCENT))) (i32.const 0))
       (then (local.set $specSug (local.get $base)))
-      (else (local.set $specSug (local.get $contentSug))))
+      (else
+        ;; Without a specified size suggestion, replaced content takes the
+        ;; smaller of its content size suggestion and its transferred size
+        ;; suggestion: the size its definite cross size gives through its
+        ;; aspect ratio (css-flexbox-1 §4.5, $flexRatioMain).
+        (if (call $replacedContent (local.get $childPtr))
+          (then
+            (local.set $transferred (call $flexRatioMain (local.get $childIdx) (local.get $childPtr) (local.get $isRow)
+              (local.get $crossDef) (local.get $crossAvail) (local.get $edgesMain) (local.get $edgesCross)))
+            (if (f32.ge (local.get $transferred) (f32.const 0))
+              (then (local.set $contentSug (call $fmin (local.get $contentSug) (local.get $transferred)))))))
+        (local.set $specSug (local.get $contentSug))))
     (call $flexAutoMinClamp (local.get $childPtr) (local.get $isRow) (local.get $edgesMain)
       (call $fmin (local.get $contentSug) (local.get $specSug))))
 
@@ -557,8 +601,18 @@
         ;; border-box maxWidth/maxHeight below its edges clamped too small,
         ;; Slice 5.2 fuzz Tree #354).
         (return (call $flexClampCross (local.get $childPtr) (local.get $isRow) (local.get $v)))))
-    (if (i32.eq (local.get $tag) (global.get $TAG_MAX_CONTENT))
-      (then (return (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MAX)))))))
+    ;; A content keyword cross size. In a column the cross axis is the
+    ;; item's inline axis: min-content and max-content are its intrinsic
+    ;; widths (border-box). In a row it is the block axis, where the
+    ;; keywords are the automatic block size (CSS Sizing 3 §3.2): -1, which
+    ;; the caller measures and does not stretch. The intrinsic width there
+    ;; made a size-max badge as tall as it is wide.
+    (if (i32.eqz (local.get $isRow))
+      (then
+        (if (i32.eq (local.get $tag) (global.get $TAG_MAX_CONTENT))
+          (then (return (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MAX)))))))
+        (if (i32.eq (local.get $tag) (global.get $TAG_MIN_CONTENT))
+          (then (return (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MIN)))))))))
     (f32.const -1))   ;; auto
 
   ;; Bresenham-style LU diffuser (port of Blink's LayoutUnitDiffuser at
@@ -1775,7 +1829,7 @@
           (local.set $base (call $flexBaseMain
             (local.get $childIdx) (local.get $childPtr) (local.get $isRow)
             (local.get $basisTag) (local.get $mainSize) (local.get $edgesMain)
-            (local.get $measuredMain)))
+            (local.get $measuredMain) (local.get $crossDef) (local.get $crossSize) (local.get $edgesCross)))
 
           ;; Min/max main size (border-box). minMain: explicit length, else the
           ;; automatic minimum = min(content-size, specified-size). Row content
@@ -1783,7 +1837,7 @@
           ;; measured content block size. maxMain: explicit length or -1 (none).
           (local.set $minM (call $flexMinMain
             (local.get $childIdx) (local.get $childPtr) (local.get $isRow) (local.get $edgesMain) (local.get $base)
-            (local.get $measuredMain)))
+            (local.get $measuredMain) (local.get $crossDef) (local.get $crossSize) (local.get $edgesCross)))
           (local.set $maxM (call $flexMaxMain
             (local.get $childPtr) (local.get $isRow) (local.get $edgesMain)))
 
@@ -2322,10 +2376,11 @@
                 ;; auto — an auto cross margin absorbs the line's free space
                 ;; instead, so the item keeps its content cross size (Blink
                 ;; gates the stretch on FlexItem::HasAutoMarginsInCrossAxis).
-                ;; fit-content is a preferred cross size, never a stretchable
-                ;; auto cross size.
+                ;; A content keyword (min-content, max-content, fit-content)
+                ;; is a preferred cross size, never a stretchable auto cross
+                ;; size.
                 (if (i32.or
-                      (i32.eq (local.get $crossTag) (global.get $TAG_FIT_CONTENT))
+                      (call $sizeTagIsContentKeyword (local.get $crossTag))
                       (i32.or
                         (i32.ne (local.get $viol) (global.get $ALIGN_STRETCH))
                         (call $flexAutoMarginsCross (local.get $childPtr) (local.get $isRow))))
@@ -3798,8 +3853,13 @@
         (local.set $childIndex (i32.const 0))
         (block $childrenDone (loop $children
           (br_if $childrenDone (i32.ge_u (local.get $childIndex) (local.get $childCount)))
-          ;; Paged media: a child on another page adds no overflow here.
-          (if (call $pageNodeOff (i32.add (local.get $firstChild) (local.get $childIndex)))
+          ;; Paged media: a child on another page adds no overflow here. A
+          ;; display:none child has no box: the box its slot holds is
+          ;; whatever an earlier layout left there (a measure at another
+          ;; width), and adds nothing either.
+          (if (i32.or (call $pageNodeOff (i32.add (local.get $firstChild) (local.get $childIndex)))
+                (i32.eq (i32.load8_u (i32.add (call $nodePtrOf (i32.add (local.get $firstChild) (local.get $childIndex)))
+                  (global.get $NODE_DISPLAY))) (global.get $DISPLAY_NONE)))
             (then
               (local.set $childIndex (i32.add (local.get $childIndex) (i32.const 1)))
               (br $children)))
@@ -4438,6 +4498,7 @@
     (call $flowRecordsEnsure (local.get $nodeCount))
     (call $layoutCacheExtEnsure (local.get $nodeCount))
     (call $gridUsedTracksEnsure (local.get $nodeCount))
+    (call $gridOutOfFlowAreasEnsure (local.get $nodeCount))
     ;; A pass whose inputs are the last full pass's restores that pass's
     ;; geometry instead of recomputing it ($layoutPassReusable).
     ;; Page mode lays out the page its break tokens name, which the recorded
@@ -4820,18 +4881,21 @@
   (func $snapshotPristineGeometry (param $nodeCount i32)
     (local $nodeIndex i32) (local $meta i32) (local $positionBase i32)
     (local $positionBytes i32)
-    (memory.copy
-      (global.get $PRISTINE_BOX_BUFFER_BASE)
-      (global.get $COMPUTED_BOX_BUFFER_BASE)
-      (i32.mul (local.get $nodeCount) (global.get $BOX_SIZE)))
-    (memory.copy
-      (global.get $PRISTINE_TABLE_GRID_BOX_BASE)
-      (global.get $TABLE_GRID_BOX_BASE)
-      (i32.mul (local.get $nodeCount) (global.get $TABLE_GRID_BOX_ENTRY_SIZE)))
-    (memory.copy
-      (global.get $pristineFlowRecords)
-      (global.get $flowRecords)
-      (i32.mul (local.get $nodeCount) (global.get $FLOW_RECORD_SIZE)))
+    (if (global.get $pageActive)
+      (then (call $snapshotPristinePage (local.get $nodeCount)))
+      (else
+        (memory.copy
+          (global.get $PRISTINE_BOX_BUFFER_BASE)
+          (global.get $COMPUTED_BOX_BUFFER_BASE)
+          (i32.mul (local.get $nodeCount) (global.get $BOX_SIZE)))
+        (memory.copy
+          (global.get $PRISTINE_TABLE_GRID_BOX_BASE)
+          (global.get $TABLE_GRID_BOX_BASE)
+          (i32.mul (local.get $nodeCount) (global.get $TABLE_GRID_BOX_ENTRY_SIZE)))
+        (memory.copy
+          (global.get $pristineFlowRecords)
+          (global.get $flowRecords)
+          (i32.mul (local.get $nodeCount) (global.get $FLOW_RECORD_SIZE)))))
     (block $done (loop $tables
       (br_if $done (i32.ge_u (local.get $nodeIndex) (local.get $nodeCount)))
       (local.set $meta
@@ -4851,6 +4915,37 @@
             (local.get $positionBase))))
       (local.set $nodeIndex (i32.add (local.get $nodeIndex) (i32.const 1)))
       (br $tables))))
+
+  ;; A page lays out only the boxes on it; the pass zeroed the others. A
+  ;; layout-cache record of an earlier pass restores its subtree from the
+  ;; snapshot ($restorePristineSubtree), so the snapshot of a page keeps
+  ;; each box from the last pass that laid it: the boxes of this page
+  ;; replace theirs, and a box off this page (page byte bit 0) or only
+  ;; carried by it (bit 2) keeps the geometry of the page that laid it.
+  ;; Without this, a page laid out again after the later pages of the
+  ;; count restored the cached subtrees of its flex items as zero boxes.
+  (func $snapshotPristinePage (param $nodeCount i32)
+    (local $nodeIndex i32)
+    (block $done (loop $nodes
+      (br_if $done (i32.ge_u (local.get $nodeIndex) (local.get $nodeCount)))
+      (if (i32.eqz (i32.and (i32.load8_u (i32.add (global.get $pageOffBlock) (local.get $nodeIndex))) (i32.const 5)))
+        (then
+          (memory.copy
+            (i32.add (global.get $PRISTINE_BOX_BUFFER_BASE) (i32.mul (local.get $nodeIndex) (global.get $BOX_SIZE)))
+            (i32.add (global.get $COMPUTED_BOX_BUFFER_BASE) (i32.mul (local.get $nodeIndex) (global.get $BOX_SIZE)))
+            (global.get $BOX_SIZE))
+          (memory.copy
+            (i32.add (global.get $PRISTINE_TABLE_GRID_BOX_BASE)
+              (i32.mul (local.get $nodeIndex) (global.get $TABLE_GRID_BOX_ENTRY_SIZE)))
+            (i32.add (global.get $TABLE_GRID_BOX_BASE)
+              (i32.mul (local.get $nodeIndex) (global.get $TABLE_GRID_BOX_ENTRY_SIZE)))
+            (global.get $TABLE_GRID_BOX_ENTRY_SIZE))
+          (memory.copy
+            (i32.add (global.get $pristineFlowRecords) (i32.mul (local.get $nodeIndex) (global.get $FLOW_RECORD_SIZE)))
+            (i32.add (global.get $flowRecords) (i32.mul (local.get $nodeIndex) (global.get $FLOW_RECORD_SIZE)))
+            (global.get $FLOW_RECORD_SIZE))))
+      (local.set $nodeIndex (i32.add (local.get $nodeIndex) (i32.const 1)))
+      (br $nodes))))
 
   ;; Grow the working and the pristine flow records to $nodeCount nodes.
   ;; Both keep their records: a later pass restores cached subtrees from

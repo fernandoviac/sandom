@@ -5,6 +5,7 @@
   ;; The host resolves definitions (keyframes, timing) for those alone.
   (data (i32.const 0x036e7100) "animationName")
   (data (i32.const 0x036e7110) "animation")
+  (data (i32.const 0x036e711c) "none")
 
   ;; Whether $node's own computed field store holds an animationName entry
   ;; (pseudoKind 0: the element's stored record, resolved if stale), or the
@@ -45,9 +46,14 @@
       (loop $results
         (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
         (local.set $candidate (call $cascadeResultAt (local.get $i)))
-        (if (i32.or
-            (call $stringsEqual (i32.load offset=4 (local.get $candidate)) (i32.load offset=8 (local.get $candidate)) (i32.const 0x036e7100) (i32.const 13))
-            (call $stringsEqual (i32.load offset=4 (local.get $candidate)) (i32.load offset=8 (local.get $candidate)) (i32.const 0x036e7110) (i32.const 9)))
+        ;; A winner `none` names no animation: a page that turns its
+        ;; animations off (`*::before { animation: none }`) gives its
+        ;; pseudo-elements no candidates.
+        (if (i32.and
+            (i32.or
+              (call $stringsEqual (i32.load offset=4 (local.get $candidate)) (i32.load offset=8 (local.get $candidate)) (i32.const 0x036e7100) (i32.const 13))
+              (call $stringsEqual (i32.load offset=4 (local.get $candidate)) (i32.load offset=8 (local.get $candidate)) (i32.const 0x036e7110) (i32.const 9)))
+            (i32.eqz (call $htmlEqualInsensitive (i32.load offset=12 (local.get $candidate)) (i32.load offset=16 (local.get $candidate)) (i32.const 0x036e711c) (i32.const 4))))
           (then (local.set $verdict (i32.const 1)) (br $done)))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $results)))
@@ -164,6 +170,105 @@
       (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
       (br $children)))
     (i32.const 0))
+
+  ;; Whether a scope of the tree of element $rootHandle (document
+  ;; $documentHandle and the shadow roots in the tree) holds a rule that
+  ;; can give ::before or ::after an animation
+  ;; ($cssRulesDeclarePseudoAnimation). Without one, no pseudo-element of
+  ;; the tree is an animation candidate, and the content animation update
+  ;; resolves no pseudo-element cascade (a page that turns its animations
+  ;; off with *::before { animation: none } held one for each element).
+  ;; The document scope's verdict holds for the document's cascade
+  ;; generation; the shadow roots of the tree are walked each time, as a
+  ;; tree change brings them.
+  (global $animationPseudoDocument (mut i64) (i64.const 0))
+  (global $animationPseudoGeneration (mut i32) (i32.const -1))
+  (global $animationPseudoVerdict (mut i32) (i32.const 0))
+  (func $animationTreeDeclaresPseudoAnimation (param $documentHandle i64) (param $rootHandle i64) (result i32)
+    (local $node i32) (local $generation i32)
+    (local.set $node (call $requireNode (local.get $rootHandle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $generation (call $computedCascadeGeneration (local.get $node)))
+    (if (i32.eqz (i32.and (i64.eq (global.get $animationPseudoDocument) (local.get $documentHandle))
+          (i32.eq (global.get $animationPseudoGeneration) (local.get $generation))))
+      (then
+        (global.set $animationPseudoVerdict (call $cssScopeDeclaresPseudoAnimation (local.get $documentHandle)))
+        (global.set $animationPseudoDocument (local.get $documentHandle))
+        (global.set $animationPseudoGeneration (local.get $generation))))
+    (if (global.get $animationPseudoVerdict) (then (return (i32.const 1))))
+    (call $animationTreeShadowPseudoAnimation (i32.wrap_i64 (local.get $rootHandle))))
+  (func $animationTreeShadowPseudoAnimation (param $index i32) (result i32)
+    (local $node i32) (local $child i32) (local $shadow i32)
+    (local.set $node (call $slotNode (local.get $index)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (then
+        (local.set $shadow (i32.load offset=36 (local.get $node)))
+        (if (local.get $shadow) (then
+          (if (call $cssScopeDeclaresPseudoAnimation (call $handleForIndex (local.get $shadow))) (then (return (i32.const 1))))
+          (if (call $animationTreeShadowPseudoAnimation (local.get $shadow)) (then (return (i32.const 1))))))))
+    (local.set $child (i32.load offset=20 (local.get $node)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (call $animationTreeShadowPseudoAnimation (local.get $child)) (then (return (i32.const 1))))
+      (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
+      (br $children)))
+    (i32.const 0))
+  (func $cssScopeDeclaresPseudoAnimation (param $root i64) (result i32)
+    (local $scope i32) (local $index i32) (local $sheet i32)
+    (local.set $scope (call $cssActiveScope (local.get $root)))
+    (if (i32.eqz (local.get $scope)) (then (return (i32.const 0))))
+    (block $done (loop $sheets
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $scope))))
+      (local.set $sheet (call $cssRequireSheet
+        (i32.load (i32.add (i32.load offset=24 (local.get $scope)) (i32.mul (local.get $index) (i32.const 8))))))
+      (if (i32.eqz (local.get $sheet)) (then (return (i32.const 0))))
+      (if (call $cssRulesDeclarePseudoAnimation (i32.load offset=8 (local.get $sheet)) (i32.const 0)) (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $sheets)))
+    (i32.const 0))
+  ;; Whether a rule from $rule on, or a rule in one, can give ::before or
+  ;; ::after an animation: a style rule whose selector, or an enclosing
+  ;; style rule's ($pseudo), holds "before" or "after", with a declaration
+  ;; of a property whose name starts with "animation" and whose value is
+  ;; not none. A superset of the rules that do.
+  (func $cssRulesDeclarePseudoAnimation (param $rule i32) (param $pseudo i32) (result i32)
+    (local $inPseudo i32) (local $declaration i32)
+    (block $done (loop $rules
+      (br_if $done (i32.eqz (local.get $rule)))
+      (local.set $inPseudo (local.get $pseudo))
+      (if (i32.eq (i32.load offset=4 (local.get $rule)) (i32.const 1))
+        (then (local.set $inPseudo (i32.or (local.get $inPseudo)
+          (i32.or (call $animationTextHolds (i32.load offset=16 (local.get $rule)) (i32.load offset=20 (local.get $rule)) (i32.const 0x036e7180) (i32.const 6))
+            (call $animationTextHolds (i32.load offset=16 (local.get $rule)) (i32.load offset=20 (local.get $rule)) (i32.const 0x036e7188) (i32.const 5)))))))
+      (if (local.get $inPseudo)
+        (then
+          (local.set $declaration (i32.load offset=24 (local.get $rule)))
+          (block $declared (loop $declarations
+            (br_if $declared (i32.eqz (local.get $declaration)))
+            (if (i32.and
+                  (i32.ge_u (i32.load offset=8 (local.get $declaration)) (i32.const 9))
+                  (i32.and (call $htmlEqualInsensitive (i32.load offset=4 (local.get $declaration)) (i32.const 9) (i32.const 0x036e7110) (i32.const 9))
+                    (i32.eqz (call $htmlEqualInsensitive (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration))
+                      (i32.const 0x036e711c) (i32.const 4)))))
+              (then (return (i32.const 1))))
+            (local.set $declaration (i32.load (local.get $declaration)))
+            (br $declarations)))))
+      (if (call $cssRulesDeclarePseudoAnimation (i32.load offset=36 (local.get $rule)) (local.get $inPseudo)) (then (return (i32.const 1))))
+      (local.set $rule (i32.load (local.get $rule)))
+      (br $rules)))
+    (i32.const 0))
+  ;; Whether the $length bytes at $text hold $word in ASCII any case.
+  (func $animationTextHolds (param $text i32) (param $length i32) (param $word i32) (param $wordLength i32) (result i32)
+    (local $at i32)
+    (block $done (loop $positions
+      (br_if $done (i32.gt_s (i32.add (local.get $at) (local.get $wordLength)) (local.get $length)))
+      (if (call $htmlEqualInsensitive (i32.add (local.get $text) (local.get $at)) (local.get $wordLength) (local.get $word) (local.get $wordLength))
+        (then (return (i32.const 1))))
+      (local.set $at (i32.add (local.get $at) (i32.const 1)))
+      (br $positions)))
+    (i32.const 0))
+  (data (i32.const 0x036e7180) "before")
+  (data (i32.const 0x036e7188) "after")
 
   (data (i32.const 0x036e7120) "animation candidates require an element root")
   (data (i32.const 0x036e7150) "animation candidate pseudo kind is unknown")

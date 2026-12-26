@@ -1,0 +1,162 @@
+import { updateGeneratedFile } from "./generate-dom-interfaces.js";
+
+// The Unicode 17.0.0 Script (UAX #24), Word_Break (UAX #29) and
+// General_Category properties of the renderer engine
+// (core/engine/engine-unicode-scripts.watpart and
+// engine-unicode-words.watpart), from Scripts.txt, WordBreakProperty.txt
+// and DerivedGeneralCategory.txt.
+//
+// A code point the file does not list has the value 0: Unknown, Other and
+// Cn. Scripts are numbered by their first data line in Scripts.txt, from 1.
+export const WORD_BREAK_NAMES = Object.freeze([
+  "CR", "LF", "Newline", "Extend", "ZWJ", "Regional_Indicator", "Format", "Katakana",
+  "Hebrew_Letter", "ALetter", "Single_Quote", "Double_Quote", "MidNumLet", "MidLetter",
+  "MidNum", "Numeric", "ExtendNumLet", "WSegSpace",
+]);
+export const GENERAL_CATEGORY_NAMES = Object.freeze([
+  "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps",
+  "Pe", "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs",
+  "Co", "Cn",
+]);
+
+const CODE_POINT_LIMIT = 0x110000;
+// A run holds its first code point above VALUE_BITS bits of value.
+const VALUE_BITS = 8;
+
+function parseRange(text, line) {
+  const [first, last = first] = text.trim().split("..");
+  const start = parseInt(first, 16);
+  const end = parseInt(last, 16);
+  if (!(start >= 0 && end >= start && end < CODE_POINT_LIMIT)) {
+    throw new Error(`Invalid code point range in: ${line}`);
+  }
+  return [start, end];
+}
+
+// The value of every code point in the property file `text`, numbered by
+// `valueOf(name, line)`.
+function propertyValues(text, header, valueOf) {
+  if (!text.startsWith(header)) throw new Error(`Unicode property input must be UCD ${header.slice(2)}`);
+  const values = new Uint8Array(CODE_POINT_LIMIT);
+  for (const line of text.split("\n")) {
+    const source = line.split("#", 1)[0].trim();
+    if (!source) continue;
+    const [range, name] = source.split(";").map((field) => field.trim());
+    const [start, end] = parseRange(range, line);
+    values.fill(valueOf(name, line), start, end + 1);
+  }
+  return values;
+}
+
+function listedValue(names) {
+  return (name, line) => {
+    const index = names.indexOf(name);
+    if (index < 0) throw new Error(`Unknown property value ${name} in: ${line}`);
+    return index + 1;
+  };
+}
+
+// Returns [start, value] runs covering every code point, in order.
+function runs(values) {
+  const result = [];
+  for (let codePoint = 0; codePoint < CODE_POINT_LIMIT; codePoint++) {
+    if (codePoint === 0 || values[codePoint] !== values[codePoint - 1]) result.push([codePoint, values[codePoint]]);
+  }
+  return result;
+}
+
+export function unicodePropertyRuns({ scripts, wordBreak, generalCategory }) {
+  const scriptNumbers = new Map();
+  const scriptValues = propertyValues(scripts, "# Scripts-17.0.0.txt", (name) => {
+    if (!scriptNumbers.has(name)) scriptNumbers.set(name, scriptNumbers.size + 1);
+    return scriptNumbers.get(name);
+  });
+  if (scriptNumbers.size >= 1 << VALUE_BITS) throw new Error("Scripts.txt names more scripts than a run holds");
+  return {
+    scripts: runs(scriptValues),
+    scriptNumbers,
+    wordBreak: runs(propertyValues(wordBreak, "# WordBreakProperty-17.0.0.txt", listedValue(WORD_BREAK_NAMES))),
+    generalCategory: runs(propertyValues(
+      generalCategory,
+      "# DerivedGeneralCategory-17.0.0.txt",
+      listedValue(GENERAL_CATEGORY_NAMES),
+    )),
+  };
+}
+
+function table(segment, base, count, propertyRuns) {
+  const bytes = new Uint8Array(propertyRuns.length * 4);
+  const view = new DataView(bytes.buffer);
+  propertyRuns.forEach(([start, value], index) => view.setUint32(index * 4, (start << VALUE_BITS) | value, true));
+  const rows = [];
+  for (let offset = 0; offset < bytes.length; offset += 64) {
+    rows.push('    "' + [...bytes.subarray(offset, offset + 64)].map((byte) => "\\" + byte.toString(16).padStart(2, "0")).join("") + '"');
+  }
+  return `  (global $${base} (mut i32) (i32.const 0))
+  (global $${count} i32 (i32.const ${propertyRuns.length}))
+  (data $${segment}
+${rows.join("\n")})
+  (func $${segment}Ensure (result i32)
+    (if (i32.eqz (global.get $${base}))
+      (then
+        (global.set $${base} (call $hb_malloc (i32.const ${bytes.length})))
+        ;; The allocator reports exhaustion with a null pointer.
+        (if (i32.eqz (global.get $${base})) (then (unreachable)))
+        (memory.init $${segment} (global.get $${base}) (i32.const 0) (i32.const ${bytes.length}))
+        (data.drop $${segment})))
+    (global.get $${base}))
+`;
+}
+
+export function generateUnicodePropertiesData(inputs) {
+  const { scripts, scriptNumbers, wordBreak, generalCategory } = unicodePropertyRuns(inputs);
+  const common = scriptNumbers.get("Common");
+  const inherited = scriptNumbers.get("Inherited");
+  if (!common || !inherited) throw new Error("Scripts.txt must name Common and Inherited");
+  return `  ;; Generated by core/tools/generate-unicode-properties-data.js from Unicode
+  ;; 17.0.0 Scripts.txt, WordBreakProperty.txt and DerivedGeneralCategory.txt;
+  ;; passive, lazy, instance-owned. Each u32 run holds its first code point
+  ;; in bits ${VALUE_BITS}-${VALUE_BITS + 20} and its value in bits 0-${VALUE_BITS - 1}; run 0 starts at U+0000.
+  ;; Each Ensure function copies its table to the heap on first use and
+  ;; returns its address.
+  ;;
+  ;; Script numbers count the scripts in the order of their first line in
+  ;; Scripts.txt, from 1; 0 is Unknown. Common is ${common}, Inherited ${inherited}.
+  (global $UNICODE_SCRIPT_COMMON i32 (i32.const ${common}))
+  (global $UNICODE_SCRIPT_INHERITED i32 (i32.const ${inherited}))
+${table("unicodeScriptData", "unicodeScriptBase", "UNICODE_SCRIPT_RUN_COUNT", scripts)}
+${table("unicodeWordBreakData", "unicodeWordBreakBase", "UNICODE_WORD_BREAK_RUN_COUNT", wordBreak)}
+${table("unicodeCategoryData", "unicodeCategoryBase", "UNICODE_CATEGORY_RUN_COUNT", generalCategory)}
+  ;; The value of $codePoint in the run table $runs of $count runs: the
+  ;; value of the last run starting at or before it.
+  (func $unicodeRunValue (param $runs i32) (param $count i32) (param $codePoint i32) (result i32)
+    (local $low i32) (local $high i32) (local $middle i32)
+    (local.set $high (local.get $count))
+    (block $found (loop $search
+      (br_if $found (i32.le_u (i32.sub (local.get $high) (local.get $low)) (i32.const 1)))
+      (local.set $middle (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+      (if (i32.le_u
+            (i32.shr_u (i32.load (i32.add (local.get $runs) (i32.shl (local.get $middle) (i32.const 2)))) (i32.const ${VALUE_BITS}))
+            (local.get $codePoint))
+        (then (local.set $low (local.get $middle)))
+        (else (local.set $high (local.get $middle))))
+      (br $search)))
+    (i32.and
+      (i32.load (i32.add (local.get $runs) (i32.shl (local.get $low) (i32.const 2))))
+      (i32.const ${(1 << VALUE_BITS) - 1})))
+`;
+}
+
+export async function writeUnicodePropertiesData(check = false) {
+  const read = (name) => Deno.readTextFile(new URL(`../data/unicode/17.0.0/${name}`, import.meta.url));
+  const [scripts, wordBreak, generalCategory] = await Promise.all([
+    read("Scripts.txt"),
+    read("WordBreakProperty.txt"),
+    read("DerivedGeneralCategory.txt"),
+  ]);
+  await updateGeneratedFile(
+    new URL("../engine/engine-unicode-properties-data.watpart", import.meta.url),
+    generateUnicodePropertiesData({ scripts, wordBreak, generalCategory }),
+    check,
+  );
+}

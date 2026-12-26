@@ -1,10 +1,13 @@
-import { elementTransform, serializeToScene } from "./serialize.js";
+import { elementTransform, publishScene, sceneOfPublication, serializeToScene } from "./serialize.js";
+import { defineHostSlots } from "./host-slots.js";
+import { Webgl2ContextLostError } from "../webgl2-device.js";
 import { SandomHostError } from "../host/contract.js";
 import { validateClosedRecord } from "../closed-record.js";
 import { microtaskCheckpoint } from "./microtask-checkpoint.js";
 import { hostClearTimeout, hostNow, hostSetTimeout, hostTimeOrigin } from "../host-clock.js";
 import { sharedDomCore } from "../dom-wasm/core.js";
 import { createFrameComparisonSession } from "../gpu-frame-comparison.js";
+import { readbackTextureImage } from "../rasterize.js";
 import { readDocumentOutline } from "./document-outline.js";
 import { selectPaintRecord } from "./paint-projection.js";
 import { findNext, findText, setErrorRanges, setTargetText } from "./highlights.js";
@@ -22,23 +25,20 @@ import {
   observerLayout,
 } from "./rendering-observers.js";
 import {
-  animationsForElement,
   createDOMAnimation,
-  removeReplacedAnimations,
   takePendingAnimations,
 } from "./animation.js";
-import { isPseudoElementTarget, pseudoElementTarget } from "./pseudo-element-target.js";
+import { animationTargetOf, isPseudoElementTarget, pseudoElementTarget } from "./pseudo-element-target.js";
 import { sendSpellcheckRequests } from "./spellcheck.js";
 import { sendPickerRequest } from "./host-picker.js";
-import { createEvent, createEventUsing, dispatchEvent, SDAnimationPlaybackEvent } from "./events.js";
+import { createEvent, createEventUsing, dispatchEvent, SDAnimationPlaybackEvent, setAnimationPlaybackFields } from "./events.js";
 import { dispatchFrameEvent } from "./input-run-driver.js";
 import { scheduleFocusFixup } from "./input-activation.js";
-import { computeLayoutBoxes } from "./live-geometry.js";
+import { layOutForSurface } from "./live-geometry.js";
 import { SandomViewport } from "./viewport.js";
 import { snapshotScrollbars } from "./scrollbars.js";
 import { paintScrollbars } from "./scrollbar-paint.js";
 import { assertScrollbarStyle, ScrollbarVisibility } from "./scrollbar-visibility.js";
-import { sampleScrollTimeline } from "./scroll-timeline.js";
 import { pageBox, pageCounters, pageMarginBoxes, parsePageRules, releasePageRules } from "./page-rules.js";
 import { pageOfPoint, pointOfPage } from "./page-stack.js";
 import {
@@ -67,7 +67,6 @@ import { buildGeometryFrameSuccessor, EMPTY_SCROLLBAR_TAIL, selectionRectangles 
 import { FRAME_TRANSITIONS_FRAME, FRAME_TRANSITIONS_READ, FrameTransitions } from "./frame-transitions.js";
 import {
   AnimationValue,
-  deferAnimationBinding,
   animationFillMode,
   keyframeMember,
   KEYFRAME_MEMBER,
@@ -79,6 +78,8 @@ import * as motionCaptureBinary from "../wasm/motion-capture-binary.js";
 import { createFrameBindings } from "./dom-bindings.generated.js";
 import { layoutConstant, moduleLayoutConstants } from "../wasm/layout-table.js";
 import { nodeMember } from "./node-members.js";
+import { timeControlOfClock } from "./time-control.js";
+import { documentScripts } from "./scripts.js";
 
 // The names of the codes of a viewport_conditions_take entry
 // (viewport-conditions.watpart).
@@ -111,6 +112,7 @@ const FRAME_OUTCOME_DONE = layoutConstant("FRAME_OUTCOME_DONE");
 const FRAME_FACT_GEOMETRY_CHANGED = layoutConstant("FRAME_FACT_GEOMETRY_CHANGED");
 const FRAME_FACT_OBSERVER_MUTATION = layoutConstant("FRAME_FACT_OBSERVER_MUTATION");
 const FRAME_FACT_RESIZE_SKIPPED = layoutConstant("FRAME_FACT_RESIZE_SKIPPED");
+const FRAME_FACT_RESIZE_DELIVERED = layoutConstant("FRAME_FACT_RESIZE_DELIVERED");
 const FRAME_FACT_PREPARATION_CHANGED = layoutConstant("FRAME_FACT_PREPARATION_CHANGED");
 const SCROLL_MOTION_MOMENTUM = layoutConstant("SCROLL_MOTION_MOMENTUM");
 const SCROLL_MOTION_INTERACTION = layoutConstant("SCROLL_MOTION_INTERACTION");
@@ -131,6 +133,7 @@ const SCENE_BOX_TEXT = layoutConstant("SCENE_BOX_TEXT");
 const SYNC_LAYOUT_OFFER = layoutConstant("SYNC_LAYOUT_OFFER");
 const SYNC_LAYOUT_PEEK = layoutConstant("SYNC_LAYOUT_PEEK");
 const SYNC_LAYOUT_TAKE = layoutConstant("SYNC_LAYOUT_TAKE");
+const SYNC_LAYOUT_LAID_OUT = layoutConstant("SYNC_LAYOUT_LAID_OUT");
 // The restyle counters a frame reports, in the order of its counts.
 const FRAME_RESTYLE_COUNTS = Object.freeze(["RESTYLE_COUNT_ELEMENTS", "RESTYLE_COUNT_PSEUDO_ELEMENTS",
   "RESTYLE_COUNT_PUBLICATION_ROWS", "RESTYLE_COUNT_SCENE_ELEMENTS", "RESTYLE_COUNT_SCENE_BOXES",
@@ -157,6 +160,9 @@ const FRAME_WORK_SNAP_CHECK = layoutConstant("FRAME_WORK_SNAP_CHECK");
 const FRAME_WORK_SCROLL_INTERACTION = layoutConstant("FRAME_WORK_SCROLL_INTERACTION");
 const FRAME_WORK_TIMERS = layoutConstant("FRAME_WORK_TIMERS");
 const FRAME_WORK_FOLLOW = layoutConstant("FRAME_WORK_FOLLOW");
+const TIME_KIND_CLOCK = layoutConstant("TIME_KIND_CLOCK");
+const TIME_KIND_ANIMATION_FRAMES = layoutConstant("TIME_KIND_ANIMATION_FRAMES");
+const TIME_KIND_FRAMES = layoutConstant("TIME_KIND_FRAMES");
 const FRAME_CLOCK_FRAMES_NOW = layoutConstant("FRAME_CLOCK_FRAMES_NOW");
 const FRAME_CLOCK_TIMERS_AWAIT_FRAME = layoutConstant("FRAME_CLOCK_TIMERS_AWAIT_FRAME");
 const FRAME_RETAINED_CLEAN_SCENE_REUSE = layoutConstant("FRAME_RETAINED_CLEAN_SCENE_REUSE");
@@ -172,11 +178,9 @@ const FRAME_RETAINED_UNCHANGED_INPUTS = layoutConstant("FRAME_RETAINED_UNCHANGED
 const FRAME_RETAINED_ANIMATION_WORK = layoutConstant("FRAME_RETAINED_ANIMATION_WORK");
 const FRAME_RETAINED_MOMENTUM = layoutConstant("FRAME_RETAINED_MOMENTUM");
 const FRAME_RETAINED_RESULT_ANIMATES = layoutConstant("FRAME_RETAINED_RESULT_ANIMATES");
-const FRAME_RETAINED_NO_PENDING_DECLARATIONS = layoutConstant("FRAME_RETAINED_NO_PENDING_DECLARATIONS");
 const FRAME_RETAINED_RESULT_ARTIFACT = layoutConstant("FRAME_RETAINED_RESULT_ARTIFACT");
 const FRAME_RETAINED_WANTS_ARTIFACT = layoutConstant("FRAME_RETAINED_WANTS_ARTIFACT");
 const FRAME_RETAINED_RESULT_PIXELS = layoutConstant("FRAME_RETAINED_RESULT_PIXELS");
-const FRAME_RETAINED_WEBGL2 = layoutConstant("FRAME_RETAINED_WEBGL2");
 const FRAME_RETAINED_FORCED = layoutConstant("FRAME_RETAINED_FORCED");
 const FRAME_CAPTURE_SURFACE = layoutConstant("FRAME_CAPTURE_SURFACE");
 const FRAME_CAPTURE_MOTION = layoutConstant("FRAME_CAPTURE_MOTION");
@@ -356,6 +360,9 @@ function effectPhase(exports, external, activeTimeMilliseconds, durationMillisec
   };
 }
 
+// The members of a keyframe of getKeyframes() other than its values.
+const KEYFRAME_MEMBERS = new Set(["offset", "computedOffset", "easing", "composite"]);
+
 function createMotionModel(surface) {
   if (surface._preparedState === null) {
     throw new Error("inspectMotion() requires prepared render state");
@@ -365,7 +372,7 @@ function createMotionModel(surface) {
   const effects = [];
   const scheduleEffects = [];
 
-  for (const animation of [...surface._animations, ...surface._frameTransitions.animationViews()]) {
+  for (const animation of surface._frameTransitions.animationViews()) {
     if (animation.playState === "idle" || animation.playState === "finished") {
       continue;
     }
@@ -567,10 +574,12 @@ function createMotionModel(surface) {
       iterationCount: 1,
       endTimeMilliseconds: endTime,
       keyframeOffsets: Object.freeze([0, 1]),
-      keyframes: normalizeMotionKeyframes([
-        { offset: 0, [propertyName]: String(animation._transitionValues[0]) },
-        { offset: 1, [propertyName]: String(animation._transitionValues[1]) },
-      ]),
+      // The start and end values of the transition's keyframes
+      // (frame_animation_keyframes), each its one value.
+      keyframes: normalizeMotionKeyframes(surface._frameTransitions.effectKeyframes(animation).map((keyframe) => ({
+        offset: keyframe.offset,
+        [propertyName]: Object.entries(keyframe).find(([name]) => !KEYFRAME_MEMBERS.has(name))[1],
+      }))),
       direction: "normal",
       fill: "none",
       easing: animation._timing.easing ?? "linear",
@@ -617,6 +626,39 @@ function rootKind(root) {
 }
 // The document whose stylesheets style a surface root: the root itself for a
 // document, else its owner document, whether or not the root is attached.
+// The registry key of a surface's environment (width x height @
+// deviceScale): the first live surface of an environment holds it, and
+// each further surface of that environment over the same root holds
+// `${key}#follower:N`, so that a lookup by environment finds one surface.
+function environmentKeyOf(viewport) {
+  return `${viewport.width}x${viewport.height}@${viewport.deviceScale}`;
+}
+
+// Registers `surface` in `registry` at the environment key `canonical`, or
+// as a follower of the surface there. Returns its key.
+function registerSurface(registry, canonical, surface) {
+  let key = canonical;
+  for (let follower = 1; registry.has(key); follower++) key = `${canonical}#follower:${follower}`;
+  registry.set(key, surface);
+  return key;
+}
+
+// Removes `surface` from `registry`. When it held the environment key, its
+// first live follower takes the key.
+function unregisterSurface(registry, surface) {
+  if (!registry || registry.get(surface._environmentKey) !== surface) return;
+  registry.delete(surface._environmentKey);
+  if (surface._environmentKey !== surface._canonicalEnvironmentKey) return;
+  const prefix = `${surface._canonicalEnvironmentKey}#follower:`;
+  for (const [key, follower] of registry) {
+    if (!key.startsWith(prefix) || follower._shutdown) continue;
+    registry.delete(key);
+    follower._environmentKey = surface._canonicalEnvironmentKey;
+    registry.set(follower._environmentKey, follower);
+    return;
+  }
+}
+
 function surfaceDocument(root) {
   const document = nodeMember(root, "nodeType") === 9 ? root : nodeMember(root, "ownerDocument");
   if (!document) {
@@ -1056,6 +1098,15 @@ class DOMRenderSurface {
       root = documentElement;
     }
     const clock = surfaceClockSource(options, nodeMember(root, "ownerDocument"));
+    // A frame whose raster plan another renderer draws sends each 2D
+    // canvas as its command list, and each SVG image as its drawing: the
+    // document keeps the recorder, its canvases keep their whole lists, and
+    // an image load gives a canvas the drawing of an SVG image
+    // (canvas-2d.md, "Recorded command lists").
+    if (onRasterPlan !== null) {
+      const recordedDocument = nodeMember(root, "nodeType") === 9 ? root : nodeMember(root, "ownerDocument");
+      if (recordedDocument) (recordedDocument._rasterPlanRecorders ??= new Set()).add(onRasterPlan);
+    }
     this.viewport = viewport ?? new SandomViewport({
       width: viewportWidth,
       height: viewportHeight,
@@ -1092,32 +1143,22 @@ class DOMRenderSurface {
       ownerDocument._componentRenderSurface ??= this;
     }
     // Keyed surface registry: many live surfaces coexist over one root,
-    // one per environment (width x height @ deviceScale) — mirroring
+    // keyed by environment (width x height @ deviceScale): the first of an
+    // environment holds its key, and the others follow it — mirroring
     // DocumentSession.layout()'s per-(root, environment) worlds. The first
     // surface to claim the node slots is the primary: it owns every node's
     // _renderSurface pointer (interaction targeting, layout getters, and
     // scrolling address exactly one surface). Followers receive mutation
     // fanout through the primary (_broadcastMutation and
-    // _broadcastDisconnectSubtree below). Two surfaces at the SAME
-    // (root, environment) never coexist: the second construction rejects
-    // loudly; DocumentSession.render() serializes by shutting the existing
-    // occupant down before creating a replacement.
-    this._environmentKey =
-      `${this.viewport.width}x${this.viewport.height}@${this.viewport.deviceScale}`;
-    const surfaceRegistry = root._renderSurfaces ??= new Map();
-    this._canonicalEnvironmentKey = this._environmentKey;
-    if (frameTransaction) {
-      this._environmentKey +=
-        `#staged:${frameTransaction.id}:${frameTransaction.created.size}`;
-    }
-    if (surfaceRegistry.has(this._environmentKey)) {
-      throw new Error(
-        `createRenderSurface: root already has a live render surface for ` +
-          `environment ${this._environmentKey}`,
-      );
-    }
+    // _broadcastDisconnectSubtree below). Two surfaces at the same
+    // (root, environment), such as two pages of one paged document, each
+    // lay the document out; DocumentSession.render() replaces its own
+    // occupant of an environment instead.
+    this._canonicalEnvironmentKey = environmentKeyOf(this.viewport);
+    if (root._renderSurfaces === undefined) defineHostSlots(root, { _renderSurfaces: new Map() });
+    const surfaceRegistry = root._renderSurfaces;
     if (
-      surfaceRegistry.size > 0 &&
+      [...surfaceRegistry.values()].some((surface) => surface._canonicalEnvironmentKey !== this._canonicalEnvironmentKey) &&
       ownerDocument?._environmentObservations?.size > 0
     ) {
       throw new Error(
@@ -1126,7 +1167,10 @@ class DOMRenderSurface {
         }; one root cannot render under multiple environments.`,
       );
     }
-    surfaceRegistry.set(this._environmentKey, this);
+    this._environmentKey = frameTransaction
+      ? `${this._canonicalEnvironmentKey}#staged:${frameTransaction.id}:${frameTransaction.created.size}`
+      : registerSurface(surfaceRegistry, this._canonicalEnvironmentKey, this);
+    if (frameTransaction) surfaceRegistry.set(this._environmentKey, this);
     // Every live surface over a tree of this document, attached to it or
     // not: a stylesheet change reaches each one (SDDocument._invalidateStyles).
     this._document = surfaceDocument(root);
@@ -1138,6 +1182,20 @@ class DOMRenderSurface {
     this._nowIsHostTime = clock.real;
     this._requestFrame = clock.requestFrame;
     this._cancelFrame = clock.cancelFrame;
+    // The time control of the page, when the clock is one's
+    // (src/dom/time-control.js): the kinds it holds wait, and its steps run
+    // one frame each.
+    this._timeControl = timeControlOfClock(clock.now);
+    this._stepsRun = this._timeControl?.stepSequence ?? 0;
+    this._followTimeControl = () => {
+      if (this._shutdown) return;
+      // A released clock moves the animations and momentum scrolls that it
+      // held, and a step moves them one frame.
+      if (this._hasActiveAnimationWork() || this._scrollMomentum) this._dirty = true;
+      this._schedule();
+    };
+    this._timeControl?.addEventListener("change", this._followTimeControl);
+    this._timeControl?.addEventListener("step", this._followTimeControl);
     this._glyphResourceManager = glyphResourceManager;
     const sceneRendererRuntime = ownerDocument?._sandomSceneRendererRuntime ??
       null;
@@ -1264,6 +1322,8 @@ class DOMRenderSurface {
       geometryFrameSuccessorFrames: 0,
       geometryFrameRefusedEnvelope: 0,
       geometryFrameRefusedRevisions: 0,
+      geometryFrameRefusedRows: 0,
+      geometryFrameRefusedFragments: 0,
       // Frames whose frame geometry derived from a synchronous layout
       // read's live geometry (geometry_frame_successor) instead of a build.
       geometryReadSuccessorFrames: 0,
@@ -1398,6 +1458,9 @@ class DOMRenderSurface {
     this._eventTargetAtIndex = null;
     this._dirty = true;
     this._rendering = false;
+    // The ready promises that a frame settled after its microtask
+    // checkpoint; they resolve when the frame ends (_settleReadyAfterFrame).
+    this._readyAfterFrame = [];
     // The frame's animation microtask checkpoint runs (_render).
     this._animationCheckpoint = false;
     this._animationPromisesSettled = false;
@@ -1417,9 +1480,6 @@ class DOMRenderSurface {
     // The rows a synchronous layout moved the tracks from, by its rows
     // (_moveTracksToLayoutRows), until _runSyncLayout moves them back.
     this._layoutRowsReturn = null;
-    // Script animations whose targets a remap left without a row
-    // (_parkHiddenAnimations), until the next frame sets the rows.
-    this._parkedAnimations = null;
     this._elementAtIndex = [];
     this._computedSamples = root._domCore.status("computed_samples_create");
     this._lastBoxes = [];
@@ -1443,6 +1503,11 @@ class DOMRenderSurface {
     this._layoutTree = null;
     this._layoutTreeFor = null;
     this._syncLayout = null;
+    // The state under which a computed style read last laid the tree out
+    // (_layOutForRead), or null.
+    this._readLayoutState = null;
+    // The facts of the last check that found the read layout holding.
+    this._readLayoutHeld = null;
     // The serialization of the last transition planning, for the layout
     // read that follows it (_takePlannedSerialization), or null.
     this._plannedSerialization = null;
@@ -1497,7 +1562,7 @@ class DOMRenderSurface {
     // CSS-px rectangle of the scene the raster target covers; null
     // covers the full scene.
     this._visibleRectangle = null;
-    this._selectedRoot = null;
+    this._selectedRoots = null;
     this._selectedLayer = null;
     this._forceStateDelivery = false;
     this._currentTime = 0;
@@ -1505,18 +1570,14 @@ class DOMRenderSurface {
     // The frame sequence and style generation that a read last planned
     // transitions for (_readTransitions).
     this._readTransitionsKey = null;
-    this._provisionalTracks = new Map();
-    this._animations = [];
-    // Animations this surface adopted from a document's pending timeline
-    // (element.animate() before any surface existed). They hold until the
-    // first frame gives them a time to start from.
-    this._animationsAwaitingTimeline = new Set();
-    // Pause-pending animations: the next frame commits their pauses.
+    // Pause-pending animations whose pause script asked for: the next
+    // frame commits their pauses.
     this._animationsPausePending = new Set();
     // The pending animation event queue (Web Animations 1, section 4.4.18):
     // the finish and cancel events wait in it for the next update.
     this._pendingPlaybackEvents = [];
-    // The remove events of the update in progress (_updateAnimations).
+    // The remove events of the frame's replaced script animations
+    // (_queueRemoveEvent).
     this._pendingRemoveEvents = [];
     this._animationCancelingThroughEngine = null;
     this._pendingScrollSources = new NativeScrollCollection(this, SCROLL_COLLECTION.SOURCES);
@@ -1546,7 +1607,6 @@ class DOMRenderSurface {
     // rendered frame painted.
     this._toolHighlights = Object.freeze([]);
     this._toolHighlightsRendered = this._toolHighlights;
-    this._pendingAnimationDeclarations = [];
     this._animationFrameCore = root._domCore;
     this._animationFrameOwner = this._animationFrameCore.status(
       "animation_frame_surface_create",
@@ -1574,16 +1634,40 @@ class DOMRenderSurface {
     return this._root;
   }
 
-  // The page work that waits for the clock, for a host that advances an
-  // injected clock until the page settles: whether animation frame
-  // callbacks are registered, and the document time at which the earliest
-  // pending timeout is due (Infinity when none; intervals do not count).
-  // The animations are document.getAnimations().
+  // The page work that waits for the clock or the host, for a host that
+  // advances an injected clock until the page settles: whether animation
+  // frame callbacks are registered, the document time at which the
+  // earliest pending timeout is due (Infinity when none; intervals do not
+  // count), the resource loads in flight whose end queues a page task or
+  // continues page code (an image's fetch and decode, a linked style
+  // sheet's or a classic script's fetch, a page fetch until its body has
+  // arrived, a module graph's or a dynamic import's load), which
+  // resourceLoadsSettled() awaits, and whether the next frame's rendering
+  // update runs page code (renderingUpdate): a resize or scroll event is
+  // owed (a viewport resize queues one), or the document has resize or
+  // intersection observers and the frame may deliver to them (an
+  // observation awaits its first entry, or a change since the last frame
+  // other than a state restyle, such as :hover, may move their targets).
+  // A viewport resize changes no page state until that frame: a host that
+  // settles after one renders it, as a browser runs the rendering update
+  // after a window resize. The animations are document.getAnimations().
   pendingPageWork() {
+    const document = this._root.ownerDocument;
     return {
       animationFrameCallbacks: !!this._animationFrameCore.status("animation_frame_pending", this._animationFrameOwner),
-      nextTimeoutTime: this._root.ownerDocument?._documentTimers?.nextTimeoutTime ?? Infinity,
+      nextTimeoutTime: document?._documentTimers?.nextTimeoutTime ?? Infinity,
+      resourceLoads: document ? documentScripts(document).pageWork() : 0,
+      renderingUpdate: this._pendingScrollSources.size > 0 ||
+        (documentHasRenderingObservers(document) &&
+          (this._pendingObserverDelivery || (this._dirty && (this._hasNonStateMutation || this._forceFullInvalidation)))),
     };
+  }
+
+  // Settles once the document has no page work of pendingPageWork()'s
+  // resourceLoads: no host effect in flight and no queued task.
+  resourceLoadsSettled() {
+    const document = this._root.ownerDocument;
+    return document ? documentScripts(document).whenHostWorkSettled() : Promise.resolve();
   }
 
   get currentTime() {
@@ -1702,14 +1786,17 @@ class DOMRenderSurface {
     return this._layoutTree;
   }
 
-  // The paint extent of the subtree of `node` in the last delivered frame:
-  // the rectangle, in viewport CSS pixels, that holds every pixel the
-  // subtree paints (each draw's ink through its transforms, clips and
-  // filters; paint-projection.watpart, paint_extent), or null when it
-  // paints none. A viewport that holds the extent rounded out to whole
-  // device pixels holds the subtree's whole painting. The surface must
+  // The paint extent of the subtree of `node` in the last delivered frame,
+  // or of the subtrees of a list of nodes together; with `subtree: false`,
+  // of the draws of the nodes themselves, without their descendants (a
+  // box's background, border, shadow and outline, not its children's): the
+  // rectangle, in viewport CSS pixels, that holds every pixel the subtrees paint (each
+  // draw's ink through its transforms, clips and filters;
+  // paint-projection.watpart, paint_extent), or null when they paint none. A
+  // viewport that holds the extent rounded out to whole device pixels holds
+  // the subtrees' whole painting. The surface must
   // capture paint artifacts (createRenderSurface capturePaintArtifact).
-  paintExtent(node) {
+  paintExtent(node, { subtree = true } = {}) {
     if (!this._capturePaintArtifact) {
       throw new Error("paintExtent() needs a surface created with capturePaintArtifact: true; this surface captures no paint record");
     }
@@ -1717,16 +1804,44 @@ class DOMRenderSurface {
     if (inspection === undefined) {
       throw new Error("paintExtent() needs a delivered frame; render the surface first");
     }
-    const sceneRow = inspection.elementAtIndex.indexOf(node);
-    if (sceneRow < 0) {
-      throw new RangeError("paintExtent() names a node without a scene row in the delivered frame: the node renders nothing");
-    }
-    const selected = selectPaintRecord(inspection.paintArtifact, [sceneRow]);
+    const nodes = Array.isArray(node) ? node : [node];
+    const sceneRows = nodes.map((each, position) => {
+      const sceneRow = inspection.elementAtIndex.indexOf(each);
+      if (sceneRow < 0) {
+        throw new RangeError(`paintExtent() names a node (${position + 1} of ${nodes.length}) without a scene row in the delivered frame: the node renders nothing`);
+      }
+      return sceneRow;
+    });
+    const selected = selectPaintRecord(inspection.paintArtifact, sceneRows, { subtrees: subtree });
     try {
       return selected.paintExtent();
     } finally {
       selected.release();
     }
+  }
+
+  // The own paint extent of each node of `nodes` in the last delivered
+  // frame, in one pass: for each, the rectangle in viewport CSS pixels of
+  // the draws of the node itself, without its descendants (as
+  // paintExtent(node, { subtree: false })), or null when it draws none. A
+  // node without a scene row throws, as in paintExtent.
+  paintExtents(nodes) {
+    if (!this._capturePaintArtifact) {
+      throw new Error("paintExtents() needs a surface created with capturePaintArtifact: true; this surface captures no paint record");
+    }
+    const inspection = this._lastDeliveredFrame?.inspection;
+    if (inspection === undefined) {
+      throw new Error("paintExtents() needs a delivered frame; render the surface first");
+    }
+    const rowOf = new Map(inspection.elementAtIndex.map((each, row) => [each, row]));
+    const sceneRows = nodes.map((each, position) => {
+      const sceneRow = rowOf.get(each);
+      if (sceneRow === undefined) {
+        throw new RangeError(`paintExtents() names a node (${position + 1} of ${nodes.length}) without a scene row in the delivered frame: the node renders nothing`);
+      }
+      return sceneRow;
+    });
+    return inspection.paintArtifact.nodeExtents(sceneRows);
   }
 
   // The media and container size comparisons that decide the document's
@@ -1747,7 +1862,7 @@ class DOMRenderSurface {
     const handle = document._coreHandle;
     core.status("viewport_conditions_begin", handle);
     try {
-      computeLayoutBoxes(this._root);
+      layOutForSurface(this._root);
     } catch (error) {
       // The record ends with the layout.
       core.status("viewport_conditions_take", handle);
@@ -2000,10 +2115,7 @@ class DOMRenderSurface {
     const pending = takePendingAnimations(node);
     if (pending === null) return;
     for (const animation of pending) {
-      animation._surface = this;
-      this._animations.push(animation);
-      if (animation._timelinePending && !animation._timelineCleared) this._animationsAwaitingTimeline.add(animation);
-      else animation._restoreEngineBinding();
+      animation._adoptIntoSurface(this);
       for (const { type, currentTime } of animation._heldPlaybackEvents?.splice(0) ?? []) {
         this._queuePlaybackEvent(animation, type, currentTime);
       }
@@ -2032,18 +2144,14 @@ class DOMRenderSurface {
     // A synchronous layout can reuse this node's row before another frame.
     // Release both provisional and bound effects while the row still belongs
     // to this node; script animation state keeps its document timeline.
-    // An element's ::before and ::after transitions go with it.
+    // An element's ::before, ::after and ::marker animations go with it.
     const targets = node.nodeType === 1
-      ? [node, pseudoElementTarget(node, "::before"), pseudoElementTarget(node, "::after")]
+      ? [node, pseudoElementTarget(node, "::before"), pseudoElementTarget(node, "::after"), pseudoElementTarget(node, "::marker")]
       : [node];
     this._animationEventDeferralDepth++;
     try {
-      for (let index = this._animations.length - 1; index >= 0; index--) {
-        const animation = this._animations[index];
-        if (animation._element !== node) continue;
-        this._dropProvisionalTrack(animation._animationId);
-        animation._detachFromSurface();
-        this._removeAnimation(animation);
+      for (const animation of this._frameTransitions.scriptAnimations()) {
+        if (animation._element === node) animation._detachFromSurface();
       }
       // Reconnection plans fresh CSS animations, not cancelled records.
       if (node.nodeType === 1) this._frameTransitions.cancelAnimations(node, this._currentTime);
@@ -2057,12 +2165,6 @@ class DOMRenderSurface {
       this._indexOfPseudoTarget.delete(target);
     }
     this._indexOfElement.delete(node);
-    for (let index = this._pendingAnimationDeclarations.length - 1; index >= 0; index--) {
-      const declaration = this._pendingAnimationDeclarations[index];
-      if (!targets.includes(declaration.target)) continue;
-      declaration.release?.();
-      this._pendingAnimationDeclarations.splice(index, 1);
-    }
     if (this._computedSamples) {
       node._domCore.status("computed_samples_remove_node", this._computedSamples, node._coreHandle);
     }
@@ -2143,11 +2245,9 @@ class DOMRenderSurface {
       this._preparedState !== null ? 1 : 0,
       this._presentedFrame !== null ? 1 : 0,
       this._pendingScrollSources.size,
-      this._animations.length,
       this._frameTransitions.liveAnimations,
       this._frameTransitions.contentAnimations,
       this._frameTransitions.active(this._currentTime, true),
-      this._pendingAnimationDeclarations.length,
       documentHasRenderingObservers(document) ? 1 : 0,
       this._pendingObserverDelivery ? 1 : 0,
       this._forceFullInvalidation ? 1 : 0,
@@ -2163,11 +2263,9 @@ class DOMRenderSurface {
       this.viewport.deviceScale,
       rasterize ? 1 : 0,
       pixelReadback ? 1 : 0,
-      this._persistentRenderer?.graphicsBackend === "webgl2" ? 1 : 0,
       this._lastRendered?.pixels ? 1 : 0,
       this._scrollAnchors.size,
-      this._frameTransitions.scrollDrivenAnimations > 0 ||
-        this._animations.some((animation) => animation._isScrollDriven()) ? 1 : 0,
+      this._frameTransitions.scrollDrivenAnimations > 0 ? 1 : 0,
       deliverObservers ? 1 : 0,
       this._lastBoxes.length,
       this._lastPixels !== null ? 1 : 0,
@@ -2297,7 +2395,10 @@ class DOMRenderSurface {
         ? serialized.viewportIndex
         : serialized.indexOf.get(target);
       const box = index == null ? null : effectiveBoxes[index];
-      if (!box) continue;
+      if (!box) {
+        scrollCore(target).status("scroll_unrendered", scrollState(target));
+        continue;
+      }
       if (
         scrollCore(target).status(
           "scroll_accept",
@@ -2444,19 +2545,34 @@ class DOMRenderSurface {
     // (core/dom/document-log.watpart document_log_frame).
     const document = this._root.nodeType === 9 ? this._root : this._root.ownerDocument;
     if (document) document._domCore.status("document_log_frame", document._coreHandle, timeMilliseconds);
-    for (const animation of this._animations) animation._updateFinishedState();
-    // The animations this update replaced leave the effect stack before the
-    // checkpoint, so a reaction to `finished` sees them removed; their
-    // `remove` events wait for the send.
-    const removed = removeReplacedAnimations(this._animations, timeMilliseconds);
+    // The frame's time updates the finished state of each animation and
+    // removes the replaced script animations (Web Animations 1, sections
+    // 4.4.16 and 5.5) before the checkpoint, so a reaction to `finished`
+    // sees them removed; their `remove` events wait for the send.
+    this._commitPendingPauses();
+    this._frameTransitions.animationsFinished(timeMilliseconds);
+  }
+  // The pending pause tasks hold each pause-pending animation at the
+  // frame's time.
+  _commitPendingPauses() {
+    if (this._animationsPausePending.size === 0) return;
+    const pending = [...this._animationsPausePending];
+    this._animationsPausePending.clear();
+    for (const animation of pending) animation._commitPendingPause();
+  }
+  // A script animation that later ones of its target replaced left the
+  // effect stack (FRAME_NOTE_ANIMATION_REMOVE): its `remove` event waits
+  // for the send.
+  _queueRemoveEvent(animation) {
     const timelineTime = documentTimeline(this._root.ownerDocument)?.currentTime ?? null;
-    for (const animation of removed) {
-      const currentTime = animation._core.status("animation_value", animation._animationId, ANIMATION_VALUE_CURRENT_TIME, timeMilliseconds);
-      this._pendingRemoveEvents.push([animation, createEventUsing(SDAnimationPlaybackEvent, "remove", {
-        currentTime: Number.isNaN(currentTime) ? null : currentTime,
-        timelineTime,
-      })]);
-    }
+    const currentTime = animation._core.status("animation_value", animation._animationId, ANIMATION_VALUE_CURRENT_TIME,
+      this._currentTime);
+    const event = createEventUsing(SDAnimationPlaybackEvent, "remove", {
+      currentTime: Number.isNaN(currentTime) ? null : currentTime,
+      timelineTime,
+    });
+    setAnimationPlaybackFields(event, currentTime, timelineTime);
+    this._pendingRemoveEvents.push([animation, event]);
   }
   _sendAnimationEvents() {
     if (this._shutdown) return;
@@ -2476,7 +2592,9 @@ class DOMRenderSurface {
   // the next frame's update dispatches it.
   _queuePlaybackEvent(animation, type, currentTime) {
     const timelineTime = documentTimeline(this._root.ownerDocument)?.currentTime ?? null;
-    this._pendingPlaybackEvents.push({ animation, event: createEventUsing(SDAnimationPlaybackEvent, type, { currentTime, timelineTime }) });
+    const event = createEventUsing(SDAnimationPlaybackEvent, type, { currentTime, timelineTime });
+    setAnimationPlaybackFields(event, currentTime, timelineTime);
+    this._pendingPlaybackEvents.push({ animation, event });
     this._scheduleAnimationFrame();
   }
 
@@ -2530,19 +2648,11 @@ class DOMRenderSurface {
     this._viewportRevision++;
     this._frameCore.status("frame_surface_invalidate", this._frameOwner, FRAME_INVALIDATE_VIEWPORT);
     const registry = this._root._renderSurfaces;
-    const nextEnvironmentKey =
-      `${this.viewport.width}x${this.viewport.height}@${this.viewport.deviceScale}`;
-    if (nextEnvironmentKey !== this._environmentKey) {
-      const occupying = registry?.get(nextEnvironmentKey);
-      if (occupying && occupying !== this) {
-        throw new Error(
-          `viewport resize: root already has a live render surface for ` +
-            `environment ${nextEnvironmentKey}`,
-        );
-      }
-      registry?.delete(this._environmentKey);
-      registry?.set(nextEnvironmentKey, this);
-      this._environmentKey = nextEnvironmentKey;
+    const nextEnvironmentKey = environmentKeyOf(this.viewport);
+    if (nextEnvironmentKey !== this._canonicalEnvironmentKey && registry) {
+      unregisterSurface(registry, this);
+      this._canonicalEnvironmentKey = nextEnvironmentKey;
+      this._environmentKey = registerSurface(registry, nextEnvironmentKey, this);
     }
     const densityOnlyResize = this._frameCore.exports.frame_resize_density_only(
       previousEnvironment?.width ?? NaN,
@@ -2620,16 +2730,20 @@ class DOMRenderSurface {
     this._schedule();
   }
 
-  /** Selects the node whose subtree the raster draws, as it draws in place
-   * with its ancestors' clips, transforms, and group effects, or the whole
-   * document with null. Raster-only: layout and the paint walk still cover
-   * the document. A node with no scene row fails the next frame.
+  /** Selects the nodes whose subtrees the raster draws, each as it draws in
+   * place with its ancestors' clips, transforms, and group effects, or the
+   * whole document with null. Raster-only: layout and the paint walk still
+   * cover the document. A node with no scene row fails the next frame.
    */
-  setSelectedRoot(node) {
+  setSelectedRoots(nodes) {
     if (this._shutdown) throw new Error("render surface is shut down");
-    if (node === this._selectedRoot) return;
-    this._selectedRoot = node;
-    if (node !== null) this._selectedLayer = null;
+    if (nodes !== null && (!Array.isArray(nodes) || nodes.length === 0)) {
+      throw new TypeError(`setSelectedRoots takes a list of one or more nodes, or null; received ${nodes}`);
+    }
+    const previous = this._selectedRoots;
+    if (nodes === null ? previous === null : previous !== null && previous.length === nodes.length && nodes.every((node, index) => node === previous[index])) return;
+    this._selectedRoots = nodes === null ? null : Object.freeze([...nodes]);
+    if (nodes !== null) this._selectedLayer = null;
     this._forceFullInvalidation = true;
     this._forceFullDamage = true;
     this._dirty = true;
@@ -2648,18 +2762,18 @@ class DOMRenderSurface {
     }
     if (layer === this._selectedLayer) return;
     this._selectedLayer = layer;
-    if (layer !== null) this._selectedRoot = null;
+    if (layer !== null) this._selectedRoots = null;
     this._forceFullInvalidation = true;
     this._forceFullDamage = true;
     this._dirty = true;
     this._schedule();
   }
 
-  // The selected root (setSelectedRoot) and layer (setSelectedLayer), the
+  // The selected roots (setSelectedRoots) and layer (setSelectedLayer), the
   // visible rectangle (setVisibleRectangle), and the raster backdrop
   // (background; undefined for the renderer's default).
-  get selectedRoot() {
-    return this._selectedRoot;
+  get selectedRoots() {
+    return this._selectedRoots;
   }
 
   get selectedLayer() {
@@ -2707,6 +2821,48 @@ class DOMRenderSurface {
       }
       return Object.freeze({ x, y, width, height, color: Object.freeze({ r: color.r, g: color.g, b: color.b, a: color.a }) });
     }));
+    this._dirty = true;
+    this._schedule();
+  }
+
+  /** Gives the raster plan of each later frame to `recorder`, as the
+   * constructor option onRasterPlan does, or to no recorder (null). A
+   * recorder that attaches to a live document receives the frames from the
+   * next render on; a 2D canvas that drew before it gives its pixels as the
+   * start of its command list (canvas-2d.md, "Recorded command lists").
+   * After a detach, each canvas drops the command list that only the
+   * recorder needed, and frames plan device coverage draws again. Several
+   * surfaces of one document can each have a recorder; a surface without
+   * one draws as it would with none (path-non-scaling.watpart). A
+   * detach (null) of a shut-down surface does nothing. A call
+   * while a frame renders throws: that frame would start with one
+   * recorder and end with another. */
+  setRasterPlanRecorder(recorder) {
+    // A shut-down surface gives no frame to any recorder: a detach of it,
+    // such as by a recorder that follows a page's new surface, has nothing
+    // left to do.
+    if (this._shutdown && recorder === null) return;
+    if (this._shutdown) throw new Error("render surface is shut down");
+    if (recorder !== null && typeof recorder !== "function") {
+      throw new TypeError(`setRasterPlanRecorder: the recorder must be a function or null, received ${typeof recorder}`);
+    }
+    if (this._rendering) {
+      throw new Error("setRasterPlanRecorder: the render surface is rendering a frame; call it between frames, " +
+        "after renderNow() resolves");
+    }
+    if (recorder === this._onRasterPlan) return;
+    const document = nodeMember(this._root, "nodeType") === 9 ? this._root : nodeMember(this._root, "ownerDocument");
+    if (document) {
+      document._rasterPlanRecorders ??= new Set();
+      if (this._onRasterPlan !== null) document._rasterPlanRecorders.delete(this._onRasterPlan);
+      if (recorder !== null) document._rasterPlanRecorders.add(recorder);
+    }
+    this._onRasterPlan = recorder;
+    // The next frame plans with or without device coverage, and its raster
+    // plan is new: a full frame.
+    this._hasNonStateMutation = true;
+    this._forceFullInvalidation = true;
+    this._forceFullDamage = true;
     this._dirty = true;
     this._schedule();
   }
@@ -3205,21 +3361,27 @@ class DOMRenderSurface {
       (this._pendingScrollEndTargets.size > 0 ? FRAME_WORK_SCROLL_END : 0) | (this._snapCheckPending ? FRAME_WORK_SNAP_CHECK : 0) |
       (this._scrollInteractionActive ? FRAME_WORK_SCROLL_INTERACTION : 0) | (this._documentTimersAwaitFrame() ? FRAME_WORK_TIMERS : 0) |
       (this._followFrame ? FRAME_WORK_FOLLOW : 0);
-    if (!exports.frame_loop_schedule(FRAME_LOOP_WORK, work)) return;
+    // A step of the time control runs one frame; otherwise the work of the
+    // held kinds requests none.
+    const stepDue = this._stepDue();
+    const scheduled = stepDue ? work | FRAME_WORK_FOLLOW : work & ~this._heldWork();
+    if (!exports.frame_loop_schedule(FRAME_LOOP_WORK, scheduled)) return;
     const runFrame = (frameTimeMilliseconds) => {
       if (this._shutdown) return null;
+      const step = this._stepDue();
+      if (step) this._stepsRun = this._timeControl.stepSequence;
       // A held spin half's due step is a task before the frame's rendering.
-      this._runSpinRepeat(frameTimeMilliseconds);
+      if (!this._held(TIME_KIND_CLOCK, step)) this._runSpinRepeat(frameTimeMilliseconds);
       // The page timers that are due by the frame's time are tasks, and
       // tasks run before the frame's rendering steps.
-      const advancing = this._advanceDocumentClock(frameTimeMilliseconds);
-      if (advancing === null) return this._frame(frameTimeMilliseconds);
+      const advancing = this._advanceDocumentClock(frameTimeMilliseconds, step);
+      if (advancing === null) return this._frame(frameTimeMilliseconds, step);
       this._advancingDocumentClock = true;
       return advancing
         .finally(() => {
           this._advancingDocumentClock = false;
         })
-        .then(() => this._shutdown ? null : this._frame(frameTimeMilliseconds))
+        .then(() => this._shutdown ? null : this._frame(frameTimeMilliseconds, step))
         .catch((error) => this._reportBackgroundException(error));
     };
     this._frameRequest = this._requestFrame((timeMilliseconds) => {
@@ -3243,40 +3405,54 @@ class DOMRenderSurface {
     if (this._scrollbarVisibility.due(timeMilliseconds)) this._dirty = true;
   }
 
-  // The rendering steps of one loop-scheduled frame.
-  async _frame(frameTimeMilliseconds) {
-    // The style update at the start of a frame checks the focus (focus
-    // fixup, input-activation.js), before the animation frame callbacks.
-    scheduleFocusFixup(this._root);
-    // The animation update, its microtask checkpoint, its events and the
-    // callbacks belong to this rendering update, a task of its own: the
-    // document's queued tasks (timers and the focus fixup among them) wait
-    // until it is done, also while the checkpoint awaits.
+  // The rendering steps of one loop-scheduled frame. The whole rendering
+  // update is a task of its own (HTML 8.1.7.3): the document's queued
+  // tasks (timers and the focus fixup among them) wait until its render
+  // is done, also while its microtask checkpoints and its render await.
+  // A task that ran inside the render would see the frame's state: an
+  // animation that it creates would start at the frame that already ran
+  // its animation frame callbacks.
+  async _frame(frameTimeMilliseconds, step = false) {
     const scripts = this._root.ownerDocument?._scriptProcessing ?? null;
     scripts?.enterTask();
     try {
-      // Native snapshots detach before invoking. Exceptions still reach the
-      // realm sink without preventing the remaining callbacks or the render.
-      this._updateAnimations(frameTimeMilliseconds);
-      // The finish notification steps that the update queued run here. The
-      // frame is under way: a mutation meanwhile belongs to it, and no
-      // other frame starts (_animationCheckpoint).
-      this._animationCheckpoint = true;
-      try {
-        await microtaskCheckpoint();
-      } finally {
-        this._animationCheckpoint = false;
-        // A whenIdle() of the checkpoint resolves now: this frame may end
-        // without a render, which would release it.
-        if (!this._rendering) for (const resolve of this._idleWaiters.splice(0)) resolve();
-      }
-      if (this._shutdown) return null;
-      this._sendAnimationEvents();
-      await this._runDocumentAnimationFrameCheckpoint(frameTimeMilliseconds);
+      return await this._frameSteps(frameTimeMilliseconds, step);
     } finally {
       scripts?.leaveTask();
     }
+  }
+
+  async _frameSteps(frameTimeMilliseconds, step = false) {
+    // The style update at the start of a frame checks the focus (focus
+    // fixup, input-activation.js), before the animation frame callbacks.
+    scheduleFocusFixup(this._root);
+    // Native snapshots detach before invoking. Exceptions still reach the
+    // realm sink without preventing the remaining callbacks or the render.
+    this._updateAnimations(frameTimeMilliseconds);
+    // The finish notification steps that the update queued run here. The
+    // frame is under way: a mutation meanwhile belongs to it, and no
+    // other frame starts (_animationCheckpoint).
+    this._animationCheckpoint = true;
+    try {
+      await microtaskCheckpoint();
+    } finally {
+      this._animationCheckpoint = false;
+      // A whenIdle() of the checkpoint resolves now: this frame may end
+      // without a render, which would release it.
+      if (!this._rendering) for (const resolve of this._idleWaiters.splice(0)) resolve();
+    }
     if (this._shutdown) return null;
+    this._sendAnimationEvents();
+    // Held animation frame callbacks wait for their release or a step.
+    if (!this._held(TIME_KIND_ANIMATION_FRAMES, step)) await this._runDocumentAnimationFrameCheckpoint(frameTimeMilliseconds);
+    if (this._shutdown) return null;
+    // Held frames present nothing: the surface stays dirty, and the DOM
+    // changes accumulate until the frame after the release or a step.
+    if (this._held(TIME_KIND_FRAMES, step)) {
+      this._followFrame = false;
+      this._schedule();
+      return null;
+    }
     this._markOverlaysDue(frameTimeMilliseconds);
     // A frame held after a presented change (_followFrame) may run before
     // the host's own animation frame callback of the same frame, where the
@@ -3317,6 +3493,9 @@ class DOMRenderSurface {
       this._failedLoopFrames = 0;
       return result;
     }, (error) => {
+      // A frame that the loss of a WebGL 2 context interrupted: the
+      // restoration schedules the next frame (_followContextLoss).
+      if (error instanceof Webgl2ContextLostError) return;
       const failures = this._root._domCore.exports.frame_loop_failure(this._failedLoopFrames ?? 0);
       if (failures === FRAME_LOOP_STOP) {
         this._failedLoopFrames = 0;
@@ -3365,11 +3544,59 @@ class DOMRenderSurface {
   // drives the document, the document's time reaches the frame's time, and
   // the page timers due by then run first. Null when none is due, else a
   // promise that settles after they ran.
-  _advanceDocumentClock(timeMilliseconds) {
+  _advanceDocumentClock(timeMilliseconds, step = false) {
     if (!this._drivesDocumentClock()) return null;
     const document = this._root.ownerDocument;
     document._clock?.frame(timeMilliseconds);
-    return document._documentTimers?.advance() ?? null;
+    return document._documentTimers?.advance(step) ?? null;
+  }
+
+  // Whether the time control holds the kind of core bit `kind` for this
+  // frame: a step's frame runs every kind (time_control_holds).
+  _held(kind, step = false) {
+    return this._timeControl !== null && this._timeControl.holds(kind, step);
+  }
+
+  // The last frame, presented again while the time control holds frames;
+  // the frame listeners see no new frame.
+  async _presentHeldFrame() {
+    const frame = this._lastDeliveredFrame;
+    if (this._presentFrame !== null) {
+      this._presentingFrame = true;
+      try {
+        await this._presentFrame(frame);
+      } finally {
+        this._presentingFrame = false;
+      }
+    }
+    return frame;
+  }
+
+  // The last frame with its float32 working pixels while the time control
+  // holds frames: its own pixels, or its texture read back. Nothing is
+  // presented, so the screen and the frame listeners see no new frame.
+  async _readHeldFrame(pixels) {
+    const frame = this._lastDeliveredFrame;
+    if (pixels !== true) {
+      throw new Error(`renderNow: while the time control holds frames, the last frame reads back as float32 working pixels only; ask for pixels: true, not ${JSON.stringify(pixels)}.`);
+    }
+    if (frame.pixels instanceof Float32Array) return frame;
+    if (frame.textureImage === null || frame.device === null) {
+      throw new Error("renderNow: the time control holds frames, and the last frame has neither pixels nor a texture to read back; release frames or step the time control first.");
+    }
+    const read = await readbackTextureImage(frame.device, frame.textureImage);
+    return Object.freeze({ ...frame, pixels: read.pixels });
+  }
+
+  // Whether a step of the time control waits for its frame.
+  _stepDue() {
+    return this._timeControl !== null && this._timeControl.stepSequence > this._stepsRun;
+  }
+
+  // The frame work that the held kinds keep from requesting a frame
+  // (time_control_held_work).
+  _heldWork() {
+    return this._timeControl === null ? 0 : this._root._domCore.exports.time_control_held_work(this._timeControl.heldCode);
   }
 
   // An injected clock advances only through frames, so while this surface
@@ -3380,6 +3607,26 @@ class DOMRenderSurface {
     return !!sharedDomCore.exports.frame_clock_surface_frames(FRAME_CLOCK_TIMERS_AWAIT_FRAME, 0, 0, 0,
       document?._clock?.real === false ? 1 : 0, this._drivesDocumentClock() ? 1 : 0,
       document?._documentTimers?.hasPending ? 1 : 0);
+  }
+
+  // The loss of a WebGL 2 context takes the presented frame's texture with
+  // it: the surface delivers no retained frame, and once the device is
+  // restored it renders a frame in full. Each restoration starts an epoch
+  // whose loss the surface follows again; a failed restoration fails each
+  // later render with the device's error.
+  _followContextLoss(device) {
+    device.lost.then((information) => {
+      if (information.reason === "destroyed" || this._shutdown) return;
+      this._lastDeliveredFrame = null;
+      this._forceFullDamage = true;
+      device.whenUsable().then(() => {
+        if (this._shutdown) return;
+        this._dirty = true;
+        this._schedule();
+        this._followContextLoss(device);
+      // A failed restoration fails each later render with its error.
+      }, () => {});
+    });
   }
 
   // Background exceptions (animation-frame callbacks, loop-scheduled
@@ -3442,13 +3689,11 @@ class DOMRenderSurface {
         ? FRAME_RETAINED_UNCHANGED_INPUTS : 0) |
       (this._hasActiveAnimationWork() ? FRAME_RETAINED_ANIMATION_WORK : 0) | (this._scrollMomentum ? FRAME_RETAINED_MOMENTUM : 0) |
       (rendered?.animationActive ? FRAME_RETAINED_RESULT_ANIMATES : 0) |
-      (this._pendingAnimationDeclarations.length === 0 ? FRAME_RETAINED_NO_PENDING_DECLARATIONS : 0) |
       (rendered !== null && (rendered.paintArtifact !== undefined || rendered.textCapture !== undefined)
         ? FRAME_RETAINED_RESULT_ARTIFACT : 0) |
       (this._capturePaintArtifact || (this._textSelectionEnabled && this._preparedState?.serialized.textBoxes > 0)
         ? FRAME_RETAINED_WANTS_ARTIFACT : 0) |
-      (rendered?.pixels !== undefined ? FRAME_RETAINED_RESULT_PIXELS : 0) |
-      (this._persistentRenderer?.graphicsBackend === "webgl2" ? FRAME_RETAINED_WEBGL2 : 0);
+      (rendered?.pixels !== undefined ? FRAME_RETAINED_RESULT_PIXELS : 0);
     return !!this._frameCore.status(
       "frame_retained_delivery",
       continuation,
@@ -3487,6 +3732,12 @@ class DOMRenderSurface {
   // exist from then on, and stay pending until the next frame starts
   // them. A read under the style generation and frame of the last update
   // has nothing new to start.
+  // Resolves the ready promises that the frame settled after its
+  // microtask checkpoint, now that the frame no longer renders.
+  _settleReadyAfterFrame() {
+    for (const { resolve, animation } of this._readyAfterFrame.splice(0)) resolve(animation);
+  }
+
   _applyStyleChange() {
     if (this._shutdown || this._rendering) return;
     const styleSystem = this._root.ownerDocument?._styleSystem;
@@ -3524,8 +3775,6 @@ class DOMRenderSurface {
     if (this._animationSyncStyleGeneration === styleSystem.generation) return;
     this._animationSyncStyleGeneration = styleSystem.generation;
     core.mediaEnvironmentSet(styleSystem.environment);
-    // Keyframes that follow their element follow the style change.
-    for (const animation of this._animations) animation._refreshElementDependentKeyframes();
     // A read between frames leaves the new ones pending for the next
     // frame; a frame starts them at its start, so its scroll timelines
     // sample them, and declares their tracks over its rows
@@ -3558,8 +3807,13 @@ class DOMRenderSurface {
     if (key?.frameSequence === this._frameSequence && key.styleGeneration === generation) return;
     this._readTransitionsKey = { frameSequence: this._frameSequence, styleGeneration: generation };
     this._dropPlannedSerialization();
+    // A read whose changed rows neither declare transitions nor lack the
+    // last frame's row plans nothing: it publishes no scene.
+    if (!this._frameTransitions.readNeeded()) return;
     const viewport = this.viewport;
-    const serialized = serializeToScene(this._root, {
+    // The planning reads the publication alone: the scene nodes wait for a
+    // layout that takes the serialization (sceneOfPublication).
+    const published = publishScene(this._root, {
       viewportWidth: viewport.width,
       viewportHeight: viewport.height,
       viewport: {
@@ -3580,7 +3834,7 @@ class DOMRenderSurface {
     let planned = 0;
     let planningComplete = false;
     try {
-      planned = this._frameTransitions.update(FRAME_TRANSITIONS_READ, serialized.publication, this._currentTime,
+      planned = this._frameTransitions.update(FRAME_TRANSITIONS_READ, published.publication, this._currentTime,
         this._currentTime);
       planningComplete = true;
     } finally {
@@ -3589,13 +3843,12 @@ class DOMRenderSurface {
       // document's revisions hold (_takePlannedSerialization).
       if (planningComplete && this._page === null && this._frameTransitions.contentAnimations === 0) {
         this._plannedSerialization = {
-          serialized, styleGeneration, resourceRevision,
+          published, styleGeneration, resourceRevision,
           width: viewport.width, height: viewport.height, deviceScale: viewport.deviceScale ?? 1,
           requestedLeft: viewport._requestedLeft, requestedTop: viewport._requestedTop,
         };
       } else {
-        serialized.release();
-        this._frameCore.releaseSceneResources(serialized.nodes);
+        published.release();
       }
     }
     if (planned > 0) this._scheduleAnimationFrame();
@@ -3605,14 +3858,8 @@ class DOMRenderSurface {
   // content, a transition or a declared animation that awaits its first
   // frame runs on this surface.
   _animating() {
-    return this._animations.length + this._frameTransitions.liveAnimations + this._frameTransitions.contentAnimations +
-      this._frameTransitions.active(this._currentTime, true) + this._pendingAnimationDeclarations.length > 0;
-  }
-
-  // The animations getAnimations() chooses from: this surface's animations
-  // and its frame surface's pending and running transitions.
-  _animationCandidates() {
-    return [...this._animations, ...this._frameTransitions.views(), ...this._frameTransitions.animationViews()];
+    return this._frameTransitions.liveAnimations + this._frameTransitions.contentAnimations +
+      this._frameTransitions.active(this._currentTime, true) > 0;
   }
 
   // Creates the persistent renderer at the viewport's size. A document whose
@@ -3648,6 +3895,10 @@ class DOMRenderSurface {
     this._frameTransitions.onEngineEvent = (record) => this._dispatchEngineAnimationEvent(record);
     const promise = renderer.ready.then(() => renderer);
     this._persistentRendererPromise = promise;
+    promise.then((ready) => {
+      const device = ready.graphicsDevice;
+      if (typeof device?.whenUsable === "function") this._followContextLoss(device);
+    }, () => {});
     const document = this._document;
     if (document._preferredCanvasDevice || document._preferredCanvasDevicePending) return;
     const pending = promise.then(
@@ -3669,9 +3920,6 @@ class DOMRenderSurface {
   // owns the track acknowledges it. The frame surface delivers those of
   // its transitions (FrameTransitions.deliver).
   _dispatchEngineAnimationEvent(record) {
-    // A provisional track reports no lifecycle (_setProvisionalTrack): the
-    // frame that declares its animation's own track starts it.
-    if (this._provisionalTracks.has(record.animationId)) return;
     // A synchronous layout moves the tracks to its own rows
     // (_moveTracksToLayoutRows): the events of its tick name those rows.
     const targets = this._layoutEventTargets ?? this._eventTargetAtIndex ??
@@ -3688,9 +3936,7 @@ class DOMRenderSurface {
     const matchingAnimation =
       this._animationCancelingThroughEngine?._ownsEngineAnimationId(record.animationId)
         ? this._animationCancelingThroughEngine
-        : this._animations.find((animation) =>
-          animation._animationId === record.animationId
-        );
+        : undefined;
     // A script animation's track reports its lifecycle to the animation
     // only, once: never when already reported, or when it comes from a
     // track its animation has replaced. A track of no animation reports
@@ -3727,8 +3973,7 @@ class DOMRenderSurface {
     return this._smoothScrolls.size > 0 ||
       this._frameTransitions.active(this._currentTime) > 0 ||
       this._frameTransitions.contentAnimationsActive(this._currentTime) > 0 ||
-      this._frameTransitions.animationFrames > 0 ||
-      this._animations.some((animation) => animation._needsFrame());
+      this._frameTransitions.animationFrames > 0;
   }
 
   _renderOpportunity(
@@ -3750,9 +3995,6 @@ class DOMRenderSurface {
     this._advanceSmoothScrolls(timeMilliseconds);
     if (this._hasActiveAnimationWork()) {
       this._dirty = true;
-      for (const animation of this._animations) {
-        if (animation._needsFrame()) this._mutatedNodes.add(animation._element);
-      }
       if (this._frameTransitions.contentAnimations > 0) {
         this._forceFullInvalidation = true;
         this._forceFullDamage = true;
@@ -3778,100 +4020,24 @@ class DOMRenderSurface {
     });
   }
 
-  _createAnimation(
-    element,
-    keyframes,
-    options,
-    {
-      insertionIndex = this._animations.length,
-      beforeEngineHandles = [],
-    } = {},
-  ) {
+  _createAnimation(element, keyframes, options) {
     if (this._shutdown) throw new Error("render surface is shut down");
     // An animation created between frames is pending: the next frame's
     // time is its start time (Web Animations 1, section 4.4.4), and that
-    // frame declares its engine track. One that a frame creates starts at
-    // that frame.
-    const animation = createDOMAnimation(this, element, keyframes, options, {
-      beforeEngineHandles,
-      timelinePending: !this._rendering,
-    });
-    this._animations.splice(insertionIndex, 0, animation);
-    if (animation._timelinePending) {
-      this._animationsAwaitingTimeline.add(animation);
-    } else {
-      animation._resolveReady(animation);
-    }
+    // frame declares its tracks. One that a frame creates starts at that
+    // frame.
+    const target = animationTargetOf(element, options !== null && typeof options === "object" ? options.pseudoElement : undefined);
+    const animation = createDOMAnimation(this, target, keyframes, options, { timelinePending: !this._rendering });
+    if (!animation._timelinePending) animation._resolveReady(animation);
     this._scheduleAnimationFrame(element);
     return animation;
   }
 
-  _declareAnimation(
-    element,
-    keyframes,
-    timing,
-    {
-      beforeEngineHandles = [],
-      diagnosticAnimationName = null,
-      animationId,
-      trackGeneration,
-    } = {},
-  ) {
-    const declarationOptions = {
-      beforeTrackIndices: beforeEngineHandles.flatMap((handle) =>
-        handle.trackIndices
-      ),
-      // An animation composites over the tracks before it; it never
-      // cancels another animation's or a transition's track.
-      preserveReplacedTracks: true,
-      animationId,
-      trackGeneration,
-    };
-    const declareEngineAnimation = (renderer, animationNodeIndex) => {
-      try {
-        return renderer.animate(
-          animationNodeIndex,
-          keyframes,
-          timing,
-          declarationOptions,
-        );
-      } catch (error) {
-        if (!(error instanceof Error)) throw error;
-        if (diagnosticAnimationName === null) throw error;
-        throw new TypeError(
-          `CSS animation "${diagnosticAnimationName}" declaration failed: ${error.message}`,
-          { cause: error },
-        );
-      }
-    };
-    return this._declareEngineEffect(element, declareEngineAnimation);
-  }
-  // A provisional track applies the effect of a pending animation that has
-  // no track of its own before the frame that declares it: a pending
-  // transition's (CSSTransition._refreshProvisionalTrack), and that of an
-  // animation of an element that no frame has rendered
-  // (_declareUnrenderedEffects). Each runs under its animation's identity,
-  // over the element's other tracks, reports no lifecycle, and leaves at
-  // the start of the next frame.
   // An animation whose timeline script cleared waits for no frame; one
   // given the document timeline again starts at the next frame.
-  _suspendTimeline(animation) {
-    this._animationsAwaitingTimeline.delete(animation);
-  }
+  _suspendTimeline() {}
   _resumeTimeline(animation) {
-    if (!animation._timelinePending) return;
-    this._animationsAwaitingTimeline.add(animation);
-    this._scheduleAnimationFrame(animation._element);
-  }
-  _setProvisionalTrack(animationId, track) {
-    this._dropProvisionalTrack(animationId);
-    this._provisionalTracks.set(animationId, track);
-  }
-  _dropProvisionalTrack(animationId) {
-    const track = this._provisionalTracks.get(animationId);
-    if (track === undefined) return;
-    track.cancelSilently();
-    this._provisionalTracks.delete(animationId);
+    if (animation._timelinePending) this._scheduleAnimationFrame(animation._element);
   }
   // The node index of animation target `target` (an element, or a
   // pseudo-element-target.js identity) in a serialization's maps: by
@@ -3892,15 +4058,24 @@ class DOMRenderSurface {
       const back = this._layoutRowsReturn;
       this._layoutRowsReturn = null;
       if (back) this._persistentRenderer?.remapAnimations(back);
-      // The layout's publication goes with it: the samples read the rows of
-      // the last frame's publication again, or none before a frame.
-      const publication = this._preparedState?.serialized?.publication;
-      if (this._computedSamples && this._persistentRenderer) {
-        this._persistentRenderer.engineWriteToken.bindComputedSamples(publication === undefined ? null : {
-          core: this._root._domCore, owner: this._computedSamples, publication,
-        });
-      }
+      // The layout's publication goes with it.
+      this._bindPreparedSamples();
     }
+  }
+  // Between frames the computed samples read the rows of the prepared
+  // frame's publication, or none before a frame. Each change of the
+  // prepared state binds them again, before the publication it replaces is
+  // released: a binding that outlives its publication makes the next
+  // capture read a released handle (an error) or, once the allocator gives
+  // the handle to another publication, that publication's rows.
+  _bindPreparedSamples() {
+    // A renderer without an engine write token keeps no samples.
+    const token = this._persistentRenderer?.engineWriteToken;
+    if (!this._computedSamples || !token) return;
+    const publication = this._preparedState?.serialized?.publication;
+    token.bindComputedSamples(publication === undefined ? null : {
+      core: this._root._domCore, owner: this._computedSamples, publication,
+    });
   }
   // A synchronous layout between frames writes the rows of the elements
   // that no frame has rendered; `indexOf` gives their nodes. Before it
@@ -3916,27 +4091,15 @@ class DOMRenderSurface {
     if (!renderer || this._shutdown || this._rendering) return;
     this._layoutEventTargets = targetsAtRow(indexOf, pseudoIndexOf);
     const back = this._moveTracksToLayoutRows(renderer, indexOf, pseudoIndexOf);
-    for (const animation of this._unrenderedEffectCandidates()) {
-      // A parked animation's track waits for the next frame; meanwhile a
-      // layout that has the target's row gives it a provisional one.
-      if (this._targetIndex(animation._target) !== undefined && !this._parkedAnimations?.has(animation)) continue;
-      const nodeIndex = this._targetIndex(animation._target, indexOf, pseudoIndexOf);
-      if (nodeIndex === undefined) continue;
-      this._dropProvisionalTrack(animation._animationId);
-      const track = animation._declareProvisionalTrack(renderer, nodeIndex);
-      if (track === null) continue;
-      this._provisionalTracks.set(animation._animationId, track);
-      // A provisional track stays over the layout's row.
-      back?.set(nodeIndex, nodeIndex);
-    }
-    // The pending transitions of such elements take theirs in the frame
-    // surface (frame_transitions_unrendered_declare).
+    // The pending transitions and the CSS and script animations of such
+    // elements take theirs in the frame surface
+    // (frame_transitions_unrendered_declare,
+    // frame_css_animations_unrendered_declare).
     for (const nodeIndex of this._frameTransitions.declareUnrendered(publication, this.currentTime)) {
       back?.set(nodeIndex, nodeIndex);
     }
     // Each layout binds its own rows' animation targets: an earlier
-    // layout's binding names other rows. The generated boxes carry their
-    // elements in the scene (generatedBoxRows).
+    // layout's binding names other rows.
     if (!this._computedSamples) return;
     renderer.engineWriteToken.bindComputedSamples({
       core: this._root._domCore,
@@ -3971,71 +4134,63 @@ class DOMRenderSurface {
     follow(this._indexOfElement, indexOf);
     follow(this._indexOfPseudoTarget, pseudoIndexOf);
     if (!moved) return null;
-    for (const animationId of [...this._provisionalTracks.keys()]) this._dropProvisionalTrack(animationId);
-    this._parkHiddenAnimations(indexOf, pseudoIndexOf);
     renderer.remapAnimations(forward);
     this._layoutRowsReturn = back;
     return back;
   }
-  // A script animation (element.animate(), new Animation()) keeps its state
-  // while its target has no box (Web Animations 1: an effect whose target
-  // is not rendered stays in its animation): before a remap omits the
-  // target's row, its track ends silently, so the remap cancels nothing,
-  // and the animation waits in _parkedAnimations. The next frame that sets
-  // the surface's rows declares its track again at its state
-  // (_redeclareParkedAnimations), deferred to the frame that renders the
-  // target again; until then a layout read gives it a provisional track
-  // (_declareUnrenderedEffects). CSS animations and transitions end with
-  // display: none (CSS Animations 1 §3, CSS Transitions 1 §3) and keep
-  // their cancellation.
-  _parkHiddenAnimations(indexOf, pseudoIndexOf) {
-    this._parkedAnimations ??= new Set();
-    for (const animation of this._animations) {
-      if (this._parkedAnimations.has(animation)) continue;
-      if (this._targetIndex(animation._target, indexOf, pseudoIndexOf) !== undefined) continue;
-      if (animation.playState === "idle") continue;
-      animation._engineHandle.cancelSilently();
-      this._parkedAnimations.add(animation);
-    }
-    return this._parkedAnimations;
-  }
-  _redeclareParkedAnimations() {
-    const parked = this._parkedAnimations;
-    this._parkedAnimations = null;
-    if (!parked) return;
-    for (const animation of parked) {
-      if (this._animations.includes(animation) && animation.playState !== "idle") animation._redeclareTrack();
-    }
-  }
   // Whether an animation of an element that no frame has rendered applies
   // an effect: a computed style read runs the synchronous layout that
   // declares its provisional track (_declareUnrenderedEffects).
-  _hasUnrenderedEffects() {
-    if (!this._persistentRenderer || this._shutdown || this._rendering) return false;
-    for (const animation of this._unrenderedEffectCandidates()) {
-      if (animation._element?.isConnected && this._targetIndex(animation._target) === undefined) return true;
-    }
-    return this._frameTransitions.unrendered() + this._frameTransitions.animationsUnrendered() > 0;
+  // An animation or transition of an element that no frame has rendered
+  // has no computed sample until a layout writes the element's row: a
+  // computed style read lays the tree out (`layOut`), which declares the
+  // provisional tracks and samples them (_layOutForRead).
+  _layOutUnrenderedEffects(layOut) {
+    if (!this._persistentRenderer || this._shutdown || this._rendering) return;
+    if (this._frameTransitions.unrendered() + this._frameTransitions.animationsUnrendered() === 0) return;
+    this._layOutForRead(layOut);
   }
-  // The animations whose effects a synchronous layout applies to elements
-  // that no frame has rendered: the surface's animations.
-  *_unrenderedEffectCandidates() {
-    yield* this._animations;
+  // A computed style read's synchronous layout of the tree (`layOut`): for
+  // the effects that no frame rendered, or for the sizes of query
+  // containers. A layout settles both until the style, resources, scroll
+  // positions, viewport, time, a frame or the count of those effects
+  // change, so a read under the state of the last one lays out nothing (a
+  // Storybook addon read the style of every element on each mutation, and
+  // each read laid the whole page out again).
+  // The facts that a computed style read's layout and style follow: the
+  // style generation, resource and scroll revisions, surface time, frame
+  // sequence, count of the effects that no frame rendered, and viewport
+  // width and height.
+  _readFacts() {
+    const core = this._frameCore;
+    return [
+      core.status("document_style_generation", (this._root.ownerDocument ?? this._root)._coreHandle) >>> 0,
+      core.status("resource_revision") >>> 0,
+      core.status("scroll_revision") >>> 0,
+      this._currentTime,
+      this._frameSequence,
+      this._frameTransitions.unrendered() + this._frameTransitions.animationsUnrendered(),
+      this.viewport?.width ?? 0,
+      this.viewport?.height ?? 0,
+    ];
   }
-  // Declares through the renderer, or, before the renderer has the
-  // target's row, defers the declaration to the frame that writes it.
-  _declareEngineEffect(target, declare) {
-    const nodeIndex = this._targetIndex(target);
-    if (this._persistentRenderer && nodeIndex !== undefined) {
-      return declare(this._persistentRenderer, nodeIndex);
+  _layOutForRead(layOut) {
+    const core = this._frameCore;
+    const state = () => this._readFacts();
+    const laidOut = this._readLayoutState;
+    const current = state();
+    // The check is a function of its facts: facts that it found holding
+    // hold again (a page reads the style of each element in turn).
+    const held = this._readLayoutHeld;
+    if (held !== null && current.every((value, index) => Object.is(value, held[index]))) return;
+    if (laidOut !== null && core.status("frame_sync_layout", SYNC_LAYOUT_LAID_OUT,
+      ...core.valueListInput([...laidOut, ...current])) === 1) {
+      this._readLayoutHeld = current;
+      return;
     }
-    const deferred = deferAnimationBinding(declare);
-    this._pendingAnimationDeclarations.push({
-      target,
-      bind: deferred.bind,
-      release: deferred.release,
-    });
-    return deferred.handle;
+    layOut();
+    this._readLayoutState = state();
+    this._readLayoutHeld = null;
   }
   _replaceAnimationBase(element, propertyName, target) {
     const nodeIndex = this._indexOfElement.get(element);
@@ -4047,21 +4202,13 @@ class DOMRenderSurface {
     );
   }
 
+  // Element.getAnimations() after the style change it needs
+  // (frame_animations_report).
   _animationsForElement(element, subtree) {
     this._applyStyleChange();
-    return animationsForElement(this._animationCandidates(), element, subtree);
+    return this._frameTransitions.reportAnimations(element, subtree);
   }
 
-  _removeAnimation(animation) {
-    const index = this._animations.indexOf(animation);
-    if (index >= 0) this._animations.splice(index, 1);
-    this._animationsAwaitingTimeline.delete(animation);
-    this._animationsPausePending.delete(animation);
-  }
-
-  _restoreAnimation(animation) {
-    if (!this._animations.includes(animation)) this._animations.push(animation);
-  }
 
   // A synchronous layout getter's serialization, offered by
   // computeLayoutBoxes (src/dom/live-geometry.js): the next frame under
@@ -4089,6 +4236,11 @@ class DOMRenderSurface {
     this._syncLayout = {
       layout,
       styleGeneration,
+      // The layout generation (document_layout_generation): a getter after
+      // a style change that moves no box answers from this layout
+      // (_peekSyncLayoutAcrossStyle).
+      layoutGeneration: this._root._domCore.status("document_layout_generation", this._root._coreHandle, 0),
+      liveAnimations: this._frameTransitions.liveAnimations,
       resourceRevision,
       scrollRevision,
       frameSequence: this._frameSequence,
@@ -4113,8 +4265,8 @@ class DOMRenderSurface {
     const heldViewport = held.layout.viewport;
     const core = this._root._domCore;
     const answers = core.status("frame_sync_layout", SYNC_LAYOUT_PEEK, ...core.valueListInput([
-      this._animations.length, this._frameTransitions.liveAnimations, this._frameTransitions.contentAnimations,
-      this._frameTransitions.active(this._currentTime, true), this._pendingAnimationDeclarations.length, this._pendingScrollSources.size,
+      this._frameTransitions.liveAnimations, this._frameTransitions.contentAnimations,
+      this._frameTransitions.active(this._currentTime, true), this._pendingScrollSources.size,
       held.styleGeneration, held.resourceRevision, held.scrollRevision, held.frameSequence,
       styleGeneration, resourceRevision, scrollRevision, this._frameSequence,
       heldViewport.width, heldViewport.height, heldViewport.deviceScale ?? 1, heldViewport._requestedLeft, heldViewport._requestedTop,
@@ -4124,6 +4276,32 @@ class DOMRenderSurface {
       this._frameTransitions.animationsUnrendered(),
     ]));
     return answers === 1 ? held.layout : null;
+  }
+  // The held layout for a getter under another style generation whose
+  // changes move no box: the tree resolves (document_layout_generation)
+  // and its layout generation is the held layout's. The other conditions
+  // are _peekSyncLayout's.
+  _peekSyncLayoutAcrossStyle(styleGeneration, viewport, resourceRevision, scrollRevision) {
+    const held = this._syncLayout;
+    if (held === null || held.styleGeneration === styleGeneration) return null;
+    // A style change can start transitions and CSS animations whose effects
+    // the layout samples: the held layout serves while none is pending or
+    // running and the count of live CSS animations is the held layout's.
+    const transitions = this._frameTransitions;
+    if (transitions.contentAnimations + transitions.active(this._currentTime, true) > 0 ||
+      transitions.liveAnimations !== held.liveAnimations) return null;
+    const core = this._root._domCore;
+    if (core.status("document_layout_generation", this._root._coreHandle, 1) !== held.layoutGeneration) return null;
+    const layout = this._peekSyncLayout(held.styleGeneration, viewport, resourceRevision, scrollRevision);
+    if (layout === null) return null;
+    // The geometry holds the element facts of a style generation: a getter
+    // under another one builds it again from the same boxes.
+    if (held.geometryStyleGeneration !== styleGeneration) {
+      layout.retainedGeometry?.release();
+      layout.retainedGeometry = undefined;
+      held.geometryStyleGeneration = styleGeneration;
+    }
+    return layout;
   }
   _takeSyncLayout(styleGeneration, viewport, resourceRevision) {
     const held = this._syncLayout;
@@ -4163,7 +4341,7 @@ class DOMRenderSurface {
           "a continuous synchronous layout. Remove the container type or render the document continuously.",
       );
     }
-    computeLayoutBoxes(this._root);
+    layOutForSurface(this._root);
     const core = this._root._domCore;
     this._serializedStyleGeneration = this._root.ownerDocument?._styleSystem?.generation ?? -1;
     const layout = this._takeSyncLayout(this._serializedStyleGeneration, viewport, core.status("resource_revision"));
@@ -4208,8 +4386,8 @@ class DOMRenderSurface {
     if (held === null) return null;
     const heldViewport = held.layout.viewport;
     if (
-      this._animations.length + this._frameTransitions.liveAnimations + this._frameTransitions.contentAnimations +
-          this._frameTransitions.active(this._currentTime, true) + this._pendingAnimationDeclarations.length > 0 ||
+      this._frameTransitions.liveAnimations + this._frameTransitions.contentAnimations +
+          this._frameTransitions.active(this._currentTime, true) > 0 ||
       this._pendingScrollSources.size > 0 ||
       held.page !== this._page ||
       held.layout.pageRulesKey !== rulesKey ||
@@ -4270,8 +4448,7 @@ class DOMRenderSurface {
     const held = this._plannedSerialization;
     if (held === null) return;
     this._plannedSerialization = null;
-    held.serialized.release();
-    this._root._domCore.releaseSceneResources(held.serialized.nodes);
+    held.published.release();
   }
   // The serialization of the last transition planning, for a layout read of
   // the same tree: taken while the document's style generation, the
@@ -4285,10 +4462,9 @@ class DOMRenderSurface {
         held.width === viewport.width && held.height === viewport.height &&
         held.deviceScale === (viewport.deviceScale ?? 1) &&
         held.requestedLeft === viewport._requestedLeft && held.requestedTop === viewport._requestedTop) {
-      return held.serialized;
+      return sceneOfPublication(held.published);
     }
-    held.serialized.release();
-    this._root._domCore.releaseSceneResources(held.serialized.nodes);
+    held.published.release();
     return null;
   }
   // The content of every animated ::before and ::after at
@@ -4360,36 +4536,21 @@ class DOMRenderSurface {
         this._root.ownerDocument?._resizeObservers?.size > 0 &&
         this._root.ownerDocument._styleSystem !== undefined &&
         this._serializedStyleGeneration !== this._root.ownerDocument._styleSystem.generation) {
-      computeLayoutBoxes(this._root);
+      layOutForSurface(this._root);
     }
     this._rendering = true;
     this._dirty = false;
     this._currentTime = timeMilliseconds;
     this._animationPromisesSettled = false;
-    // The provisional tracks leave before this frame resolves the pending
-    // animations, remaps the tracks and plans the transitions of the style
-    // change (_setProvisionalTrack).
-    for (const track of this._provisionalTracks.values()) track.cancelSilently();
-    this._provisionalTracks.clear();
     // An adopted animation's timeline had no time until now. This frame's
     // time is its first, so it starts here and samples from its first
     // keyframe instead of from a clock it never saw.
-    if (this._animationsAwaitingTimeline.size > 0) {
-      const awaiting = [...this._animationsAwaitingTimeline];
-      this._animationsAwaitingTimeline.clear();
-      for (const animation of awaiting) animation._resolveTimeline();
-    }
-    // The pending pause tasks hold each pause-pending animation at this
-    // frame's time.
-    if (this._animationsPausePending.size > 0) {
-      const pending = [...this._animationsPausePending];
-      this._animationsPausePending.clear();
-      for (const animation of pending) animation._commitPendingPause();
-    }
-    // The frame's time updates the finished state of each animation and
-    // transition (Web Animations 1, section 4.4.16) before its tick
-    // samples their tracks.
-    for (const animation of this._animations) animation._updateFinishedState();
+    this._commitPendingPauses();
+    // The frame's time resolves the pending start times, commits the
+    // pending pauses of the core's actions, updates the finished state of each animation and
+    // transition (Web Animations 1, section 4.4.16) and removes the
+    // replaced script animations (section 5.5) before its tick samples
+    // their tracks (frame_css_animations_finished).
     this._frameTransitions.animationsFinished(timeMilliseconds);
     this._frameTransitions.finished(timeMilliseconds);
     // The frame's time is the time of the effects that computed resolution
@@ -4422,11 +4583,10 @@ class DOMRenderSurface {
       }
       if (this._shutdown) {
         this._rendering = false;
+        this._settleReadyAfterFrame();
         for (const resolve of this._idleWaiters.splice(0)) resolve();
         return null;
       }
-      for (const track of this._provisionalTracks.values()) track.cancelSilently();
-      this._provisionalTracks.clear();
     } else {
       for (const { element, event } of deferredEvents) dispatchEvent(element, event);
     }
@@ -4460,9 +4620,10 @@ class DOMRenderSurface {
     // call only (an observer restart renders within this call).
     const restyleCountsBefore = ownsContinuation ? frameRestyleCounts : null;
     // A surface with onRasterPlan gives its frames to a renderer outside
-    // this core, which draws every path from its field: those frames plan
-    // no device coverage draw, from their scene
-    // build on (a non-scaling stroke lowers to an ordinary one). The setting
+    // this core, which resolves their device coverage draws itself
+    // (renderPlanInputs): those frames plan no device coverage draw, from
+    // their scene build on (a non-scaling stroke lowers to an ordinary
+    // one). The setting
     // is the core's, which other surfaces share, so each frame states its
     // own; the renderer states it again for each render.
     core.exports.svg_path_device_coverage_set(this._onRasterPlan === null ? 1 : 0);
@@ -4505,6 +4666,7 @@ class DOMRenderSurface {
       }
       this._presentedFrame = previousPublication.presentedFrame;
       this._preparedState = previousPublication.preparedState;
+      this._bindPreparedSamples();
       this._lastBoxes = previousPublication.lastBoxes;
       this._lastPixels = previousPublication.lastPixels;
       this._indexOfElement = previousPublication.indexOfElement;
@@ -4750,6 +4912,10 @@ class DOMRenderSurface {
             viewportHeight: frameViewport.height,
             viewport: frameViewport,
           });
+          // The scene shows the generation its last build read, which the
+          // font families that the build answered advanced past the sample
+          // above.
+          if (styleSystem !== undefined) this._serializedStyleGeneration = serialized.styleGeneration;
           this._stageCounters.sceneRowsBuilt += serialized.nodes.length;
           this._stageCounters.rowsLowered += serialized.loweredRows.length;
           // Query containers take their sizes from a synchronous layout,
@@ -4827,14 +4993,7 @@ class DOMRenderSurface {
           const nextIndex = serialized.pseudoIndexOf.get(target);
           if (nextIndex !== undefined) remappedIndices.set(previousIndex, nextIndex);
         }
-        const parked = this._parkHiddenAnimations(serialized.indexOf, serialized.pseudoIndexOf);
         this._persistentRenderer.remapAnimations(remappedIndices);
-        for (const animation of [...this._animations]) {
-          if (parked.has(animation)) continue;
-          if (this._targetIndex(animation._target, serialized.indexOf, serialized.pseudoIndexOf) === undefined) {
-            this._removeAnimation(animation);
-          }
-        }
       }
       // Visible-region rasterization (raster-scale plan, slice 3): the
       // raster target covers the visible rectangle at the raster scale.
@@ -4952,7 +5111,6 @@ class DOMRenderSurface {
                 width: frameViewport.width,
                 height: frameViewport.height,
                 nodes: serialized.nodes,
-                generatedBoxRows: serialized.generatedBoxRows,
                 imageSources: serialized.imageSources,
                 rowRevision: serialized.rowRevision ?? 0,
               });
@@ -4968,21 +5126,8 @@ class DOMRenderSurface {
               : 0;
             break;
           case FRAME_STAGE.SCROLL_TIMELINES:
-            // Script animations on a scroll timeline, then the frame
-            // surface's CSS animations on one.
-            for (const animation of this._animations) {
-              if (!animation._isScrollDriven()) continue;
-              const progress = sampleScrollTimeline(
-                animation,
-                this._root,
-                this.viewport,
-                serialized,
-                boxes,
-              );
-              if (animation._sampleScrollTimeline(progress)) {
-                this._mutatedNodes.add(animation._element);
-              }
-            }
+            // The frame surface's script and CSS animations on a scroll
+            // timeline.
             for (const element of this._frameTransitions.sampleScrollTimelines(serialized, boxes)) {
               this._mutatedNodes.add(element);
             }
@@ -4991,13 +5136,12 @@ class DOMRenderSurface {
             this._pendingObserverDelivery = false;
             const delivery = deliverRenderingObservers(
               observerDocument,
-              serialized,
-              boxes,
               timeMilliseconds,
               core.status("frame_depth", continuation),
               () => frameGeometryFor(boxes),
             );
-            facts = (this._dirty ? FRAME_FACT_OBSERVER_MUTATION : 0) | (delivery.skippedResize ? FRAME_FACT_RESIZE_SKIPPED : 0);
+            facts = (this._dirty ? FRAME_FACT_OBSERVER_MUTATION : 0) | (delivery.skippedResize ? FRAME_FACT_RESIZE_SKIPPED : 0) |
+              (delivery.resizeDelivered > 0 ? FRAME_FACT_RESIZE_DELIVERED : 0);
             depth = Number.isFinite(delivery.shallowestResizeDepth)
               ? delivery.shallowestResizeDepth
               : -1;
@@ -5152,7 +5296,6 @@ class DOMRenderSurface {
           width: frameViewport.width,
           height: frameViewport.height,
           nodes: serialized.nodes,
-          generatedBoxRows: serialized.generatedBoxRows,
           imageSources: serialized.imageSources,
           rowRevision: serialized.rowRevision ?? 0,
         });
@@ -5297,7 +5440,6 @@ class DOMRenderSurface {
         width: frameViewport.width,
         height: frameViewport.height,
         nodes: serialized.nodes,
-        generatedBoxRows: serialized.generatedBoxRows,
         imageSources: serialized.imageSources,
         // The row revision the rows hold; the core publishes the rows as
         // that revision restated them (engine_direct_publish_scene).
@@ -5392,19 +5534,6 @@ class DOMRenderSurface {
         ...(this._glyphResourceManager === null
           ? {}
           : { glyphResourceManager: this._glyphResourceManager }),
-        ...(this._pendingAnimationDeclarations.length > 0
-          ? {
-            prepareEngine: () => {
-              for (const declaration of this._pendingAnimationDeclarations) {
-                const nodeIndex = this._targetIndex(declaration.target, serialized.indexOf, serialized.pseudoIndexOf);
-                if (nodeIndex !== undefined) {
-                  declaration.bind(this._persistentRenderer, nodeIndex);
-                }
-              }
-              this._pendingAnimationDeclarations.length = 0;
-            },
-          }
-          : {}),
         ...(this._resolveResource
           ? { resolveResource: this._resolveResource }
           : {}),
@@ -5430,12 +5559,14 @@ class DOMRenderSurface {
       if (this._background !== undefined) {
         renderOptions.background = this._background;
       }
-      if (this._selectedRoot !== null && this._selectedRoot !== undefined) {
-        const selectedSceneIndex = serialized.indexOf.get(this._selectedRoot);
-        if (selectedSceneIndex === undefined) {
-          throw new RangeError("The selected root has no scene row: it renders nothing.");
-        }
-        renderOptions.selectedSceneIndex = selectedSceneIndex;
+      if (this._selectedRoots !== null && this._selectedRoots !== undefined) {
+        renderOptions.selectedSceneIndices = this._selectedRoots.map((node, position) => {
+          const sceneIndex = serialized.indexOf.get(node);
+          if (sceneIndex === undefined) {
+            throw new RangeError(`The selected root ${position + 1} of ${this._selectedRoots.length} has no scene row: it renders nothing.`);
+          }
+          return sceneIndex;
+        });
       }
       if (this._selectedLayer !== null) renderOptions.selectedLayer = this._selectedLayer;
       if (this._textThickening !== undefined) {
@@ -5444,7 +5575,6 @@ class DOMRenderSurface {
       if (!rasterize) {
         this._indexOfElement = serialized.indexOf;
         this._indexOfPseudoTarget = serialized.pseudoIndexOf;
-        this._redeclareParkedAnimations();
         this._elementAtIndex = nodesAtRow(serialized);
         this._lastBoxes = boxes;
         const supersededSerialized = this._preparedState?.serialized ?? null;
@@ -5461,10 +5591,16 @@ class DOMRenderSurface {
           // option), or null for a continuous document.
           page: renderOptions.page ?? null,
         });
+        this._bindPreparedSamples();
         if (
           supersededSerialized !== null &&
           supersededSerialized.publication !== serialized.publication
-        ) supersededSerialized.release();
+        ) {
+          supersededSerialized.release();
+          if (supersededSerialized.nodes !== serialized.nodes) {
+            core.releaseSceneResources(supersededSerialized.nodes);
+          }
+        }
         const publicationToken = this._frameClaim(
           continuation,
           10,
@@ -5491,16 +5627,13 @@ class DOMRenderSurface {
         await renderer.setVisibleRectangle(visibleRegion);
       }
       visibleRectangleSetAt = hostNow();
-      // Texture delivery is the default: the renderer returns the live GPU
-      // texture image plus device, exactly what createCanvasPresenter.present
-      // consumes, and no CPU readback happens. Only the webgpu backend can
-      // produce it - the webgl2 backend has no GPU texture image to hand
-      // over, so it always delivers pixel frames. A pixel capture
-      // (renderNow({ pixels: true })) reads back this one frame without
-      // presenting it; the finally block schedules a presentation frame so
-      // a presenter catches up.
-      const textureDelivery = !pixelReadback &&
-        renderer.graphicsBackend !== "webgl2";
+      // Texture delivery is the default: the renderer returns the live
+      // texture image plus its device (a GPUDevice or a WebGL 2 device),
+      // exactly what createCanvasPresenter.present consumes, and no CPU
+      // readback happens. A pixel capture (renderNow({ pixels: true })) reads
+      // back this one frame without presenting it; the finally block
+      // schedules a presentation frame so a presenter catches up.
+      const textureDelivery = !pixelReadback;
       // The animation events of this frame's tick wait until the frame
       // ends (the finally block below): their listeners and the reactions
       // to them run as script after the frame, where a read updates the
@@ -5566,7 +5699,6 @@ class DOMRenderSurface {
           width: frameViewport.width,
           height: frameViewport.height,
           nodes: serialized.nodes,
-          generatedBoxRows: serialized.generatedBoxRows,
           imageSources: serialized.imageSources,
           rowRevision: serialized.rowRevision ?? 0,
         });
@@ -5629,7 +5761,6 @@ class DOMRenderSurface {
         if (
           this._preservedScrollMetrics !== null &&
           this._preservedScrollMetrics.length === boxes.length &&
-          this._animations.length === 0 &&
           this._frameTransitions.liveAnimations === 0 &&
           this._frameTransitions.contentAnimations === 0 &&
           this._frameTransitions.active(this._currentTime, true) === 0
@@ -5649,7 +5780,6 @@ class DOMRenderSurface {
           width: frameViewport.width,
           height: frameViewport.height,
           nodes: serialized.nodes,
-          generatedBoxRows: serialized.generatedBoxRows,
           imageSources: serialized.imageSources,
           rowRevision: serialized.rowRevision ?? 0,
         });
@@ -5754,12 +5884,12 @@ class DOMRenderSurface {
         this._scrollbarParts = paintedScrollbarParts.map(({ barIndex, row, ...part }) => ({ bar: scrollbars[barIndex], ...part }));
         this._indexOfElement = serialized.indexOf;
         this._indexOfPseudoTarget = serialized.pseudoIndexOf;
-        this._redeclareParkedAnimations();
         this._elementAtIndex = elementAtIndex;
         this._refreshScrollAnchors(serialized, boxes, geometryHandle);
         this._lastBoxes = boxes;
         this._snapshotScrollStates(serialized, effectiveBoxes, geometryHandle ?? this._presentedFrame?.geometryHandle);
         this._preparedState = preparedState;
+        this._bindPreparedSamples();
         return completedScrollTargets;
       };
       // A frame that rebuilt stale text geometry publishes it: its pixels
@@ -5854,6 +5984,8 @@ class DOMRenderSurface {
       if (successor._derivation === "frame") this._stageCounters.geometryFrameSuccessorFrames++;
       if (successor._frameGeometryRefusal === "envelope") this._stageCounters.geometryFrameRefusedEnvelope++;
       if (successor._frameGeometryRefusal === "revisions") this._stageCounters.geometryFrameRefusedRevisions++;
+      if (successor._frameGeometryRefusal === "rows") this._stageCounters.geometryFrameRefusedRows++;
+      if (successor._frameGeometryRefusal === "fragments") this._stageCounters.geometryFrameRefusedFragments++;
       if (successor._derivation === "scroll") {
         this._stageCounters.geometrySuccessorFrames++;
       }
@@ -6022,7 +6154,7 @@ class DOMRenderSurface {
         // frame, which presents them.
         if (framePage === null) this._offerFrameLayout(serialized, presentedBoxes, sourceRevisions);
         if ((animatedAtStart || this._animating()) && deliverObservers && documentHasRenderingObservers(observerDocument)) {
-          deliverRenderingObservers(observerDocument, serialized, presentedBoxes, timeMilliseconds, 0,
+          deliverRenderingObservers(observerDocument, timeMilliseconds, 0,
             () => successor.geometry);
         }
         this._notifyFrameListeners(frame, resizeObserverLoopError);
@@ -6099,6 +6231,7 @@ class DOMRenderSurface {
       this._eventTargetAtIndex = null;
       this._stageCounters.currentStage = "idle";
       this._rendering = false;
+      this._settleReadyAfterFrame();
       // A shutdown during this frame's presentation does not wait for the
       // frame (shutdown()), and it released the surface's native state:
       // the frame ends by settling its idle waiters.
@@ -6129,14 +6262,16 @@ class DOMRenderSurface {
         }
         const idleWaiters = this._idleWaiters.splice(0);
         for (const resolve of idleWaiters) resolve();
-        if (this._deferredAnimationEvents.length > 0 || this._hasActiveAnimationWork() || this._scrollMomentum) {
+        // A held clock does not move an animation or a momentum scroll, so
+        // they ask for no frame until its release (_followTimeControl).
+        if (this._deferredAnimationEvents.length > 0 || (!this._held(TIME_KIND_CLOCK) && (this._hasActiveAnimationWork() || this._scrollMomentum))) {
           this._dirty = true;
         }
         if (pixelReadback && this._presentFrame !== null) {
           // The capture bypassed presentation delivery; schedule one
           // presentation frame so the presenter shows the captured state.
           // The engine is clean after the capture, so that frame reuses the
-          // retained texture (webgpu) or re-delivers pixels (webgl2).
+          // retained texture.
           this._dirty = true;
         }
         this._schedule();
@@ -6297,11 +6432,11 @@ class DOMRenderSurface {
     return { ...artifact, page };
   }
 
-  // The one render entry. Delivers the renderer's GPU texture frame on
-  // WebGPU (no readback); `pixels: true` reads this frame back into a
-  // retained CPU snapshot of float32 samples for encoding or inspection, and
-  // `pixels: "rgba8"` of the rgba8unorm render precision's uint8 samples.
-  // WebGL 2 always delivers pixels. `force: true` renders the frame though
+  // The one render entry. Delivers the renderer's GPU texture frame (no
+  // readback) on WebGPU and on WebGL 2; `pixels: true` reads this frame back
+  // into a retained CPU snapshot of float32 samples for encoding or
+  // inspection, and `pixels: "rgba8"` of the rgba8unorm render precision's
+  // uint8 samples. `force: true` renders the frame though
   // nothing changed since the presented one, which a render otherwise
   // delivers again: the frame prepares its raster plan (onRasterPlan).
   renderNow({ pixels = false, force = false, _transaction = null } = {}) {
@@ -6314,6 +6449,15 @@ class DOMRenderSurface {
   // its host injected gives each frame its time this way.
   _renderAt(timeMilliseconds, { pixels = false, force = false, _transaction = null } = {}) {
     if (this._shutdown) throw new Error("render surface is shut down");
+    // Held frames render nothing: a render presents the last frame again,
+    // and the DOM changes wait for the release. A render with pixels reads
+    // the last frame back, as the screen shows it, and presents nothing.
+    if (this._held(TIME_KIND_FRAMES)) {
+      if (this._lastDeliveredFrame === null) {
+        throw new Error("renderNow: the page's time control holds frames, and the surface has presented no frame yet; release frames or step the time control first.");
+      }
+      return pixels === false ? this._presentHeldFrame() : this._readHeldFrame(pixels);
+    }
     if (pixels !== false && pixels !== true && pixels !== "rgba8") {
       throw new TypeError(`renderNow: pixels must be false, true, or "rgba8", got ${JSON.stringify(pixels)}`);
     }
@@ -6395,24 +6539,15 @@ class DOMRenderSurface {
     if (nextRoot._renderSurface && nextRoot._renderSurface !== this) {
       throw new Error("replaceRoot: next root belongs to another live surface");
     }
-    const nextRegistry = nextRoot._renderSurfaces ??= new Map();
-    const nextOccupant = nextRegistry.get(this._environmentKey);
-    if (nextOccupant && nextOccupant !== this) {
-      throw new Error(
-        `replaceRoot: next root already has a live render surface for ` +
-          `environment ${this._environmentKey}`,
-      );
-    }
+    if (nextRoot._renderSurfaces === undefined) defineHostSlots(nextRoot, { _renderSurfaces: new Map() });
+    const nextRegistry = nextRoot._renderSurfaces;
     if (this._persistentRenderer && this._indexOfElement.size > 0) {
       this._persistentRenderer.remapAnimations(new Map());
-      this._animations.length = 0;
-      this._animationsAwaitingTimeline.clear();
-      this._animationsPausePending.clear();
     }
     const previousRegistry = this._root._renderSurfaces;
     const wasPrimary = this._root._renderSurface === this;
     this._disconnectSubtree(this._root);
-    previousRegistry?.delete(this._environmentKey);
+    unregisterSurface(previousRegistry, this);
     if (wasPrimary) {
       previousRegistry?.values().next().value?._connectSubtree(this._root);
     }
@@ -6436,7 +6571,7 @@ class DOMRenderSurface {
     );
     this._scrollGeometry = null;
     this._root = nextRoot;
-    nextRegistry.set(this._environmentKey, this);
+    this._environmentKey = registerSurface(nextRegistry, this._canonicalEnvironmentKey, this);
     this._document._liveRenderSurfaces.delete(this);
     this._document = surfaceDocument(nextRoot);
     (this._document._liveRenderSurfaces ??= new Set()).add(this);
@@ -6478,6 +6613,11 @@ class DOMRenderSurface {
     }
     this.stop();
     this._shutdown = true;
+    this._timeControl?.removeEventListener("change", this._followTimeControl);
+    this._timeControl?.removeEventListener("step", this._followTimeControl);
+    // The document's canvases keep their command lists for the recorders
+    // of its other surfaces only.
+    if (this._onRasterPlan !== null) this._document._rasterPlanRecorders?.delete(this._onRasterPlan);
     if (!this._presentingFrame) await this.whenIdle();
     this._root.ownerDocument?._styleSystem?.environmentListeners.delete(this._environmentListener);
     if (this._pageRuleCache) {
@@ -6495,17 +6635,15 @@ class DOMRenderSurface {
     // Chrome cancels the CSS animations and transitions of an element that
     // leaves the rendering: they become idle and reject `finished`. A
     // script animation keeps its current time without a timeline.
+    for (const animation of this._frameTransitions.scriptAnimations()) animation._moveToPendingTimeline();
     this._frameTransitions.cancelAnimations(null, this._currentTime);
-    for (const animation of [...this._animations]) animation._moveToPendingTimeline();
     this._frameTransitions.cancelElement(null, this._currentTime);
     this._frameTransitions.clear();
-    this._animations.length = 0;
-    this._animationsAwaitingTimeline.clear();
     this._animationsPausePending.clear();
     const surfaceRegistry = this._root._renderSurfaces;
     const wasPrimary = this._root._renderSurface === this;
     this._disconnectSubtree(this._root);
-    surfaceRegistry?.delete(this._environmentKey);
+    unregisterSurface(surfaceRegistry, this);
     this._document._liveRenderSurfaces.delete(this);
     // A surface that is shutting down stays in the registry until its own
     // shutdown reaches this point: only a live one takes over.
@@ -6536,6 +6674,15 @@ class DOMRenderSurface {
     this._lastDeliveredFrame = null;
     this._lastRendered = null;
     this._lastBoxes = [];
+    // The presented frame's native state goes back now, as a superseding
+    // frame releases it (publish), not when the collector notices: the
+    // engine's path entries that its geometry holds stay held until then.
+    const presented = this._presentedFrame;
+    if (presented !== null) {
+      presented.geometry.release();
+      presented.textGeometryByNode.release();
+      releaseBoxSnapshot(presented._inputBoxes);
+    }
     this._presentedFrame = null;
     this._mutatedNodes.clear();
     this._forcedGenerationNodes.clear();
@@ -6570,9 +6717,5 @@ class DOMRenderSurface {
     this._preparedState = null;
     this._scrollbars = [];
     this._scrollbarParts = [];
-    for (const declaration of this._pendingAnimationDeclarations) {
-      declaration.release?.();
-    }
-    this._pendingAnimationDeclarations.length = 0;
   }
 }

@@ -1,8 +1,7 @@
-import { createEvent, createEventUsing, createSyntheticEvent, dispatchEvent, markRunActivationEvent, SDEvent } from "./events.js";
+import { createEvent, createEventUsing, createSyntheticEvent, dispatchEvent, markRunActivationEvent, SDEvent, SDPointerEvent, setScriptClickActivation } from "./events.js";
 import { controlSelectionQueued, controlSelectionSet, controlValueEdited } from "./input-controls.js";
 import { documentScripts } from "./scripts.js";
 import { giveSubmissionEntries, queueFormNavigation } from "./form-data.js";
-import { resetOutput } from "./form-dom.js";
 import { nodeMember } from "./node-members.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 import { activationClock } from "./local-time.js";
@@ -39,7 +38,6 @@ const EFFECT_FORM_ENTRY_LIST = constant("INPUT_EFFECT_FORM_ENTRY_LIST");
 const EFFECT_FORM_NAVIGATION = constant("INPUT_EFFECT_FORM_NAVIGATION");
 const EFFECT_TOP_LAYER_TASK = constant("INPUT_EFFECT_TOP_LAYER_TASK");
 const EFFECT_SCROLL_INTO_VIEW = constant("INPUT_EFFECT_SCROLL_INTO_VIEW");
-const EFFECT_RESET_OUTPUT = constant("INPUT_EFFECT_RESET_OUTPUT");
 const EFFECT_FIELD_MENU = constant("INPUT_EFFECT_FIELD_MENU");
 const EFFECT_RESIZE = constant("INPUT_EFFECT_RESIZE");
 const EFFECT_EYEDROPPER = constant("INPUT_EFFECT_EYEDROPPER");
@@ -148,7 +146,11 @@ export function readNotification(core) {
 // clicks of a click() run are synthetic: their isTrusted is false (HTML
 // "fire a synthetic pointer event" with the not trusted flag). A user's
 // click is trusted.
-function activationEvent(core, notification, syntheticClicks) {
+//
+// The click of a user's press is a PointerEvent with its release's
+// pointer fields (UI Events §3.5, Pointer Events 3 §11): `release` is the
+// release's input record, null for a click without a press.
+function activationEvent(core, notification, syntheticClicks, release) {
   const related = core.wrapperFor(notification.related);
   const init = eventFlagsInit(notification.flags);
   switch (notification.code) {
@@ -158,7 +160,17 @@ function activationEvent(core, notification, syntheticClicks) {
     case EVENT.FOCUSIN: return createEvent("focusin", { ...init, relatedTarget: related });
     // The core gives the click count of the press as notification a (1
     // for a click without one; input-activation.watpart).
-    case EVENT.CLICK: return (syntheticClicks ? createSyntheticEvent : createEvent)("click", { ...init, detail: notification.a });
+    case EVENT.CLICK:
+      if (release !== null) {
+        return createEventUsing(SDPointerEvent, "click", {
+          ...init, detail: notification.a,
+          shiftKey: release.shiftKey ?? false, altKey: release.altKey ?? false, ctrlKey: release.ctrlKey ?? false, metaKey: release.metaKey ?? false,
+          button: release.button ?? 0, buttons: release.buttons ?? 0, clientX: release.x ?? 0, clientY: release.y ?? 0,
+          pointerId: release.pointerId, pointerType: release.pointerType, isPrimary: release.isPrimary,
+          width: release.width, height: release.height, tiltX: release.tiltX, tiltY: release.tiltY, twist: release.twist,
+        });
+      }
+      return (syntheticClicks ? createSyntheticEvent : createEvent)("click", { ...init, detail: notification.a });
     case EVENT.INPUT: return createEvent("input", { ...init, inputType: null, data: null });
     case EVENT.CHANGE: return createEvent("change", init);
     case EVENT.SUBMIT: return createEvent("submit", { ...init, submitter: related });
@@ -199,8 +211,17 @@ export function executeNotification(core, notification, host) {
   const { kind, code } = notification;
   if (kind === NOTIFY.EVENT) {
     if (notification.source === SOURCE_BATCH) return host.batchEvent(notification);
+    // The click of a script's dispatch: the script's own event, at its own
+    // target (scriptClickActivation).
+    if (code === EVENT.CLICK && host.scriptClick) return host.scriptClick();
     const target = core.wrapperFor(notification.target);
-    const event = activationEvent(core, notification, host.syntheticClicks === true);
+    // A user's click names the record of its release in the host's batch.
+    let release = null;
+    if (code === EVENT.CLICK && notification.record >= 0) {
+      if (host.inputRecord === undefined) throw new Error(`The click of input record ${notification.record} reached a host without input records.`);
+      release = host.inputRecord(notification.record);
+    }
+    const event = activationEvent(core, notification, host.syntheticClicks === true, release);
     // The run follows the hyperlink of its click itself (EFFECT_HYPERLINK).
     markRunActivationEvent(event);
     return dispatchEvent(target, event) ? INPUT_OUTCOME.DONE : INPUT_OUTCOME.CANCELED;
@@ -250,8 +271,6 @@ export function executeNotification(core, notification, host) {
       // page of src/dom/page.js).
       if (host.topLayerTask) host.topLayerTask(notification);
       else queueTopLayerTask(core, core.wrapperFor(notification.target), BigInt(notification.a));
-    } else if (code === EFFECT_RESET_OUTPUT) {
-      resetOutput(core.wrapperFor(notification.target));
     } else if (code === EFFECT_SCROLL_INTO_VIEW) {
       core.wrapperFor(notification.target).scrollIntoView({ block: "nearest", inline: "nearest" });
     } else if (code === EFFECT_FIELD_MENU) {
@@ -338,6 +357,35 @@ const clickMethodHost = { ...activationHost, syntheticClicks: true };
 export function executeActivationRun(core, run) {
   executeInputRun(core, run, activationHost);
 }
+
+// A click that a script dispatches (events.js, dispatchEventFromScript):
+// the click() run of its activation target (input_activation_target) runs
+// the legacy-pre-activation behavior, then dispatches the script's event at
+// the script's target in place of its own click, then runs the activation
+// behavior, or the legacy-canceled-activation behavior when a listener
+// canceled the event. A run that dispatches no click (a disabled control)
+// leaves the event to a plain dispatch. Returns the dispatch's result, or
+// null when no inclusive ancestor of the target has activation behavior.
+setScriptClickActivation((target, event) => {
+  const core = target?._domCore;
+  if (core === undefined || target._coreHandle === undefined) return null;
+  const activationTarget = core.handle("input_activation_target", target._coreHandle, event.bubbles ? 1 : 0);
+  if (activationTarget === 0n) return null;
+  let accepted = null;
+  const run = core.status("input_run_activation_begin", activationTarget, INPUT_ACTIVATION_CLICK, activationClock(target));
+  executeInputRun(core, run, {
+    ...clickMethodHost,
+    scriptClick() {
+      // The run follows the hyperlink of its click itself (EFFECT_HYPERLINK).
+      markRunActivationEvent(event);
+      accepted = dispatchEvent(target, event);
+      return accepted ? INPUT_OUTCOME.DONE : INPUT_OUTCOME.CANCELED;
+    },
+  });
+  if (accepted !== null) return accepted;
+  markRunActivationEvent(event);
+  return dispatchEvent(target, event);
+});
 
 // A document with a run driver (src/dom/input-run-driver.js) gives the run
 // to it: the focus fixup's blur and system focus of a drone's page.

@@ -2,6 +2,9 @@ export { createSandomRuntime } from "../scene-renderer.js";
 export { createDocumentSession, DocumentSession } from "./document-session.js";
 export { createRenderSurface } from "./render-surface.js";
 export { renderComponent } from "./render-component.js";
+export { inspectCascade } from "./document-observation.js";
+export { computedStyleEntries } from "./stylesheet.js";
+export { createLatticeWriter } from "./lattice.js";
 export { recommendMotionCapture } from "./motion-capture-recommendation.js";
 export {
   fitContentViewport,
@@ -23,6 +26,8 @@ export {
 export { createInputWindow, evaluateComponentModule } from "./input-preprocessors.js";
 export { DOMParser, SDDocument as SandomDocument } from "./node.js";
 export { createSandomDOM } from "./sandom-dom.js";
+export { runDueDocumentTasks } from "./scripts.js";
+export { settleInDocumentTask } from "./realm-host-completions.js";
 export { caretRectangle, selectionRectangles } from "./geometry.js";
 // Public Sandom DOM facade. This module owns document construction,
 // interaction, layout inspection, rendering surfaces, and render planning.
@@ -116,7 +121,6 @@ export async function inspectHTML(source, {
       width: viewportW,
       height: viewportH,
       nodes: serialized.nodes,
-      generatedBoxRows: serialized.generatedBoxRows,
       imageSources: serialized.imageSources,
     });
     layoutRecord = Object.freeze({

@@ -1,10 +1,11 @@
 import { REFERENCE_WHITE_LUMINANCE } from "../color.js";
 import { srgb8Pixels } from "../wasm/color-source.js";
-import { canvasFrameSource } from "./canvas-gpu-binding.js";
+import { blankCommandList, canvasFrameSource } from "./canvas-gpu-binding.js";
 // WebGPU's constants come from the facade: a server runtime without WebGPU
 // lacks them as globals.
 import { GPUBufferUsage, GPUMapMode, GPUTextureUsage, isGpuThreadDevice } from "./webgpu-facade.js";
 import { getDefaultGpu } from "../gpu-thread.js";
+import { isWebgl2Device } from "../webgl2-device.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
 // A realm that cannot host a GPU thread (a browser main thread, a page that
@@ -122,6 +123,20 @@ export class SandomGPUCanvasContext {
     this._activeReadbacks = new Set();
     this._availableTextures = [];
     this._webglDescriptorCache = new WeakMap();
+    // The command list of the canvas while it has no context: its blank
+    // bitmap, or null for a side of 0.
+    const recordBlank = () => canvas.width === 0 || canvas.height === 0 ? null
+      : blankCommandList(canvas.width, canvas.height);
+    // A 2D context, or an OffscreenCanvas's, takes over this context's
+    // resource, and its paint source draws the canvas from then on. A scene
+    // built before that holds this source, and a frame that keeps the
+    // scene draws through it: it answers as the current context's source.
+    // A placeholder without an offscreen context answers with this source.
+    const context = this;
+    const currentSource = () => {
+      const source = canvas._canvasContext?.paintSource;
+      return source !== undefined && source !== context.paintSource ? source : null;
+    };
     this.paintSource = Object.freeze({
       kind: "canvas",
       sourceIdentifier: core.resourceId(this._resourceHandle),
@@ -136,12 +151,25 @@ export class SandomGPUCanvasContext {
         return core.resourceContentGeneration(canvas._canvasContext._resourceHandle);
       },
       get readbackCount() {
-        return canvas._canvasContext?._readbackSequence ?? 0;
+        const current = currentSource();
+        return current !== null ? current.readbackCount : context._readbackSequence;
       },
       get preferredDevice() {
-        return canvas._canvasContext?._configuration?.device ?? null;
+        const current = currentSource();
+        return current !== null ? current.preferredDevice : context._configuration?.device ?? null;
       },
-      captureForRender: (targetDevice) => this._captureForRender(targetDevice),
+      captureForRender: (targetDevice) => {
+        const current = currentSource();
+        return current !== null ? current.captureForRender(targetDevice) : context._captureForRender(targetDevice);
+      },
+      // A canvas without a context draws its blank bitmap: a recorder
+      // takes its empty command list (canvas-2d.md, "Recorded command
+      // lists"). A WebGPU canvas has no command list.
+      get recordCommands() {
+        const current = currentSource();
+        if (current !== null) return current.recordCommands;
+        return canvas._canvasContextType === null ? recordBlank : undefined;
+      },
     });
   }
 
@@ -499,7 +527,7 @@ export class SandomGPUCanvasContext {
         }
       }
       const forTarget = (descriptor) =>
-        targetDevice === null && descriptor !== null
+        isWebgl2Device(targetDevice) && descriptor !== null
           ? this._descriptorForWebgl(descriptor)
           : descriptor;
       let released = false;

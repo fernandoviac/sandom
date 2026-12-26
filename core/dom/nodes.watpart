@@ -8,6 +8,13 @@
   (global $freeNodeIndex (mut i32) (i32.const 0))
   (global $liveNodeCount (mut i32) (i32.const 0))
   (global $nodeRecordSize i32 (i32.const 320))
+  ;; The last generation of a slot of the node, CSSOM and continuation
+  ;; tables. A handle is (generation << 32) | index, and a host such as the
+  ;; dom swarm module holds it as a JavaScript number: with at most 21 bits
+  ;; of generation it stays a safe integer (below 2^53). A slot that reaches
+  ;; this generation retires and is not reused, so a stale handle never
+  ;; aliases a later object.
+  (global $handleGenerationLast i32 (i32.const 0x1fffff))
 
   (global $nodeTypeOffset i32 (i32.const 0))
   (global $nodeFlagsOffset i32 (i32.const 4))
@@ -255,6 +262,20 @@
         (return (i32.const 0))))
     (local.get $pointer))
 
+;; The node of $handle, or 0 when the handle names no live node (a node
+  ;; that collection freed, whose slot another node may hold): no error.
+  (func $liveNodeOf (param $handle i64) (result i32)
+    (local $index i32) (local $slot i32) (local $pointer i32)
+    (local.set $index (i32.wrap_i64 (local.get $handle)))
+    (if (i32.or (i32.or (i32.eqz (local.get $index)) (i32.shr_u (local.get $index) (i32.const 30)))
+          (i32.ge_u (local.get $index) (global.get $nextNodeIndex)))
+      (then (return (i32.const 0))))
+    (local.set $slot (call $slotPointer (local.get $index)))
+    (if (i32.ne (i32.wrap_i64 (i64.shr_u (local.get $handle) (i64.const 32))) (i32.load offset=4 (local.get $slot)))
+      (then (return (i32.const 0))))
+    (local.set $pointer (i32.load (local.get $slot)))
+    (select (local.get $pointer) (i32.const 0) (i32.ge_u (local.get $pointer) (global.get $heapBase))))
+
   (func $growSlotTable
     (local $capacity i32)
     (local $table i32)
@@ -410,11 +431,12 @@
     (call $releaseNodeStorage (i32.load (local.get $slot)))
     (local.set $generation
       (i32.add (i32.load offset=4 (local.get $slot)) (i32.const 1)))
-    (if (i32.eqz (local.get $generation))
-      (then (local.set $generation (i32.const 1))))
-    (i32.store (local.get $slot) (global.get $freeNodeIndex))
     (i32.store offset=4 (local.get $slot) (local.get $generation))
-    (global.set $freeNodeIndex (local.get $index))
+    (if (i32.le_u (local.get $generation) (global.get $handleGenerationLast))
+      (then
+        (i32.store (local.get $slot) (global.get $freeNodeIndex))
+        (global.set $freeNodeIndex (local.get $index)))
+      (else (i32.store (local.get $slot) (i32.const 0))))
     (call $childListChanged)
     (global.set $liveNodeCount
       (i32.sub (global.get $liveNodeCount) (i32.const 1))))
@@ -708,6 +730,7 @@
     (global.set $markProbeHit (i32.const 0))
     (call $htmlParserMarkLive)
     (call $detailsToggleMarkLive)
+    (call $selectEventMarkLive)
     (global.set $markProbe (i32.const 0))
     (if (i32.or (global.get $markProbeHit) (call $collectFocusHoldsVisited)) (then
       (call $collectUnvisit (i32.const 0))
@@ -741,6 +764,14 @@
 
   (func (export "node_collection_count") (result i32)
     (global.get $collectionCount))
+
+  ;; Collects the candidates now: a host whose node references are retains
+  ;; and no wrappers (the Rust page binding) has no wrapper release that
+  ;; asks for a collection, so it asks between its owners' calls, after it
+  ;; acknowledged the callback records (the collection waits for them).
+  (func (export "node_collect")
+    (call $beginOperation)
+    (call $collectUnretainedNodes))
 
   (func $collectUnretainedNodes
     (local $index i32)
@@ -780,8 +811,10 @@
         (br $roots)))
     ;; An HTML parser between runs still appends to its open elements.
     (call $htmlParserMarkLive)
-    ;; A pending details toggle task holds its element.
+    ;; A pending details toggle task holds its element, and a pending select
+    ;; event its control.
     (call $detailsToggleMarkLive)
+    (call $selectEventMarkLive)
     ;; Unmarked slot elements drop their manual lists before any slot is
     ;; freed, while every listed node record is still addressable.
     (local.set $index (i32.const 1))
@@ -838,11 +871,91 @@
   (func (export "document_create")
     (param $urlPointer i32) (param $urlLength i32) (param $xmlDocument i32)
     (result i64)
+    (call $beginOperation)
+    (call $startRecords)
+    (call $documentCreate (local.get $urlPointer) (local.get $urlLength) (local.get $xmlDocument)))
+
+  (data (i32.const 0x036e3ae0) "about:blankhtmlheadtitlebody")
+
+  ;; DOMImplementation.createHTMLDocument (DOM 4.5.1): a new HTML document
+  ;; of URL about:blank with a doctype html, then html holding head, a
+  ;; title of the title's text when $hasTitle, and body.
+  (func (export "implementation_create_html_document") (param $owner i64)
+    (param $titlePointer i32) (param $titleLength i32) (param $hasTitle i32) (result i64)
+    (local $document i64) (local $html i64) (local $head i64) (local $node i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $owner))) (then (return (i64.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $titlePointer) (local.get $titleLength))) (then (return (i64.const 0))))
+    (call $startRecords)
+    (local.set $document (call $documentCreate (i32.const 0x036e3ae0) (i32.const 11) (i32.const 0)))
+    (if (i64.eqz (local.get $document)) (then (return (i64.const 0))))
+    (local.set $node (call $nodeCreateDoctype (local.get $document) (i32.const 0x036e3aeb) (i32.const 4)
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+    (drop (call $insertBeforeNode (local.get $document) (local.get $node) (i64.const 0)))
+    (local.set $html (call $createLocalElementNode (local.get $document) (i32.const 0x03600400) (i32.const 28)
+      (i32.const 0x036e3aeb) (i32.const 4)))
+    (drop (call $insertBeforeNode (local.get $document) (local.get $html) (i64.const 0)))
+    (local.set $head (call $createLocalElementNode (local.get $document) (i32.const 0x03600400) (i32.const 28)
+      (i32.const 0x036e3aef) (i32.const 4)))
+    (drop (call $insertBeforeNode (local.get $html) (local.get $head) (i64.const 0)))
+    (if (local.get $hasTitle)
+      (then
+        (local.set $node (call $createLocalElementNode (local.get $document) (i32.const 0x03600400) (i32.const 28)
+          (i32.const 0x036e3af3) (i32.const 5)))
+        (drop (call $insertBeforeNode (local.get $head) (local.get $node) (i64.const 0)))
+        (drop (call $insertBeforeNode (local.get $node)
+          (call $createCharacterNode (local.get $document) (i32.const 3) (i32.const 0x03600510) (i32.const 5)
+            (local.get $titlePointer) (local.get $titleLength))
+          (i64.const 0)))))
+    (local.set $node (call $createLocalElementNode (local.get $document) (i32.const 0x03600400) (i32.const 28)
+      (i32.const 0x036e3af8) (i32.const 4)))
+    (drop (call $insertBeforeNode (local.get $html) (local.get $node) (i64.const 0)))
+    (if (global.get $errorKind) (then (return (i64.const 0))))
+    (local.get $document))
+
+  ;; DOMImplementation.createDocument (DOM 4.5.1): a new XML document of URL
+  ;; about:blank with the doctype $doctype (0 for null), then the element of
+  ;; the qualified name in the namespace ("" for none), as createElementNS
+  ;; validates it.
+  (func (export "implementation_create_xml_document") (param $owner i64)
+    (param $namespacePointer i32) (param $namespaceLength i32)
+    (param $qualifiedPointer i32) (param $qualifiedLength i32) (param $doctype i64) (result i64)
+    (local $document i64) (local $element i64) (local $node i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $owner))) (then (return (i64.const 0))))
+    (if (i64.ne (local.get $doctype) (i64.const 0))
+      (then
+        (local.set $node (call $requireNode (local.get $doctype)))
+        (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+        (if (i32.ne (i32.load (local.get $node)) (i32.const 10))
+          (then
+            (call $setErrorRaw (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x036e3b00) (i32.const 101))
+            (return (i64.const 0))))))
+    (call $startRecords)
+    (local.set $document (call $documentCreate (i32.const 0x036e3ae0) (i32.const 11) (i32.const 1)))
+    (if (i64.eqz (local.get $document)) (then (return (i64.const 0))))
+    (if (local.get $qualifiedLength)
+      (then
+        (local.set $element (call $createNamedElementNode (local.get $document)
+          (local.get $namespacePointer) (local.get $namespaceLength)
+          (local.get $qualifiedPointer) (local.get $qualifiedLength) (i32.const 1) (i32.const 0) (i32.const 0)))
+        (if (i64.eqz (local.get $element)) (then (return (i64.const 0))))))
+    (if (i64.ne (local.get $doctype) (i64.const 0))
+      (then (drop (call $insertBeforeNode (local.get $document) (local.get $doctype) (i64.const 0)))))
+    (if (i64.ne (local.get $element) (i64.const 0))
+      (then (drop (call $insertBeforeNode (local.get $document) (local.get $element) (i64.const 0)))))
+    (if (global.get $errorKind) (then (return (i64.const 0))))
+    (local.get $document))
+  ;; DOMImplementation.hasFeature (DOM 4.5.1): true.
+  (func (export "implementation_has_feature") (param $owner i64) (result i32)
+    (call $beginOperation)
+    (i32.ne (call $requireDocument (local.get $owner)) (i32.const 0)))
+  (data (i32.const 0x036e3b00) "Failed to execute 'createDocument' on 'DOMImplementation': parameter 3 is not of type 'DocumentType'.")
+
+  (func $documentCreate (param $urlPointer i32) (param $urlLength i32) (param $xmlDocument i32) (result i64)
     (local $urlCopy i32)
     (local $index i32)
     (local $node i32)
-    (call $beginOperation)
-    (call $startRecords)
     (local.set $urlCopy
       (call $copyString (local.get $urlPointer) (local.get $urlLength) (i32.const 0)))
     (if (global.get $errorKind) (then (return (i64.const 0))))
@@ -869,8 +982,12 @@
     (call $handleForIndex (local.get $index)))
 
   (func (export "document_is_xml") (param $documentHandle i64) (result i32)
-    (local $document i32)
     (call $beginOperation)
+    (call $documentXml (local.get $documentHandle)))
+  ;; Whether document $documentHandle is an XML document; 0 with the error
+  ;; set for another node.
+  (func $documentXml (param $documentHandle i64) (result i32)
+    (local $document i32)
     (local.set $document (call $requireDocument (local.get $documentHandle)))
     (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
     (i32.and (i32.load offset=4 (local.get $document)) (i32.const 1)))
@@ -890,7 +1007,7 @@
 
   ;; The modes of a document (HTML "initial" insertion mode).
   (global $DOCUMENT_MODE_NO_QUIRKS i32 (i32.const 0))
-  (global $DOCUMENT_MODE_QUIRKS i32 (i32.const 1))
+  (global $DOCUMENT_MODE_QUIRKS i32 (i32.const 1)) (; host ;)
   (global $DOCUMENT_MODE_LIMITED_QUIRKS i32 (i32.const 2))
   (func (export "document_mode") (param $documentHandle i64) (result i32)
     (local $document i32)
@@ -939,6 +1056,7 @@
     (call $fontCatalogDisposeDocument (local.get $documentHandle))
     (call $htmlParserDisposeDocument (local.get $documentHandle))
     (call $detailsDisposeDocument (local.get $documentIndex))
+    (call $selectEventDisposeDocument (local.get $documentIndex))
     (call $popupsReleaseDocument (local.get $documentIndex) (i32.const 0))
     (call $selectedContentDisposeDocument (local.get $documentIndex))
     (call $highlightDisposeDocument (local.get $documentIndex))
@@ -1040,6 +1158,19 @@
   (func (export "node_release") (param $handle i64) (result i32)
     (call $beginOperationDeferringCollection)
     (call $nodeReleaseReference (local.get $handle)))
+
+  ;; Drops one host reference and asks for no collection: the node becomes a
+  ;; candidate of the next collection that a host asks for (node_collect).
+  ;; The Rust page gives up the creation reference of a node that an owner's
+  ;; call created this way, and the owner retains the node before that
+  ;; collection if it keeps it.
+  (func (export "node_disown") (param $handle i64) (result i32)
+    (local $deferred i32) (local $result i32)
+    (call $beginOperationDeferringCollection)
+    (local.set $deferred (global.get $collectDeferred))
+    (local.set $result (call $nodeReleaseReference (local.get $handle)))
+    (global.set $collectDeferred (local.get $deferred))
+    (local.get $result))
 
   ;; Drops one host reference (node_release, and the local slots an
   ;; authoring batch does not return).
@@ -1214,13 +1345,117 @@
     (param $targetPointer i32) (param $targetLength i32)
     (param $dataPointer i32) (param $dataLength i32)
     (result i64)
+    (call $beginOperation)
+    (call $startRecords)
+    (call $createProcessingInstruction (local.get $documentHandle) (local.get $targetPointer) (local.get $targetLength)
+      (local.get $dataPointer) (local.get $dataLength)))
+
+  (data (i32.const 0x036e3970) "the processing instruction target is not an XML name: the processing instruction data holds ?>the CDATA section data holds ]]>an HTML document has no CDATA sections")
+
+  ;; Document.createProcessingInstruction (DOM): an InvalidCharacterError
+  ;; for a target that is not an XML Name or data that holds "?>", else
+  ;; node_create_processing_instruction.
+  (func (export "document_create_processing_instruction")
+    (param $documentHandle i64)
+    (param $targetPointer i32) (param $targetLength i32)
+    (param $dataPointer i32) (param $dataLength i32)
+    (result i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $targetPointer) (local.get $targetLength))) (then (return (i64.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $dataPointer) (local.get $dataLength))) (then (return (i64.const 0))))
+    (if (i32.eqz (call $xmlNameValid (local.get $targetPointer) (local.get $targetLength)))
+      (then
+        (call $setErrorNamed (global.get $ERROR_KIND_INVALID_CHARACTER) (i32.const 57555312) (i32.const 54)
+          (local.get $targetPointer) (local.get $targetLength))
+        (return (i64.const 0))))
+    (if (call $bytesContain (local.get $dataPointer) (local.get $dataLength) (i32.const 0x036e39cc) (i32.const 2))
+      (then
+        (call $setErrorRaw (global.get $ERROR_KIND_INVALID_CHARACTER) (i32.const 57555366) (i32.const 40))
+        (return (i64.const 0))))
+    (call $startRecords)
+    (call $createProcessingInstruction (local.get $documentHandle) (local.get $targetPointer) (local.get $targetLength)
+      (local.get $dataPointer) (local.get $dataLength)))
+
+  ;; Document.createCDATASection (DOM): a NotSupportedError in an HTML
+  ;; document, an InvalidCharacterError for data that holds "]]>", else
+  ;; node_create_cdata.
+  (func (export "document_create_cdata_section")
+    (param $documentHandle i64) (param $dataPointer i32) (param $dataLength i32)
+    (result i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $documentHandle))) (then (return (i64.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $dataPointer) (local.get $dataLength))) (then (return (i64.const 0))))
+    (if (i32.eqz (call $documentXml (local.get $documentHandle)))
+      (then
+        (call $setErrorRaw (global.get $ERROR_KIND_NOT_SUPPORTED) (i32.const 57555438) (i32.const 38))
+        (return (i64.const 0))))
+    (if (call $bytesContain (local.get $dataPointer) (local.get $dataLength) (i32.const 0x036e39eb) (i32.const 3))
+      (then
+        (call $setErrorRaw (global.get $ERROR_KIND_INVALID_CHARACTER) (i32.const 57555406) (i32.const 32))
+        (return (i64.const 0))))
+    (call $startRecords)
+    (call $createCharacterNode
+      (local.get $documentHandle) (i32.const 4)
+      (i32.const 0x03600530) (i32.const 14)
+      (local.get $dataPointer) (local.get $dataLength)))
+
+  ;; Whether [$pointer, $pointer + $length) holds [$pattern, $pattern +
+  ;; $patternLength).
+  (func $bytesContain (param $pointer i32) (param $length i32) (param $pattern i32) (param $patternLength i32) (result i32)
+    (local $index i32)
+    (if (i32.lt_u (local.get $length) (local.get $patternLength)) (then (return (i32.const 0))))
+    (block $done (loop $starts
+      (br_if $done (i32.gt_u (local.get $index) (i32.sub (local.get $length) (local.get $patternLength))))
+      (if (call $stringsEqual (i32.add (local.get $pointer) (local.get $index)) (local.get $patternLength)
+            (local.get $pattern) (local.get $patternLength))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $starts)))
+    (i32.const 0))
+
+  ;; Whether the UTF-8 text [$pointer, $pointer + $length) matches the XML
+  ;; Name production: a NameStartChar, then NameChars, where both hold ":"
+  ;; ($xmlNameStart leaves it to the parser's qualified names).
+  (func $xmlNameValid (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $lead i32) (local $codePoint i32) (local $size i32)
+    (if (i32.eqz (local.get $length)) (then (return (i32.const 0))))
+    (block $done (loop $codePoints
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $lead (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (local.set $size (select (i32.const 1) (select (i32.const 2) (select (i32.const 3) (i32.const 4)
+        (i32.lt_u (local.get $lead) (i32.const 0xf0))) (i32.lt_u (local.get $lead) (i32.const 0xe0)))
+        (i32.lt_u (local.get $lead) (i32.const 0x80))))
+      (local.set $codePoint (call $animationCodePointAt (i32.add (local.get $pointer) (local.get $index))
+        (i32.add (local.get $pointer) (local.get $length))))
+      (if (i32.eqz (i32.or (i32.eq (local.get $codePoint) (i32.const 58)) (if (result i32) (local.get $index)
+            (then (call $xmlNameChar (local.get $codePoint)))
+            (else (call $xmlNameStart (local.get $codePoint))))))
+        (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (local.get $size)))
+      (br $codePoints)))
+    (i32.const 1))
+
+  ;; Raises error $kind with the message [$message, $message +
+  ;; $messageLength) followed by the observed text [$pointer, $pointer +
+  ;; $length).
+  (func $setErrorNamed (param $kind i32) (param $message i32) (param $messageLength i32) (param $pointer i32) (param $length i32)
+    (local $text i32)
+    (local.set $text (call $allocateTransient (i32.add (local.get $messageLength) (local.get $length))))
+    (memory.copy (local.get $text) (local.get $message) (local.get $messageLength))
+    (memory.copy (i32.add (local.get $text) (local.get $messageLength)) (local.get $pointer) (local.get $length))
+    (call $setErrorRaw (local.get $kind) (local.get $text) (i32.add (local.get $messageLength) (local.get $length))))
+
+  ;; node_create_processing_instruction inside an operation that began.
+  (func $createProcessingInstruction
+    (param $documentHandle i64)
+    (param $targetPointer i32) (param $targetLength i32)
+    (param $dataPointer i32) (param $dataLength i32)
+    (result i64)
     (local $document i32)
     (local $targetCopy i32)
     (local $dataCopy i32)
     (local $index i32)
     (local $node i32)
-    (call $beginOperation)
-    (call $startRecords)
     (local.set $document (call $requireDocument (local.get $documentHandle)))
     (if (i32.eqz (local.get $document)) (then (return (i64.const 0))))
     (local.set $targetCopy
@@ -1688,12 +1923,12 @@
   ;; manual slot assignment, and "available to element internals" (DOM):
   ;; attaching sets it when the host is precustomized or custom, and the
   ;; HTML parser sets it on each declarative shadow root.
-  (global $NODE_FLAG_SHADOW_ROOT i32 (i32.const 0x100))
-  (global $SHADOW_ROOT_CLOSED i32 (i32.const 1))
-  (global $SHADOW_ROOT_DELEGATES_FOCUS i32 (i32.const 2))
-  (global $SHADOW_ROOT_CLONABLE i32 (i32.const 4))
-  (global $SHADOW_ROOT_MANUAL_SLOTS i32 (i32.const 8))
-  (global $SHADOW_ROOT_AVAILABLE_TO_INTERNALS i32 (i32.const 16))
+  (global $NODE_FLAG_SHADOW_ROOT i32 (i32.const 0x100)) (; host ;)
+  (global $SHADOW_ROOT_CLOSED i32 (i32.const 1)) (; host ;)
+  (global $SHADOW_ROOT_DELEGATES_FOCUS i32 (i32.const 2)) (; host ;)
+  (global $SHADOW_ROOT_CLONABLE i32 (i32.const 4)) (; host ;)
+  (global $SHADOW_ROOT_MANUAL_SLOTS i32 (i32.const 8)) (; host ;)
+  (global $SHADOW_ROOT_AVAILABLE_TO_INTERNALS i32 (i32.const 16)) (; host ;)
   (func $shadowRootAvailability (param $host i32) (result i32)
     (select (global.get $SHADOW_ROOT_AVAILABLE_TO_INTERNALS) (i32.const 0)
       (i32.or (i32.eq (i32.load offset=200 (local.get $host)) (global.get $CUSTOM_ELEMENT_PRECUSTOMIZED))
@@ -1832,6 +2067,7 @@
           (local.get $previousIndex)))
       (else (i32.store offset=24 (local.get $parent) (local.get $previousIndex))))
     (i32.store offset=16 (local.get $node) (i32.const 0))
+    (call $computedReleaseSubtree (local.get $node))
     (local.set $anchorEntry (call $siblingAnchorOf (local.get $index) (local.get $parentIndex)))
     (call $childListChanged)
     ;; The index that the live range steps computed for the node stays
@@ -2307,7 +2543,7 @@
       (then (call $customTreeReactions (local.get $nodeIndex) (global.get $CUSTOM_REACTION_CONNECTED_MOVE) (call $customReactionScope))))
     (i32.const 1))
 
-  (func (export "node_remove_child")
+  (func $nodeRemoveChildLogged (export "node_remove_child")
     (param $parentHandle i64) (param $nodeHandle i64) (result i32)
     (local $log i32) (local $result i32) (local $ok i32)
     (local.set $log (call $logEnter (local.get $parentHandle)))
@@ -3112,7 +3348,7 @@
 
   ;; replaceData, insertData, deleteData and appendData (DOM): the offset
   ;; CHARACTER_DATA_END names the end of the node's data, and appends.
-  (global $CHARACTER_DATA_END i32 (i32.const -1))
+  (global $CHARACTER_DATA_END i32 (i32.const -1)) (; host ;)
   (func (export "node_replace_data") (param $handle i64) (param $offset f64) (param $count f64)
     (param $pointer i32) (param $length i32) (result i32)
     (local $node i32)
@@ -3438,8 +3674,9 @@
   ;; of the element-family binding (generate-dom-interfaces.js,
   ;; elementInterfaces), from its namespace and local name through the
   ;; table at $elementInterfaceTable. An HTMLUnknownElement-named element
-  ;; that is a custom element (its state neither uncustomized nor failed) is
-  ;; an SDHTMLElement. 0 with an error for a node that is not an element.
+  ;; of a valid custom element name is an SDHTMLElement, except the element
+  ;; of a failed creation. 0 with an error for a node that is not an
+  ;; element.
   (func (export "element_interface") (param $handle i64) (result i32)
     (local $node i32)
     (call $beginOperation)
@@ -3490,10 +3727,16 @@
       (br $each)))
     ;; No namespace of the table: the binding's fallback.
     (if (i32.eq (local.get $found) (i32.const -1)) (then (return (call $elementInterfaceTail (i32.const 1)))))
+    ;; An HTML element of a valid custom element name is an HTMLElement in
+    ;; every custom element state, a failed upgrade included; the element
+    ;; that a failed creation answers implements HTMLUnknownElement (HTML
+    ;; 4.13.2, "create an element"; its sidecar's flag @56).
     (if (i32.eq (local.get $found) (call $elementInterfaceTail (i32.const 3)))
       (then
-        (if (i32.and (i32.ne (i32.load offset=200 (local.get $node)) (global.get $CUSTOM_ELEMENT_UNCUSTOMIZED))
-              (i32.ne (i32.load offset=200 (local.get $node)) (global.get $CUSTOM_ELEMENT_FAILED)))
+        (if (i32.and
+              (call $customValidName (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)) (i32.const 0))
+              (i32.eqz (if (result i32) (i32.load offset=264 (local.get $node))
+                (then (i32.load offset=56 (i32.load offset=264 (local.get $node)))) (else (i32.const 0)))))
           (then (return (call $elementInterfaceTail (i32.const 5)))))))
     (local.get $found))
 
@@ -3585,6 +3828,18 @@
 
   (func (export "node_parent") (param $handle i64) (result i64)
     (call $navigationHandle (local.get $handle) (global.get $nodeParentOffset)))
+  ;; hasChildNodes (DOM): 1 when the node has a child, else 0.
+  (func (export "node_has_child_nodes") (param $handle i64) (result i32)
+    (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (i32.ne (i32.load (i32.add (local.get $node) (global.get $nodeFirstChildOffset))) (i32.const 0)))
+  ;; isSameNode (DOM): 1 when $other (0 for null) is the node of $handle.
+  (func (export "node_is_same") (param $handle i64) (param $other i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (i64.eq (local.get $handle) (local.get $other)))
   (func (export "node_first_child") (param $handle i64) (result i64)
     (call $navigationHandle (local.get $handle) (global.get $nodeFirstChildOffset)))
   (func (export "node_last_child") (param $handle i64) (result i64)
@@ -3619,9 +3874,9 @@
   ;; Element-only navigation shares the canonical node slots. The parent
   ;; mode is the immediate parent; the sibling modes skip non-elements
   ;; toward previous/next siblings.
-  (global $ELEMENT_NAVIGATION_PARENT i32 (i32.const 0))
-  (global $ELEMENT_NAVIGATION_PREVIOUS_SIBLING i32 (i32.const 1))
-  (global $ELEMENT_NAVIGATION_NEXT_SIBLING i32 (i32.const 2))
+  (global $ELEMENT_NAVIGATION_PARENT i32 (i32.const 0)) (; host ;)
+  (global $ELEMENT_NAVIGATION_PREVIOUS_SIBLING i32 (i32.const 1)) (; host ;)
+  (global $ELEMENT_NAVIGATION_NEXT_SIBLING i32 (i32.const 2)) (; host ;)
   (func (export "node_element_navigation")
     (param $handle i64) (param $mode i32) (result i64)
     (local $node i32) (local $index i32) (local $offset i32)
@@ -3645,20 +3900,26 @@
     (i64.const 0))
 
   (func (export "node_is_connected") (param $handle i64) (result i32)
-    (local $node i32) (local $index i32)
+    (local $node i32)
     (call $beginOperation)
     (local.set $node (call $requireNode (local.get $handle)))
     (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (call $nodeConnected (local.get $node)))
+  ;; Whether node record $node is connected: its shadow-including root is
+  ;; a document.
+  (func $nodeConnected (param $node i32) (result i32)
+    (i32.eq (i32.load (call $nodeShadowIncludingRoot (local.get $node))) (i32.const 9)))
+  ;; The node record of the shadow-including root of node record $node.
+  (func $nodeShadowIncludingRoot (param $node i32) (result i32)
+    (local $index i32)
     (loop $ancestors
-      (if (i32.eq (i32.load (local.get $node)) (i32.const 9))
-        (then (return (i32.const 1))))
       (local.set $index (i32.load offset=16 (local.get $node)))
       (if (i32.eqz (local.get $index))
         (then (local.set $index (i32.load offset=40 (local.get $node)))))
-      (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+      (if (i32.eqz (local.get $index)) (then (return (local.get $node))))
       (local.set $node (i32.load (call $slotPointer (local.get $index))))
       (br $ancestors))
-    (i32.const 0))
+    (local.get $node))
 
   ;; The handles of the nodes with a host reference (a retain, offset 8) in
   ;; the shadow-including inclusive descendants of $handle, published as the
@@ -3710,10 +3971,10 @@
 
   ;; Existing Document named child accessors: first element, first doctype,
   ;; first element child's head, or first body/frameset child of that element.
-  (global $DOCUMENT_CHILD_ELEMENT i32 (i32.const 0))
-  (global $DOCUMENT_CHILD_DOCTYPE i32 (i32.const 1))
-  (global $DOCUMENT_CHILD_HEAD i32 (i32.const 2))
-  (global $DOCUMENT_CHILD_BODY i32 (i32.const 3))
+  (global $DOCUMENT_CHILD_ELEMENT i32 (i32.const 0)) (; host ;)
+  (global $DOCUMENT_CHILD_DOCTYPE i32 (i32.const 1)) (; host ;)
+  (global $DOCUMENT_CHILD_HEAD i32 (i32.const 2)) (; host ;)
+  (global $DOCUMENT_CHILD_BODY i32 (i32.const 3)) (; host ;)
   (func (export "document_child_part") (param $handle i64) (param $part i32) (result i64)
     (local $document i32) (local $index i32)
     (call $beginOperation)
@@ -4277,8 +4538,8 @@
 
   ;; The host pointer state of an element (node offset 4 flags; selector
   ;; state probes take the same flags).
-  (global $NODE_STATE_HOVER i32 (i32.const 2))
-  (global $NODE_STATE_ACTIVE i32 (i32.const 4))
+  (global $NODE_STATE_HOVER i32 (i32.const 2)) (; host ;)
+  (global $NODE_STATE_ACTIVE i32 (i32.const 4)) (; host ;)
   (func (export "node_set_host_state")
     (param $handle i64) (param $stateFlags i32) (result i32)
     (local $node i32)

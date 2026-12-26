@@ -24,7 +24,7 @@
         (drop (call $removeStyleInternal (local.get $handle) (local.get $node) (local.get $declaration)))
         (br $existing)))
     (global.set $cssInvalidDeclarationCount (i32.const 0))
-    (call $cssParseDeclarations (local.get $pointer) (i32.const 0) (local.get $length))
+    (call $cssParseDeclarations (local.get $pointer) (i32.const 0) (local.get $length) (i32.const 1))
     (drop)
     (local.set $declaration)
     (if (global.get $cssInvalidDeclarationCount)
@@ -140,15 +140,14 @@
     (local $oldPointer i32)
     (local $oldLength i32)
     (if
-      (i32.or
-        (i32.eqz (local.get $nameLength))
-        (i32.or
+      (if (result i32) (i32.eqz (local.get $nameLength)) (then (i32.const 1))
+        (else (i32.or
           (i32.eqz
             (call $validByteRange
               (local.get $namePointer) (local.get $nameLength)))
           (i32.eqz
             (call $validByteRange
-              (local.get $valuePointer) (local.get $valueLength)))))
+              (local.get $valuePointer) (local.get $valueLength))))))
       (then
         (call $setError
           (i32.const 1) (i32.const 0x03600100) (i32.const 24)
@@ -376,8 +375,8 @@
         (local.set $found (call $shorthandItemFind (local.get $name) (local.get $nameLength)))
         (if (i32.ge_s (local.get $found) (i32.const 0)) (then (call $shorthandItemRemove (local.get $found))))
         (return (i32.ne (local.get $count) (global.get $shorthandItemCount)))))
-    (if (i32.and (i32.ne (local.get $entry) (i32.const 0))
-          (call $shorthandExpand (local.get $entry) (local.get $value) (local.get $valueLength)))
+    (if (if (result i32) (i32.ne (local.get $entry) (i32.const 0))
+          (then (call $shorthandExpand (local.get $entry) (local.get $value) (local.get $valueLength))) (else (i32.const 0)))
       (then
         (local.set $found (call $shorthandItemFind (local.get $name) (local.get $nameLength)))
         (if (i32.ge_s (local.get $found) (i32.const 0)) (then (call $shorthandItemRemove (local.get $found))))
@@ -439,10 +438,11 @@
   ;; (font-features.watpart $fontFamilyReadText), a color-mix() or a
   ;; relative color with the math functions of its channels too at six
   ;; significant digits ($colorReadText), any other value with its math
-  ;; functions at six significant digits ($mathReadText). The length is in
-  ;; $mathRewriteLength.
+  ;; functions ($mathReadText) and, but for a custom property or a value
+  ;; pending substitution, its numbers rounded to no more than six
+  ;; decimals. The length is in $mathRewriteLength.
   (func $styleReadText (param $name i32) (param $nameLength i32) (param $text i32) (param $length i32) (result i32)
-    (local $copy i32)
+    (local $copy i32) (local $savedPointer i32) (local $savedLength i32) (local $savedCapacity i32)
     (if (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x03605a50) (i32.const 10))
       (then
         (local.set $text (call $fontFamilyReadText (local.get $text) (local.get $length)))
@@ -461,7 +461,26 @@
         (local.set $copy (call $colorMathReadText (local.get $text) (local.get $length)))
         (if (local.get $copy)
           (then (global.set $mathRewriteLength (global.get $specifiedColorLength)) (return (local.get $copy))))))
-    (call $mathReadText (local.get $text) (local.get $length)))
+    (local.set $copy (call $mathReadText (local.get $text) (local.get $length)))
+    ;; A custom property and a value pending substitution keep their text.
+    (if (call $specifiedCustom (local.get $name) (local.get $nameLength)) (then (return (local.get $copy))))
+    (if (call $specifiedSubstituted (local.get $copy) (global.get $mathRewriteLength)) (then (return (local.get $copy))))
+    ;; Its numbers read rounded to no more than six decimals (CSSOM); the
+    ;; declaration keeps every digit for layout.
+    ;; The rewrite uses the specified buffer, which a caller writing
+    ;; cssText holds: it keeps the caller's.
+    (local.set $savedPointer (global.get $specifiedPointer))
+    (local.set $savedLength (global.get $specifiedLength))
+    (local.set $savedCapacity (global.get $specifiedCapacity))
+    (global.set $specifiedPointer (local.get $copy))
+    (global.set $specifiedLength (global.get $mathRewriteLength))
+    (call $specifiedCanonicalNumbers (i32.const 0) (i32.const 1))
+    (local.set $copy (global.get $specifiedPointer))
+    (global.set $mathRewriteLength (global.get $specifiedLength))
+    (global.set $specifiedPointer (local.get $savedPointer))
+    (global.set $specifiedLength (local.get $savedLength))
+    (global.set $specifiedCapacity (local.get $savedCapacity))
+    (local.get $copy))
 
   (func (export "style_has")
     (param $handle i64) (param $namePointer i32) (param $nameLength i32)
@@ -480,7 +499,7 @@
   ;; (unknown names throw); STYLE_SET_PROPERTY is setProperty (unknown
   ;; names and invalid priorities are silent no-ops).
   (global $STYLE_SET_ASSIGNMENT i32 (i32.const 0))
-  (global $STYLE_SET_PROPERTY i32 (i32.const 1))
+  (global $STYLE_SET_PROPERTY i32 (i32.const 1)) (; host ;)
   (func (export "style_set")
     (param $handle i64)
     (param $namePointer i32) (param $nameLength i32)
@@ -1032,7 +1051,7 @@
     (local.get $count))
 
   ;; The diagnostic codes of style_diagnostic_at: the stored kind plus one.
-  (global $STYLE_DIAGNOSTIC_INVALID_DECLARATION i32 (i32.const 1))
+  (global $STYLE_DIAGNOSTIC_INVALID_DECLARATION i32 (i32.const 1)) (; host ;)
   (global $STYLE_DIAGNOSTIC_UNSUPPORTED_DECLARATION i32 (i32.const 2))
   (func (export "style_diagnostic_at") (param $handle i64) (param $index i32) (result i32)
     (local $node i32) (local $entry i32)

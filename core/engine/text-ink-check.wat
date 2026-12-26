@@ -40,10 +40,10 @@
 (module
   (memory (export "memory") 1)
 
-  (global $OUTPUT i32 (i32.const 0))
+  (global $OUTPUT i32 (i32.const 0)) (; host ;)
   (global $REGION_TABLE i32 (i32.const 128))
   (global $REGION_COUNT i32 (i32.const 16))
-  (global $CLIP_FIELDS i32 (i32.const 14))
+  (global $CLIP_FIELDS i32 (i32.const 14)) (; host ;)
   ;; Half an 8-bit step (0.5 / 255) and the envelope sub-rows per pixel.
   (global $INK_QUANTIZATION f64 (f64.const 0.00196078431372549))
   (global $ENVELOPE_SUB_ROWS f64 (f64.const 256))
@@ -511,14 +511,14 @@
   ;; (table 0) and the advance module's (table 1).
   (global $INK_STATUS_TEMPLATES i32 (i32.const 100))
   (global $ADVANCE_STATUS_TEMPLATES i32 (i32.const 120))
-  (global $UNKNOWN_STATUS_TEMPLATE i32 (i32.const 140))
+  (global $UNKNOWN_STATUS_TEMPLATE i32 (i32.const 140)) (; host ;)
   ;; The template of a glyph that the HVAR mapping does not map.
-  (global $UNMAPPED_GLYPH_TEMPLATE i32 (i32.const 144))
+  (global $UNMAPPED_GLYPH_TEMPLATE i32 (i32.const 144)) (; host ;)
 
   ;; Keyword tables: u8 length and bytes per entry, a zero length ends.
   (global $LINECAPS i32 (i32.const 8192))
   (global $LINEJOINS i32 (i32.const 8224))
-  (global $FILL_RULES i32 (i32.const 8256))
+  (global $FILL_RULES i32 (i32.const 8256)) (; host ;)
   (global $GRADIENT_KINDS i32 (i32.const 8280))
   (global $GRADIENT_SPREADS i32 (i32.const 8296))
   (data (i32.const 8192) "\04butt\05round\06square\00")
@@ -532,13 +532,13 @@
   ;; The found text (up to 9 bytes), the minus sign and the digits of the
   ;; message number (written backwards from DIGITS_END).
   (global $FOUND i32 (i32.const 8352))
-  (global $MINUS i32 (i32.const 8364))
+  (global $MINUS i32 (i32.const 8364)) (; host ;)
   (data (i32.const 8364) "-")
   (global $DIGITS_END i32 (i32.const 8400))
   ;; The binding writes keyword bytes at KEYWORDS (256 bytes) and stroke
   ;; dash values (f64, NaN for a value that is not a number) at DASHES.
-  (global $KEYWORDS i32 (i32.const 8448))
-  (global $DASHES i32 (i32.const 8704))
+  (global $KEYWORDS i32 (i32.const 8448)) (; host ;)
+  (global $DASHES i32 (i32.const 8704)) (; host ;)
   (global $MAX_DASHES i32 (i32.const 256))
 
   (global $messageInput (mut i32) (i32.const 0))
@@ -646,12 +646,12 @@
   ;; STATUS_TABLE_PAINT the paint functions of the reference module. The
   ;; status is the message number; STATUS_ALLOCATION_FAILED is the status of
   ;; a buffer the host could not allocate.
-  (global $STATUS_TABLE_REFERENCE i32 (i32.const 0))
-  (global $STATUS_TABLE_ADVANCE i32 (i32.const 1))
-  (global $STATUS_TABLE_PAINT i32 (i32.const 2))
-  (global $STATUS_ALLOCATION_FAILED i32 (i32.const -2))
+  (global $STATUS_TABLE_REFERENCE i32 (i32.const 0)) (; host ;)
+  (global $STATUS_TABLE_ADVANCE i32 (i32.const 1)) (; host ;)
+  (global $STATUS_TABLE_PAINT i32 (i32.const 2)) (; host ;)
+  (global $STATUS_ALLOCATION_FAILED i32 (i32.const -2)) (; host ;)
   ;; The template of a paths argument that is not an array.
-  (global $TEMPLATE_PATHS_NOT_ARRAY i32 (i32.const 7))
+  (global $TEMPLATE_PATHS_NOT_ARRAY i32 (i32.const 7)) (; host ;)
   (func $statusTemplate (export "status_template") (param $table i32) (param $status i32) (result i32)
     (local $id i32)
     (global.set $messageNumber (local.get $status))

@@ -28,7 +28,11 @@ generated files: `tools/write-dom-bindings.js` writes the DOM bindings from
 `dom/dom-interfaces.json`, and `tools/embed-wasm.js` writes the loader
 `src/wasm/<name>-binary.js` of each module of `build/`. The renderer core
 ships as the file `src/wasm/renderer-core.wasm`, which its loader compiles
-while it streams; the loader of each other module embeds it. The Rust host embeds
+while it streams; the loader of each other module embeds it. The loader
+resolves the core through its programme specifier
+(`RENDERER_CORE_SPECIFIER` in `src/package-assets.js`), so a page's import
+map can name another build of the core, such as Glint's player core, even
+outside the Sandom package. The Rust host embeds
 `build/renderer-core.wasm` directly.
 
 ## The boundary
@@ -69,7 +73,7 @@ the library has a different version.
 | Library | Version | Repository |
 | --- | --- | --- |
 | `sandom-color` | 0.5.1 | `https://github.com/fernandoviac/sandom-color` |
-| `sandom-font-metrics` | 0.2.0 | `https://github.com/fernandoviac/sandom-font-metrics` |
+| `sandom-font-metrics` | 0.2.1 | `https://github.com/fernandoviac/sandom-font-metrics` |
 
 In the snapshot, the build tools name each library by its repository
 (`sandom-color/src/color.manifest.json`). In the root of the snapshot, write

@@ -213,7 +213,9 @@ export function deriveRestyleBasis(predecessor, { root, viewport, viewportIndex,
 // the frame has no restyle basis (deriveRestyleBasis), or null.
 // `frameGeometry`: the geometry this frame built of its tree before it
 // rasterized, shaped as a presented frame, or null; a snapshot that no
-// predecessor gives derives from it (geometry_frame_successor).
+// predecessor gives derives from it (geometry_frame_successor), or is built
+// when the core refuses ("rows" or "fragments": its pre-render boxes differ
+// from `boxes` in a row's box presence or fragment count).
 export function buildInteractionSnapshot({ root, viewport, viewportIndex = 0, revision, boxes, publication, scrollbars, scrollbarTail, timeMilliseconds, textStore = 0, previousTextGeometry = null, sourceRevisions, scrollPredecessor = null, restyleBasis = null, restyleBasisRefusal = null, restylePredecessor = null, frameGeometry = null }) {
   let derivation = null;
   let refusal = null;
@@ -246,8 +248,13 @@ export function buildInteractionSnapshot({ root, viewport, viewportIndex = 0, re
   if (geometry === null && frameGeometry !== null) {
     frameRefused = frameGeometryRefusal(frameGeometry, { root, viewport, viewportIndex, boxes, publication, sourceRevisions });
     if (frameRefused === null) {
-      ({ geometry, work } = buildGeometryFrameSuccessor({ predecessor: frameGeometry.geometry, root, boxes, revision, scrollbarTail, textStore, sourceRevisions }));
-      derivation = "frame";
+      const derived = buildGeometryFrameSuccessor({ predecessor: frameGeometry.geometry, root, boxes, revision, scrollbarTail, textStore, sourceRevisions });
+      frameRefused = derived.refusal;
+      if (derived.geometry !== null) {
+        geometry = derived.geometry;
+        work = derived.work;
+        derivation = "frame";
+      }
     }
   }
   if (geometry === null) {

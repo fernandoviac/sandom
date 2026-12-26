@@ -1,6 +1,6 @@
 import { registerMutationObserverScheduler } from "../dom-wasm/core.js";
 import { createMutationObserverClass } from "./dom-bindings.generated.js";
-import { enterComponentCode } from "./component-code.js";
+import { enterComponentCode, reportComponentException } from "./component-code.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
 const OBSERVER_MUTATION = layoutConstant("OBSERVER_MUTATION");
@@ -14,22 +14,37 @@ const CALLBACK_FIELD = Object.freeze(Object.fromEntries(["KIND", "TARGET", "RELA
   .map((name) => [name, layoutConstant(`CALLBACK_FIELD_${name}`)])));
 const CALLBACK_RECORD_ATTRIBUTES = layoutConstant("CALLBACK_RECORD_ATTRIBUTES");
 
+// The members of the MutationObserverInit dictionary, which the core
+// normalizes (mutation_observer_observe), as the dom swarm module passes
+// them: an absent member and a null one are absent.
 function normalizeOptions(options) {
+  const present = (value) => value !== undefined && value !== null;
   return {
     childList: Boolean(options?.childList),
-    attributes: options?.attributes === undefined
-      ? Boolean(options?.attributeOldValue || options?.attributeFilter)
-      : Boolean(options.attributes),
-    characterData: options?.characterData === undefined
-      ? Boolean(options?.characterDataOldValue)
-      : Boolean(options.characterData),
+    attributesPresent: present(options?.attributes),
+    attributes: Boolean(options?.attributes),
+    characterDataPresent: present(options?.characterData),
+    characterData: Boolean(options?.characterData),
     subtree: Boolean(options?.subtree),
     attributeOldValue: Boolean(options?.attributeOldValue),
     characterDataOldValue: Boolean(options?.characterDataOldValue),
-    attributeFilter: options?.attributeFilter === undefined
-      ? null
-      : [...options.attributeFilter].map(String),
+    attributeFilter: present(options?.attributeFilter) ? [...options.attributeFilter].map(String) : null,
   };
+}
+
+// The names of an attribute filter as the core reads them: each name's
+// UTF-8 followed by byte FF.
+function filterBytes(names) {
+  const encoder = new TextEncoder();
+  const parts = names.map((name) => encoder.encode(name));
+  const bytes = new Uint8Array(parts.reduce((total, part) => total + part.length + 1, 0));
+  let at = 0;
+  for (const part of parts) {
+    bytes.set(part, at);
+    bytes[at + part.length] = 0xff;
+    at += part.length + 1;
+  }
+  return bytes;
 }
 
 export class MutationRecord {
@@ -84,7 +99,12 @@ class MutationObserverRuntime {
   }
 
   _transportObserve(target, options) {
-    this._core.observe(this._id, target._coreHandle, options);
+    const filter = options.attributeFilter;
+    const [filterPointer, filterLength] = filter === null ? [0, 0] : this._core.byteInput(filterBytes(filter));
+    this._core.status("mutation_observer_observe", this._id, target._coreHandle, options.childList ? 1 : 0,
+      options.attributesPresent ? 1 : 0, options.attributes ? 1 : 0, options.characterDataPresent ? 1 : 0,
+      options.characterData ? 1 : 0, options.subtree ? 1 : 0, options.attributeOldValue ? 1 : 0,
+      options.characterDataOldValue ? 1 : 0, filter === null ? 0 : 1, filterPointer, filterLength, filter?.length ?? 0);
     this._core.retainObserver(this);
     this._targets.add(target);
   }
@@ -95,11 +115,7 @@ class MutationObserverRuntime {
   }
 
   _transportTakeRecords() {
-    const checkpoint = this._core.status(
-      "observer_take_records",
-      this._id,
-      this._ownerHandle,
-    );
+    const checkpoint = this._core.status("mutation_observer_take_records", this._id);
     try {
       return checkpointRecords(this._core, checkpoint, this._ownerHandle);
     } finally {
@@ -121,7 +137,7 @@ export const DocumentMutationObserver = createMutationObserverClass({
 // The records of a checkpoint: the borrowed list that
 // observer_checkpoint_records returns is decoded whole before wrapper
 // creation runs other core operations.
-function checkpointRecords(core, checkpoint, owner) {
+export function checkpointRecords(core, checkpoint, owner) {
   let pointer = core.status("observer_checkpoint_records", checkpoint, owner);
   const view = core.resultMemory("observer_checkpoint_records");
   const field = (name) => OBSERVER_QUEUED.RECORD + CALLBACK_FIELD[name];
@@ -163,18 +179,16 @@ function checkpointRecords(core, checkpoint, owner) {
   );
 }
 
-// Calls the observer's callback as component code of its document.
-// Exception objects and reporting belong to the host: a microtask of the
-// same component code rethrows the exception. The native checkpoint still
-// receives one completion and continues its batch.
+// Calls the observer's callback as component code of its document
+// (DOM "notify mutation observers": invoke the callback with "report"):
+// an exception it throws is reported for its document. The native
+// checkpoint still receives one completion and continues its batch.
 function invokeObserver(records) {
   try {
     this._callback(records, this);
     return 0;
   } catch (error) {
-    queueMicrotask(() => {
-      throw error;
-    });
+    reportComponentException(this._document, error);
     return 1;
   }
 }

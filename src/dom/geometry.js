@@ -238,9 +238,10 @@ export class TextStoreGeometry {
 const revisionNames = ["document", "style", "resource", "viewport", "scene", "presentation"];
 
 // A snapshot handle carries its continuation slot's top bit, so a
-// geometry_restyle_successor result below it is a refusal, not a handle.
+// geometry_restyle_successor or geometry_frame_successor result below it is
+// a refusal, not a handle.
 const GEOMETRY_HANDLE_MINIMUM = 0x80000000n;
-const restyleRefusals = [null, "tree", "rows", "fragments"];
+const successorRefusals = [null, "tree", "rows", "fragments"];
 
 // Builds through `buildOnce(pointer)`, `pointer` holding the six frame
 // revisions (or 0 without them) and then `tail`. Native resolution can
@@ -352,7 +353,12 @@ export function buildGeometrySuccessor(options) {
 // checkpoint), with the frame's boxes, scrollbars, revisions and text
 // store (geometry_frame_successor): no record reads the text store, so the
 // records stay the frame's, and the text block is the store's. The caller
-// establishes the envelope and the revisions (presented-frame.js).
+// establishes the envelope and the revisions (presented-frame.js). The
+// checkpoint's boxes come from the frame's pre-render layout; when a row's
+// box presence or fragment count differs in the frame's boxes, the core
+// refuses, and this returns no geometry and the refusal ("rows" or
+// "fragments") for the caller to build instead. `work`: the successor's
+// work, null after a refusal.
 export function buildGeometryFrameSuccessor(options) {
   return successorOf("geometry_frame_successor", options);
 }
@@ -368,13 +374,16 @@ function successorOf(operation, { predecessor, root, boxes, revision, scrollbarT
     handle = buildAnsweringFontFamilies(document, { ...sourceRevisions, presentation: revision }, tail, (pointer) => {
       const result = core.status(operation, document._coreHandle, predecessor.handle, snapshot.handle,
         pointer, pointer + GEOMETRY.GEOMETRY_REVISIONS_SIZE, tail.byteLength, textStore);
-      work = successorWork(core, operation);
+      if (result >= GEOMETRY_HANDLE_MINIMUM) work = successorWork(core, operation);
       return result;
     });
   } finally {
     snapshot.release();
   }
-  return { geometry: ownedGeometry(core, handle, operation, tail), work };
+  if (handle < GEOMETRY_HANDLE_MINIMUM) {
+    return { geometry: null, refusal: successorRefusals[Number(handle)], work: null };
+  }
+  return { geometry: ownedGeometry(core, handle, operation, tail), refusal: null, work };
 }
 
 // The presented geometry of a frame that restyled elements and kept its
@@ -409,7 +418,7 @@ export function buildGeometryRestyleSuccessor({ predecessor, root, boxes, public
     snapshot.release();
   }
   if (handle < GEOMETRY_HANDLE_MINIMUM) {
-    return { geometry: null, refusal: restyleRefusals[Number(handle)], work: null };
+    return { geometry: null, refusal: successorRefusals[Number(handle)], work: null };
   }
   return { geometry: ownedGeometry(core, handle, "geometry_restyle_successor", tail), refusal: null, work };
 }
@@ -456,8 +465,8 @@ export function geometryClientRects(core, handle, node) {
 // The rectangles of `range` (Range.getClientRects), or with `bounding` its
 // bounding rectangle (Range.getBoundingClientRect), from a snapshot with
 // text geometry (live-geometry.js withLiveTextGeometry).
-export function geometryRangeRects(core, handle, range, bounding) {
-  const count = core.status("geometry_range_rects", handle, range._handle, bounding ? 1 : 0);
+export function geometryRangeRects(core, handle, record, bounding) {
+  const count = core.status("geometry_range_rects", handle, record, bounding ? 1 : 0);
   const view = count === 0 ? null : core.output("geometry_range_rects");
   const rectangles = [];
   for (let index = 0; index < count; index++) {

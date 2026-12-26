@@ -101,7 +101,10 @@ const modifierOptions = (event) => ({
 
 // The pointer fields of `event` but its contact width and height, which are
 // CSS pixels of the host page; the binding maps them into the document
-// (`contactSize` in bindDocumentInput).
+// (`contactSize` in bindDocumentInput). The record carries no time: the
+// host's Event.timeStamp is on the page's performance clock, and the
+// document stamps the record on its own clock, which a time control holds
+// and offsets (recordTime in input-controller.js).
 const pointerOptions = (event) => ({
   ...modifierOptions(event),
   button: event.button,
@@ -114,7 +117,6 @@ const pointerOptions = (event) => ({
   tiltY: event.tiltY,
   twist: event.twist,
   tangentialPressure: event.tangentialPressure,
-  timeMilliseconds: event.timeStamp,
 });
 
 const keyOptions = (event) => ({
@@ -295,6 +297,18 @@ export function bindDocumentInput({
   if (unproject !== null && typeof unproject !== "function") {
     throw new TypeError("bindProjectedInput: unproject must be a function or null");
   }
+  // A document whose surface has not presented its first frame shows
+  // nothing to hit: a point on it is a miss, as over the host's void, until
+  // the frame arrives (a document that a page shows later, such as a
+  // tablet on a desk). A root without a surface stays an error of the
+  // binding: the input controller names it.
+  const projectOnScreen = project;
+  project = (event, options) => {
+    const point = projectOnScreen(event, options);
+    if (point === null || defaultTarget.backend === null) return point;
+    const surface = (point.root ?? defaultTarget.root)._renderSurface;
+    return surface != null && surface.presentedFrame === null ? null : point;
+  };
   const localTargets = new WeakMap();
   const targetOf = (point) => {
     if (point.root === undefined || point.root === defaultTarget.root) return defaultTarget;

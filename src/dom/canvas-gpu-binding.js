@@ -15,6 +15,7 @@ import { imageUploadRepresentation } from '../image-data.js';
 import { imageConversionUniform } from '../image-conversion.js';
 import { gpuThreadQueueDevice, setGpuThreadExternalImageCopy } from './webgpu-facade.js';
 import { layoutConstant, moduleLayoutConstants } from '../wasm/layout-table.js';
+import { GPU_SHADER_FAMILY, gpuDeviceCapabilities, gpuRefusalError } from '../gpu-capabilities.js';
 import * as canvas2dBinary from '../wasm/canvas-2d-binary.js';
 
 const CANVAS_COPY_KIND = Object.freeze(Object.fromEntries(['FRAME', 'BITMAP', 'IMAGE_DATA']
@@ -49,17 +50,102 @@ const CANVAS = Object.freeze(Object.fromEntries([
 ].map((name) => [name, layoutConstant(`CANVAS_${name}`)])));
 
 const formats = ['rgba8unorm', 'rgba16float', 'rgba16uint', 'rgba32float',
-  'r8unorm', 'r8uint', 'depth24plus-stencil8', 'bgra8unorm', 'rgba8unorm-srgb', 'bgra8unorm-srgb'];
+  'r8unorm', 'r8uint', 'depth24plus-stencil8', 'bgra8unorm', 'rgba8unorm-srgb', 'bgra8unorm-srgb', 'rgba32uint'];
 const bindings = new WeakMap();
+
+// The format name of a texture: a GPUTexture's format, or the format index
+// of a texture of the WebGL 2 binding.
+function formatOf(texture) {
+  return typeof texture.format === 'number' ? formats[texture.format] : texture.format;
+}
 let canvasCore;
 let canvasOperations;
 
-// The record size of a Canvas 2D command (canvas-2d-core.watpart).
+// The record sizes of a Canvas 2D command list and the version of its
+// records (canvas-2d-core.watpart and canvas-2d-draw.watpart).
 const canvasConstant = moduleLayoutConstants(canvas2dBinary, 'canvas 2d');
 export const COMMAND_SIZE = canvasConstant('COMMAND_SIZE');
+export const CANVAS_RECORD_VERSION = canvasConstant('RECORD_VERSION');
+export const CANVAS_RECORD_SIZES = Object.freeze({
+  bytes: COMMAND_SIZE,
+  geometry: canvasConstant('GEOMETRY_VERTEX_SIZE'),
+  clips: canvasConstant('CLIP_ENTRY_SIZE'),
+  masks: canvasConstant('MASK_SIZE'),
+  maskGeometry: canvasConstant('GEOMETRY_VERTEX_SIZE'),
+  paints: canvasConstant('PAINT_VECTOR_SIZE'),
+});
 // The bitmap format of each Canvas 2D colorType.
 export const BITMAP_FORMAT = 'rgba8unorm';
 export const BITMAP_FORMATS = Object.freeze({ unorm8: BITMAP_FORMAT, float16: 'rgba16float' });
+
+// The command list of a blank bitmap of `width` by `height` pixels, as a
+// source ({ kind: "commands" }): that of a canvas without a context, or of
+// a WebGPU canvas without a current texture. It draws transparent black,
+// so its color space is srgb.
+export function blankCommandList(width, height) {
+  const empty = new Uint8Array(0);
+  return {
+    kind: 'commands',
+    width,
+    height,
+    opaque: false,
+    colorSpace: 'srgb',
+    format: BITMAP_FORMAT,
+    list: {
+      bytes: empty,
+      geometry: empty,
+      clips: empty,
+      masks: empty,
+      maskGeometry: empty,
+      paints: empty,
+      sources: [],
+      payloads: [],
+      fonts: [],
+    },
+    references: 0,
+  };
+}
+
+// The paint source of a 2D canvas bitmap: `texture` on `device`, of
+// bitmap format `format`, holding premultiplied encoded components of
+// `colorSpace`; paint converts them into its working space.
+export function bitmapRenderSource({ device, texture, width, height, format, colorSpace, opaque }) {
+  const float16 = format === BITMAP_FORMATS.float16;
+  return Object.freeze({
+    kind: 'gpu-texture',
+    width,
+    height,
+    device,
+    texture,
+    format,
+    descriptor: Object.freeze({
+      width,
+      height,
+      rowStride: width * bytesPerPixel(format),
+      channelLayout: 'rgba',
+      // A float16 bitmap holds half floats, also outside [0, 1].
+      sampleType: float16 ? 'float16' : 'uint8',
+      bitsPerSample: float16 ? 16 : 8,
+      colorEncoding: Object.freeze({
+        primaries: colorSpace,
+        transferFunction: 'srgb',
+        whitePoint: 'D65',
+        referenceWhiteLuminance: 203,
+      }),
+      alphaMode: 'premultiplied',
+      canvasToneMapping: 'standard',
+      metadata: Object.freeze({}),
+    }),
+    toneMapping: 'standard',
+    // An opaque canvas is an opaque layer in Chrome: drawn to whole
+    // pixels, its quad is composited without blending, so the stored
+    // texel, alpha included, replaces the backdrop (measured on the
+    // pinned Chrome 2026-10-12: stored [15, 60, 100, 128] over a white
+    // page screenshots as [30, 120, 199, 128]). src/rasterize.js,
+    // IMAGE_VARIANT_CONTENTS_OPAQUE.
+    contentsOpaque: opaque,
+  });
+}
 
 // The bytes of one pixel of a bitmap or payload format.
 export function bytesPerPixel(format) {
@@ -100,24 +186,41 @@ export function canvasGamutRows(source, destination) {
   return [0, 3, 6].map((start) => Array.from(entries.subarray(start, start + 3)));
 }
 
+// Runs `operation`, a renderer-core call on the stream of `gpu`. A refusal
+// of the capability record (gpu_stream_refusal) traps in renderer-core; it
+// throws the GpuCapabilityError of the refusal.
+function refusable(core, gpu, name, operation) {
+  try {
+    return operation();
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError && core.gpu_stream_refusal(gpu.stream) !== 0) {
+      throw gpuRefusalError(core, gpu.stream, name);
+    }
+    throw error;
+  }
+}
+
 function bindingFor(device) {
   let binding = bindings.get(device);
   if (binding !== undefined) return binding;
   const core = executionCore();
   const gpu = createGpuBinding(core, device, { label: "2d canvas" });
+  // The shader family of the device: a GLSL device draws with data textures
+  // and the stencil clip (docs/specifications/gpu-command-stream.md).
+  const family = gpuDeviceCapabilities(device).family === GPU_SHADER_FAMILY.glsl ? 'glsl' : 'wgsl';
   const table = canvasUnpremultiplyTable();
   const pointer = gpu.input(table.length).byteOffset;
   new Uint8Array(core.memory.buffer, pointer, table.length).set(table);
-  const shader = composeShaderBytes(core, 'canvas-copy');
-  const state = core.gpu_canvas_copy_create(gpu.stream, shader.pointer, shader.length, pointer);
+  const shader = composeShaderBytes(core, 'canvas-copy', {}, family);
+  const state = refusable(core, gpu, 'Canvas 2D', () => core.gpu_canvas_copy_create(gpu.stream, shader.pointer, shader.length, pointer));
   gpu.execute();
-  const blurShader = composeShaderBytes(core, 'canvas-blur');
+  const blurShader = composeShaderBytes(core, 'canvas-blur', {}, family);
   const blurState = core.gpu_canvas_blur_create(gpu.stream, blurShader.pointer, blurShader.length);
   gpu.execute();
-  const colorShader = composeShaderBytes(core, 'canvas-color-pass');
+  const colorShader = composeShaderBytes(core, 'canvas-color-pass', {}, family);
   const colorState = core.gpu_canvas_color_create(gpu.stream, colorShader.pointer, colorShader.length);
   gpu.execute();
-  const library = shaderLibraryFor(core);
+  const library = shaderLibraryFor(core, family);
   const rasterState = core.gpu_canvas_raster_create(gpu.stream, library);
   const imageState = core.gpu_canvas_image_create(gpu.stream, library);
   const readbackState = core.gpu_canvas_readback_create(gpu.stream);
@@ -125,6 +228,8 @@ function bindingFor(device) {
   gpu.execute();
   binding = { core, gpu, state, blurState, colorState, rasterState, imageState, readbackState, frames };
   bindings.set(device, binding);
+  // The device's resources end with the device: the core states are freed,
+  // and the binding drops their release records without executing them.
   device.lost.then(() => {
     core.gpu_canvas_copy_destroy(state);
     core.gpu_canvas_blur_destroy(blurState);
@@ -133,8 +238,7 @@ function bindingFor(device) {
     core.gpu_canvas_image_destroy(imageState);
     core.gpu_canvas_readback_destroy(readbackState);
     core.gpu_canvas_frames_destroy(frames);
-    gpu.execute();
-    gpu.close();
+    gpu.abandon();
     bindings.delete(device);
   });
   return binding;
@@ -154,7 +258,7 @@ export function createBitmapTexture(device, width, height, format = BITMAP_FORMA
 export function copyBitmapTexture(device, texture, width, height) {
   const { core, gpu } = bindingFor(device);
   gpu.beginFrame();
-  const handle = core.gpu_canvas_bitmap_copy(gpu.stream, gpu.importResource(texture), width, height, bitmapFormat(texture.format));
+  const handle = core.gpu_canvas_bitmap_copy(gpu.stream, gpu.importResource(texture), width, height, bitmapFormat(formatOf(texture)));
   gpu.execute();
   return gpu.resource(handle);
 }
@@ -167,6 +271,14 @@ const imageTextures = new WeakMap();
 // `device` in `colorSpace`. The renderer's single decode uploads once per
 // device and color space; the texture lives with the decoded image.
 export function decodedImageTexture(device, image, colorSpace = 'srgb') {
+  // The drawing of an SVG image in a document with a recorder has its
+  // pixels only in the renderer of the recording (canvas-2d.md, "Recorded
+  // command lists").
+  if (image.descriptor === undefined && image.drawing !== undefined) {
+    throw new DOMException(`The SVG image ${image.source} that the canvas draws has no pixels on this host: its ` +
+      "document records its frames (onRasterPlan), and the renderer of the recording draws the image. Read the " +
+      "canvas's pixels in a document without a recorder, or draw a raster image there.", "NotSupportedError");
+  }
   let byDevice = imageTextures.get(image);
   if (byDevice === undefined) {
     byDevice = new WeakMap();
@@ -327,7 +439,7 @@ const align = (value) => (value + 7) & ~7;
 // persistent } or { kind: "image", image }.
 export function rasterizeCommands(device, target, list, clear) {
   // Every list with its source objects, the target's list first.
-  const entries = [{ list, colorSpace: target.colorSpace ?? 'srgb', format: target.texture.format, source: null }];
+  const entries = [{ list, colorSpace: target.colorSpace ?? 'srgb', format: formatOf(target.texture), source: null }];
   const listIndices = new Map();
   for (let index = 0; index < entries.length; index++) {
     for (const source of entries[index].list.sources) {
@@ -380,7 +492,7 @@ export function rasterizeCommands(device, target, list, clear) {
     view.setUint32(input + CANVAS.FLUSH_WIDTH, target.width, true);
     view.setUint32(input + CANVAS.FLUSH_HEIGHT, target.height, true);
     view.setUint32(input + CANVAS.FLUSH_OPAQUE, target.opaque ? 1 : 0, true);
-    view.setUint32(input + CANVAS.FLUSH_FORMAT, bitmapFormat(target.texture.format), true);
+    view.setUint32(input + CANVAS.FLUSH_FORMAT, bitmapFormat(formatOf(target.texture)), true);
     view.setUint32(input + CANVAS.FLUSH_CLEAR, clear ? 1 : 0, true);
     view.setUint32(input + CANVAS.FLUSH_LIST_COUNT, entries.length, true);
     view.setUint32(input + CANVAS.FLUSH_LISTS, input + CANVAS.FLUSH_SIZE, true);
@@ -463,7 +575,7 @@ export function rasterizeCommands(device, target, list, clear) {
         view.setUint32(at + CANVAS.LIST_KEPT_TEXTURE, entry.kept === null ? 0 : gpu.importResource(entry.kept), true);
       }
     });
-    core.gpu_canvas_rasterize(rasterState, blurState, colorState, frames, input);
+    refusable(core, gpu, 'Canvas 2D drawing', () => core.gpu_canvas_rasterize(rasterState, blurState, colorState, frames, input));
     gpu.execute();
     const result = new DataView(core.memory.buffer);
     if (result.getUint32(input + CANVAS.FLUSH_STATUS, true) !== 0) {
@@ -663,7 +775,7 @@ function copyExternalImage(device, sourceInfo, destination, copySize) {
   const destinationOrigin = origin2D(destination.origin);
   const texture = destination.texture;
   const description = {
-    format: texture.format, width, height, sourceX: origin[0], sourceY: origin[1],
+    format: formatOf(texture), width, height, sourceX: origin[0], sourceY: origin[1],
     targetX: destinationOrigin[0], targetY: destinationOrigin[1], flipY: Boolean(sourceInfo.flipY),
     sourceKind: straight ? CANVAS_COPY_KIND.IMAGE_DATA : CANVAS_COPY_KIND.BITMAP,
     sourceColorSpace: (straight ? image.colorSpace : image.source.colorSpace) ?? 'srgb',
@@ -738,10 +850,10 @@ export function readCanvasTexture(device, texture, width, height, format, operat
 // Uint8Array of an rgba8unorm bitmap, a Float16Array of an rgba16float one.
 export function readBitmapTexture(device, texture, width, height) {
   let samples;
-  readCanvasTexture(device, texture, width, height, texture.format, {
+  readCanvasTexture(device, texture, width, height, formatOf(texture), {
     reply(mapped) {
       const bytes = mapped.slice();
-      samples = texture.format === 'rgba16float' ? new Float16Array(bytes.buffer) : bytes;
+      samples = formatOf(texture) === 'rgba16float' ? new Float16Array(bytes.buffer) : bytes;
     },
     throw(error) { throw error; },
   });
@@ -750,7 +862,7 @@ export function readBitmapTexture(device, texture, width, height) {
 
 export function readCanvasImageData(device, texture, region, sourceColorSpace, opaque, imageData, operation) {
   const format = imageData.pixelFormat === 'rgba-float16' ? CANVAS_FORMAT_RGBA16FLOAT : CANVAS_FORMAT_RGBA8UNORM;
-  readTextureRegion(device, texture, region[4], region[5], texture.format, region[2], region[3], format, {
+  readTextureRegion(device, texture, region[4], region[5], formatOf(texture), region[2], region[3], format, {
     reply({ core, readbackState }) {
       try {
         const pointer = core.gpu_canvas_pixels(readbackState, region[0], region[6], region[7], format,
@@ -771,7 +883,7 @@ export function readCanvasImageData(device, texture, region, sourceColorSpace, o
 }
 
 export function readCanvasEncodingPixels(device, texture, width, height, jpeg, opaque, operation) {
-  readTextureRegion(device, texture, width, height, texture.format, 0, 0, CANVAS_FORMAT_RGBA8UNORM, {
+  readTextureRegion(device, texture, width, height, formatOf(texture), 0, 0, CANVAS_FORMAT_RGBA8UNORM, {
     reply({ core, readbackState }) {
       let samples;
       try {

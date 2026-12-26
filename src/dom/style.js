@@ -4,12 +4,14 @@
 // assignments are no-ops. Rejected setter values and the unsupported
 // declarations of a parsed list are exposed through `style.diagnostics`.
 
+import { defineHostSlots } from "./host-slots.js";
 import { parseCSSEasing } from "../dom-wasm/easing.js";
 import { sharedDomCore } from "../dom-wasm/core.js";
 import {
   animationProperty,
   animationPropertyFor,
   animationValueFromText,
+  isAnimationDependency,
   keyframeMember,
   KEYFRAME_MEMBER,
   keyframePropertyNames,
@@ -241,7 +243,7 @@ export function isStyleDeclaration(value) {
 
 class SDStyleRuntime {
   constructor(element) {
-    this._element = element;
+    defineHostSlots(this, { _element: element });
   }
 
   _getDiagnostics() {
@@ -321,7 +323,10 @@ class SDStyleRuntime {
     this._deliverMutation(name);
     const animatedProperty = changed === 1 && this._element._renderSurface
       ? animationProperty(name) : null;
-    if (animatedProperty) {
+    // The effects on a dependency property (font-size, letter-spacing,
+    // word-spacing) apply in computed resolution, over the cascaded value
+    // of each resolution: their engine stacks hold no base.
+    if (animatedProperty && !isAnimationDependency(animatedProperty.id)) {
       // The base beneath the element's effects is its computed value
       // without them: the new underlying value, computed for a renderer
       // whose effect stack takes it.

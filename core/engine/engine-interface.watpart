@@ -11,8 +11,8 @@
   (func (export "trap_value") (result i32) (global.get $trapValue))
   (func (export "trap_limit") (result i32) (global.get $trapLimit))
   ;; ---- Node capacity ---------------------------------------------------
-  ;; The initial map holds 1697 layout nodes in fixed regions (the layout
-  ;; buffer's 1008-byte records; the side tables hold 2251 rows). A scene with
+  ;; The initial map holds 1671 layout nodes in fixed regions (the layout
+  ;; buffer's 1024-byte records; the side tables hold 2251 rows). A scene with
   ;; more nodes moves every per-node table into one block from the shared
   ;; allocator (the DOM core's, reached through the HarfBuzz import),
   ;; copies the persistent state across, rebases the layout buffer's
@@ -20,7 +20,7 @@
   ;; Chrome has no node limit; neither does this engine now.
   ;; The initial capacity: LAYOUT_BUFFER_SIZE / NODE_SIZE of the fixed map
   ;; (layout.js verifies it at load).
-  (global $nodeCapacity (mut i32) (i32.const 1697))
+  (global $nodeCapacity (mut i32) (i32.const 1671))
   (global $nodeTablesBlock (mut i32) (i32.const 0))
   ;; The byte length of the block at $nodeTablesBlock, and the bytes from
   ;; its start to the end of the last table that node_tables_reserve placed
@@ -34,7 +34,7 @@
   ;; The per-node tables in placement order. node_tables_reserve sizes its
   ;; block and places each table from $nodeTableBytes, so the block always
   ;; holds what the placement writes.
-  (global $NODE_TABLE_COUNT i32 (i32.const 17))
+  (global $NODE_TABLE_COUNT i32 (i32.const 17)) (; host ;)
   ;; Bytes of table $table at $capacity nodes: 0 layout records, 1 boxes,
   ;; 2 table grid boxes, 3 pristine boxes, 4 pristine grid boxes, 5 subtree
   ;; information, 6 layout cache, 7 math boxes, 8 previously painted boxes,
@@ -430,41 +430,106 @@
   (func (export "inline_context_geometry_count") (result i32) (global.get $inlineContextGeometryCount))
   (func (export "inline_pending_scan_count") (result i32) (global.get $inlinePendingScanCount))
   (func (export "table_part_cell_visit_count") (result i32) (global.get $tablePartCellVisitCount))
+  (func (export "grid_span_group_count") (result i32) (global.get $gridSpanGroupCount))
   (func (export "scrollable_overflow_measure_count") (result i32) (global.get $scrollableOverflowMeasureCount))
   (func (export "node_size") (result i32) (global.get $NODE_SIZE))
   ;; The hb_feature_t records (16 B: tag, value, start, end) that shape the
   ;; text of node $nodeIndex ($shapeFeaturesBuild): their count, with the
   ;; records at shape_features_pointer until the next call.
-  (global $SHAPE_FEATURE_SIZE i32 (i32.const 16))
-  (global $SHAPE_FEATURE_TAG i32 (i32.const 0))
-  (global $SHAPE_FEATURE_VALUE i32 (i32.const 4))
+  (global $SHAPE_FEATURE_SIZE i32 (i32.const 16)) (; host ;)
+  (global $SHAPE_FEATURE_TAG i32 (i32.const 0)) (; host ;)
+  (global $SHAPE_FEATURE_VALUE i32 (i32.const 4)) (; host ;)
   (func (export "shape_features") (param $nodeIndex i32) (result i32)
     (call $shapeFeaturesBuild (i32.add (global.get $LAYOUT_BUFFER_BASE)
       (i32.mul (local.get $nodeIndex) (global.get $NODE_SIZE)))))
   (func (export "shape_features_pointer") (result i32) (global.get $shapeFeatures))
   (func (export "font_is_italic") (param $index i32) (result i32)
-    (if (i32.ge_u (local.get $index) (global.get $fontTableCount)) (then (unreachable)))
+    (if (i32.eqz (call $fontSlotLive (local.get $index))) (then (unreachable)))
     (i32.load (i32.add (global.get $FONT_TABLE_BASE)
       (i32.add (i32.mul (local.get $index) (global.get $FONT_TABLE_ENTRY_SIZE)) (global.get $FONT_TABLE_OFFSET_ITALIC)))))
   (func (export "font_stack_table_base") (result i32) (global.get $FONT_STACK_TABLE_BASE))
   (func (export "font_stack_entry_size") (result i32) (global.get $FONT_STACK_ENTRY_SIZE))
   (func (export "font_stack_count") (result i32) (global.get $fontStackCount))
+  ;; The entries in use: the stacks that a document holds.
+  (func (export "font_stack_live_count") (result i32) (global.get $fontStackLiveCount))
 
   (func $fontStackEntry (param $index i32) (result i32)
     (i32.add (global.get $FONT_STACK_TABLE_BASE) (i32.mul (local.get $index) (global.get $FONT_STACK_ENTRY_SIZE))))
+
+  ;; The entry of a new stack: the free entry $free of the scan of an
+  ;; intern (0 for none), else the next new one, or 0 when the table is
+  ;; full. The entry is zero, and it counts as in use.
+  (func $fontStackTake (param $free i32) (result i32)
+    (local $index i32)
+    (local.set $index (local.get $free))
+    (if (i32.eqz (local.get $index))
+      (then
+        (if (i32.ge_u (global.get $fontStackCount) (global.get $FONT_STACK_MAX_ENTRIES)) (then (return (i32.const 0))))
+        (local.set $index (global.get $fontStackCount))
+        (global.set $fontStackCount (i32.add (local.get $index) (i32.const 1)))))
+    (memory.fill (call $fontStackEntry (local.get $index)) (i32.const 0) (global.get $FONT_STACK_ENTRY_SIZE))
+    (global.set $fontStackLiveCount (i32.add (global.get $fontStackLiveCount) (i32.const 1)))
+    (local.get $index))
+
+  ;; The count of the documents that hold entry $index (u16), in a table
+  ;; beside the entries, which the first holder makes.
+  (func $fontStackHolders (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (global.get $FONT_STACK_MAX_ENTRIES)) (then (unreachable)))
+    (if (i32.eqz (global.get $fontStackHolderCounts))
+      (then
+        (global.set $fontStackHolderCounts (call $hb_malloc (i32.shl (global.get $FONT_STACK_MAX_ENTRIES) (i32.const 1))))
+        ;; The allocator reports exhaustion with a null pointer.
+        (if (i32.eqz (global.get $fontStackHolderCounts)) (then (unreachable)))
+        (memory.fill (global.get $fontStackHolderCounts) (i32.const 0) (i32.shl (global.get $FONT_STACK_MAX_ENTRIES) (i32.const 1)))))
+    (i32.add (global.get $fontStackHolderCounts) (i32.shl (local.get $index) (i32.const 1))))
+
+  ;; A document holds entry $index: the document's records name the stack
+  ;; (core/dom/font-indices.watpart, $fontStackOwn). An entry stays while a
+  ;; document holds it.
+  (func $fontStackHold (param $index i32)
+    (local $holders i32)
+    (local.set $holders (call $fontStackHolders (local.get $index)))
+    (if (i32.eq (i32.load16_u (local.get $holders)) (i32.const 0xFFFF)) (then (unreachable)))
+    (i32.store16 (local.get $holders) (i32.add (i32.load16_u (local.get $holders)) (i32.const 1))))
+
+  ;; A document that held entry $index goes. The entry of the last holder
+  ;; is free: it is zero, its slot block goes, and the next new stack takes
+  ;; it. The free entries at the end of the table leave it. An entry that
+  ;; no document holds traps: its holder released it already.
+  (func $fontStackDrop (param $index i32)
+    (local $holders i32) (local $entry i32) (local $slots i32)
+    (local.set $holders (call $fontStackHolders (local.get $index)))
+    (if (i32.eqz (i32.load16_u (local.get $holders))) (then (unreachable)))
+    (i32.store16 (local.get $holders) (i32.sub (i32.load16_u (local.get $holders)) (i32.const 1)))
+    (if (i32.load16_u (local.get $holders)) (then (return)))
+    (local.set $entry (call $fontStackEntry (local.get $index)))
+    (local.set $slots (i32.load (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_SLOTS))))
+    (if (local.get $slots) (then (call $hb_free (local.get $slots))))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $FONT_STACK_ENTRY_SIZE))
+    (global.set $fontStackLiveCount (i32.sub (global.get $fontStackLiveCount) (i32.const 1)))
+    (block $trimmed (loop $trim
+      (br_if $trimmed (i32.le_u (global.get $fontStackCount) (i32.const 1)))
+      (br_if $trimmed (i32.load16_u (i32.add (call $fontStackEntry (i32.sub (global.get $fontStackCount) (i32.const 1)))
+        (global.get $FONT_STACK_OFFSET_COUNT))))
+      (global.set $fontStackCount (i32.sub (global.get $fontStackCount) (i32.const 1)))
+      (br $trim))))
 
   ;; The FONT_STACK_TABLE entry of the $count FONT_TABLE indices (u16) at
   ;; $fonts: an equal entry when one exists, else a new one. A stack of one
   ;; face is 0 (NODE_FONT_INDEX alone). -1 when $count exceeds
   ;; FONT_STACK_MAX_FACES or the table is full; the caller reports it.
   (func $fontStackIntern (param $fonts i32) (param $count i32) (result i32)
-    (local $index i32) (local $entry i32)
+    (local $index i32) (local $entry i32) (local $free i32)
     (if (i32.le_u (local.get $count) (i32.const 1)) (then (return (i32.const 0))))
     (if (i32.gt_u (local.get $count) (global.get $FONT_STACK_MAX_FACES)) (then (return (i32.const -1))))
     (local.set $index (i32.const 1))
     (block $new (loop $entries
       (br_if $new (i32.ge_u (local.get $index) (global.get $fontStackCount)))
       (local.set $entry (call $fontStackEntry (local.get $index)))
+      ;; A free entry has the count 0.
+      (if (i32.and (i32.eqz (local.get $free))
+            (i32.eqz (i32.load16_u (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_COUNT)))))
+        (then (local.set $free (local.get $index))))
       (if (i32.and
             (i32.and
               (i32.eqz (i32.load (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_SLOTS))))
@@ -474,14 +539,12 @@
         (then (return (local.get $index))))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $entries)))
-    (if (i32.ge_u (global.get $fontStackCount) (global.get $FONT_STACK_MAX_ENTRIES)) (then (return (i32.const -1))))
-    (local.set $index (global.get $fontStackCount))
+    (local.set $index (call $fontStackTake (local.get $free)))
+    (if (i32.eqz (local.get $index)) (then (return (i32.const -1))))
     (local.set $entry (call $fontStackEntry (local.get $index)))
-    (memory.fill (local.get $entry) (i32.const 0) (global.get $FONT_STACK_ENTRY_SIZE))
     (i32.store16 (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_COUNT)) (local.get $count))
     (memory.copy (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_FONTS))
       (local.get $fonts) (i32.shl (local.get $count) (i32.const 1)))
-    (global.set $fontStackCount (i32.add (local.get $index) (i32.const 1)))
     (local.get $index))
 
   ;; The FONT_STACK_TABLE entry of a stack with unicode-range faces
@@ -492,11 +555,14 @@
   ;; when the table is full or the copy cannot be allocated; the caller
   ;; reports it.
   (func $fontStackInternSlots (param $block i32) (param $primary i32) (result i32)
-    (local $index i32) (local $entry i32) (local $slots i32) (local $copy i32)
+    (local $index i32) (local $entry i32) (local $slots i32) (local $copy i32) (local $free i32)
     (local.set $index (i32.const 1))
     (block $new (loop $entries
       (br_if $new (i32.ge_u (local.get $index) (global.get $fontStackCount)))
       (local.set $entry (call $fontStackEntry (local.get $index)))
+      (if (i32.and (i32.eqz (local.get $free))
+            (i32.eqz (i32.load16_u (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_COUNT)))))
+        (then (local.set $free (local.get $index))))
       (local.set $slots (i32.load (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_SLOTS))))
       (if (i32.and (i32.ne (local.get $slots) (i32.const 0))
             (i32.eq (i32.load16_u (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_PRIMARY))) (local.get $primary)))
@@ -506,17 +572,17 @@
             (then (return (local.get $index))))))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $entries)))
-    (if (i32.ge_u (global.get $fontStackCount) (global.get $FONT_STACK_MAX_ENTRIES)) (then (return (i32.const -1))))
+    (if (i32.and (i32.eqz (local.get $free))
+          (i32.ge_u (global.get $fontStackCount) (global.get $FONT_STACK_MAX_ENTRIES)))
+      (then (return (i32.const -1))))
     (local.set $copy (call $hb_malloc (i32.load (local.get $block))))
     (if (i32.eqz (local.get $copy)) (then (return (i32.const -1))))
     (memory.copy (local.get $copy) (local.get $block) (i32.load (local.get $block)))
-    (local.set $index (global.get $fontStackCount))
+    (local.set $index (call $fontStackTake (local.get $free)))
     (local.set $entry (call $fontStackEntry (local.get $index)))
-    (memory.fill (local.get $entry) (i32.const 0) (global.get $FONT_STACK_ENTRY_SIZE))
     (i32.store16 (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_COUNT)) (i32.load offset=4 (local.get $block)))
     (i32.store16 (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_PRIMARY)) (local.get $primary))
     (i32.store (i32.add (local.get $entry) (global.get $FONT_STACK_OFFSET_SLOTS)) (local.get $copy))
-    (global.set $fontStackCount (i32.add (local.get $index) (i32.const 1)))
     (local.get $index))
 
   ;; Records the font request of the unloaded range face $face (a catalog
@@ -547,6 +613,12 @@
     (i32.store offset=4 (local.get $entry) (local.get $style))
     (global.set $rangeFaceRequestCount (i32.add (global.get $rangeFaceRequestCount) (i32.const 1))))
 
+  ;; Drops the font requests of unloaded range faces, which leaves their
+  ;; slots unloaded: a synchronous layout started their loads, and the
+  ;; next layout that still needs one of the faces requests it again. A
+  ;; request outlives no layout of another document of a shared engine.
+  (func (export "font_range_requests_clear") (global.set $rangeFaceRequestCount (i32.const 0)))
+
   ;; The font requests of unloaded range faces: their count, and the
   ;; catalog face ID and core face number of request $request.
   (func (export "font_range_request_count") (result i32) (global.get $rangeFaceRequestCount))
@@ -565,7 +637,7 @@
   (func $fontRangeAnswer (export "font_range_answer") (param $face i32) (param $style i32) (param $font i32)
     (local $index i32) (local $slots i32) (local $slot i32) (local $end i32)
     (if (i32.and (i32.ne (local.get $font) (global.get $FONT_STACK_UNLOADED))
-          (i32.ge_u (local.get $font) (global.get $fontTableCount)))
+          (i32.eqz (call $fontSlotLive (local.get $font))))
       (then (unreachable)))
     (local.set $index (i32.const 1))
     (block $done (loop $entries
@@ -711,7 +783,7 @@
   ;; of $family at $style (italic << 8 | weight). Every text shapes again.
   (func (export "font_fallback_answer") (param $family i32) (param $style i32) (param $font i32)
     (local $index i32) (local $entry i32)
-    (if (i32.ge_u (local.get $font) (global.get $fontTableCount)) (then (unreachable)))
+    (if (i32.eqz (call $fontSlotLive (local.get $font))) (then (unreachable)))
     (block $done (loop $faces
       (br_if $done (i32.ge_u (local.get $index) (global.get $fallbackFaceCount)))
       (local.set $entry (i32.add (global.get $fallbackFaces) (i32.shl (local.get $index) (i32.const 3))))
@@ -791,12 +863,15 @@
     (local $buffer i32) (local $textPtr i32) (local $glyphInfoPtr i32) (local $xGlyph i32)
     (local $candidateIndex i32) (local $candidate i32) (local $canonicalBytes i32)
     (local $physicalItalic i32)
+    ;; An equal live instance gains a reference; a free slot (0
+    ;; references) holds no file.
     (block $scanned (loop $scan
       (br_if $scanned (i32.ge_u (local.get $candidateIndex) (global.get $fontTableCount)))
       (local.set $candidate (i32.add (global.get $FONT_TABLE_BASE)
         (i32.mul (local.get $candidateIndex) (global.get $FONT_TABLE_ENTRY_SIZE))))
       (if (i32.and
-          (i32.eq (i32.load offset=28 (local.get $candidate)) (local.get $fontLen))
+          (i32.and (i32.ne (i32.load offset=44 (local.get $candidate)) (i32.const 0))
+            (i32.eq (i32.load offset=28 (local.get $candidate)) (local.get $fontLen)))
           (i32.eq (i32.load offset=32 (local.get $candidate)) (local.get $fontHash)))
         (then
           (if (if (result i32)
@@ -813,26 +888,29 @@
                     (i32.eq (i32.load (call $fontVariationPtr (local.get $candidate))) (i32.reinterpret_f32 (local.get $width)))
                     (i32.eq (i32.load offset=4 (call $fontVariationPtr (local.get $candidate))) (i32.reinterpret_f32 (local.get $slant)))))
                 (then
-                  (if (i32.ne (local.get $fontPtr) (local.get $canonicalBytes)) (then (call $hb_free (local.get $fontPtr))))
+                  (if (i32.ne (local.get $fontPtr) (local.get $canonicalBytes)) (then (call $fontFileRelease (local.get $fontPtr))))
+                  (call $fontReference (local.get $candidateIndex))
                   (return (local.get $candidateIndex))))))))
       (local.set $candidateIndex (i32.add (local.get $candidateIndex) (i32.const 1))) (br $scan)))
     ;; An upload is consumed on every outcome. Existing files remain borrowed.
     (if (local.get $canonicalBytes)
       (then
-        (if (i32.ne (local.get $fontPtr) (local.get $canonicalBytes)) (then (call $hb_free (local.get $fontPtr))))
+        (if (i32.ne (local.get $fontPtr) (local.get $canonicalBytes)) (then (call $fontFileRelease (local.get $fontPtr))))
         (local.set $fontPtr (local.get $canonicalBytes))))
 
     ;; A full table returns -1: the caller reports font_table_count() and
     ;; FONT_TABLE_MAX_ENTRIES (register_font's JavaScript callers throw; the
-    ;; core's $fontResolveEngineIndex sets its error).
-    (if (i32.ge_u (global.get $fontTableCount) (global.get $FONT_TABLE_MAX_ENTRIES))
+    ;; core's $fontResolveEngineIndex sets its error). A freed slot serves
+    ;; before a new one.
+    (local.set $fontIndex (call $fontFreeSlot))
+    (if (i32.lt_s (local.get $fontIndex) (i32.const 0))
       (then
-        (if (i32.eqz (local.get $canonicalBytes)) (then (call $hb_free (local.get $fontPtr))))
+        (if (i32.eqz (local.get $canonicalBytes)) (then (call $fontFileRelease (local.get $fontPtr))))
         (return (i32.const -1))))
     (local.set $physicalItalic (call $fontPhysicalItalic (local.get $fontPtr) (local.get $fontLen) (local.get $faceIndex)))
     (if (i32.lt_s (local.get $physicalItalic) (i32.const 0))
       (then
-        (if (i32.eqz (local.get $canonicalBytes)) (then (call $hb_free (local.get $fontPtr))))
+        (if (i32.eqz (local.get $canonicalBytes)) (then (call $fontFileRelease (local.get $fontPtr))))
         (unreachable)))
 
     (local.set $blob (call $hb_blob_create (local.get $fontPtr) (local.get $fontLen) (i32.const 2) (i32.const 0) (i32.const 0)))
@@ -844,7 +922,6 @@
     ;; (no-op on a static face — see doc comment above). The coordinates go
     ;; into the tables first: $fontApplyVariations reads them from there,
     ;; as every later shape does.
-    (local.set $fontIndex (global.get $fontTableCount))
     (local.set $entryPtr (i32.add (global.get $FONT_TABLE_BASE)
       (i32.mul (local.get $fontIndex) (global.get $FONT_TABLE_ENTRY_SIZE))))
     (i32.store offset=24 (local.get $entryPtr) (local.get $fontPtr))
@@ -903,7 +980,10 @@
       (i32.load (i32.add (local.get $extentsPtr) (i32.const 8))))
     (i32.store16 (i32.add (local.get $entryPtr) (global.get $FONT_TABLE_OFFSET_X_GLYPH)) (local.get $xGlyph))
     (call $hb_free (local.get $extentsPtr))
-    (global.set $fontTableCount (i32.add (local.get $fontIndex) (i32.const 1)))
+    (i32.store offset=44 (local.get $entryPtr) (i32.const 1))
+    (global.set $fontLiveCount (i32.add (global.get $fontLiveCount) (i32.const 1)))
+    (if (i32.ge_u (local.get $fontIndex) (global.get $fontTableCount))
+      (then (global.set $fontTableCount (i32.add (local.get $fontIndex) (i32.const 1)))))
 
     (call $hb_face_destroy (local.get $face))
     (call $hb_blob_destroy (local.get $blob))
@@ -913,7 +993,7 @@
     (param $fontIndex i32) (param $underlinePosition i32) (param $underlineThickness i32)
     (param $strikeoutPosition i32) (param $strikeoutThickness i32)
     (local $entryPtr i32)
-    (if (i32.ge_u (local.get $fontIndex) (global.get $fontTableCount))
+    (if (i32.eqz (call $fontSlotLive (local.get $fontIndex)))
       (then (unreachable)))
     (local.set $entryPtr (i32.add (global.get $FONT_DECORATION_TABLE_BASE)
       (i32.mul (local.get $fontIndex) (global.get $FONT_DECORATION_TABLE_ENTRY_SIZE))))

@@ -18,6 +18,11 @@
   ;; The documents whose loading failed: a list of 16-byte cells, next0,
   ;; document8 (i64).
   (global $scriptLoadFailures (mut i32) (i32.const 0))
+  ;; The tasks of each document that its task queue holds and that have not
+  ;; run (the host queues and runs them, src/dom/scripts.js): a list of
+  ;; 16-byte cells, next0, count4, document8 (i64). A queued task is page
+  ;; work until it has run (script_page_work).
+  (global $scriptQueuedTasks (mut i32) (i32.const 0))
 
   (global $SCRIPT_FLAG_ALREADY_STARTED i32 (i32.const 1))
   (global $SCRIPT_FLAG_NOT_FORCE_ASYNC i32 (i32.const 2))
@@ -26,8 +31,8 @@
   (global $SCRIPT_FLAG_FAILED i32 (i32.const 16))
 
   (global $SCRIPT_LIST_NONE i32 (i32.const 0))
-  (global $SCRIPT_LIST_AFTER_PARSING i32 (i32.const 1))
-  (global $SCRIPT_LIST_BLOCKING i32 (i32.const 2))
+  (global $SCRIPT_LIST_AFTER_PARSING i32 (i32.const 1)) (; host ;)
+  (global $SCRIPT_LIST_BLOCKING i32 (i32.const 2)) (; host ;)
   (global $SCRIPT_LIST_IN_ORDER i32 (i32.const 3))
   (global $SCRIPT_LIST_ASAP i32 (i32.const 4))
 
@@ -40,17 +45,17 @@
   ;; - MODULE_EXTERNAL, CLASSIC_INLINE, MODULE_INLINE: the result is the
   ;;   module at src, the child text as a classic script, or as a module;
   ;;   script_ready at once.
-  (global $SCRIPT_RESULT_NONE i32 (i32.const 0))
-  (global $SCRIPT_RESULT_ERROR_EVENT i32 (i32.const 1))
-  (global $SCRIPT_RESULT_IMPORTMAP i32 (i32.const 2))
-  (global $SCRIPT_RESULT_FETCH_CLASSIC i32 (i32.const 3))
-  (global $SCRIPT_RESULT_MODULE_EXTERNAL i32 (i32.const 4))
-  (global $SCRIPT_RESULT_CLASSIC_INLINE i32 (i32.const 5))
+  (global $SCRIPT_RESULT_NONE i32 (i32.const 0)) (; host ;)
+  (global $SCRIPT_RESULT_ERROR_EVENT i32 (i32.const 1)) (; host ;)
+  (global $SCRIPT_RESULT_IMPORTMAP i32 (i32.const 2)) (; host ;)
+  (global $SCRIPT_RESULT_FETCH_CLASSIC i32 (i32.const 3)) (; host ;)
+  (global $SCRIPT_RESULT_MODULE_EXTERNAL i32 (i32.const 4)) (; host ;)
+  (global $SCRIPT_RESULT_CLASSIC_INLINE i32 (i32.const 5)) (; host ;)
   (global $SCRIPT_RESULT_MODULE_INLINE i32 (i32.const 6))
-  (global $SCRIPT_RESULT_MASK i32 (i32.const 15))
+  (global $SCRIPT_RESULT_MASK i32 (i32.const 15)) (; host ;)
   ;; ... and, once the result is ready, whether the host executes the
   ;; script at once (SCRIPT_EXECUTE_NOW) or the lists hold it.
-  (global $SCRIPT_EXECUTE_NOW i32 (i32.const 16))
+  (global $SCRIPT_EXECUTE_NOW i32 (i32.const 16)) (; host ;)
 
   ;; script_ready: what the host does when a result is ready.
   ;; - NONE: nothing (the script executes when prepare returned
@@ -58,10 +63,10 @@
   ;; - NOTIFY: wake the parser or the end of parsing, which wait for it.
   ;; - IN_ORDER: queue a task that runs the in-order list.
   ;; - ASAP: queue a task that executes the element, then script_finished.
-  (global $SCRIPT_READY_NONE i32 (i32.const 0))
-  (global $SCRIPT_READY_NOTIFY i32 (i32.const 1))
-  (global $SCRIPT_READY_IN_ORDER i32 (i32.const 2))
-  (global $SCRIPT_READY_ASAP i32 (i32.const 3))
+  (global $SCRIPT_READY_NONE i32 (i32.const 0)) (; host ;)
+  (global $SCRIPT_READY_NOTIFY i32 (i32.const 1)) (; host ;)
+  (global $SCRIPT_READY_IN_ORDER i32 (i32.const 2)) (; host ;)
+  (global $SCRIPT_READY_ASAP i32 (i32.const 3)) (; host ;)
 
   ;; script_execute: SKIP (the element moved to another document),
   ;; ERROR_EVENT (its result failed), CLASSIC or MODULE; with the EXTERNAL
@@ -69,12 +74,12 @@
   ;; ignored while it runs, and it fires load), and the CURRENT flag when
   ;; the element is document.currentScript while it runs (its root is the
   ;; document).
-  (global $SCRIPT_EXECUTE_SKIP i32 (i32.const 0))
-  (global $SCRIPT_EXECUTE_ERROR_EVENT i32 (i32.const 1))
-  (global $SCRIPT_EXECUTE_CLASSIC i32 (i32.const 2))
-  (global $SCRIPT_EXECUTE_MODULE i32 (i32.const 3))
-  (global $SCRIPT_EXECUTE_EXTERNAL i32 (i32.const 4))
-  (global $SCRIPT_EXECUTE_CURRENT i32 (i32.const 8))
+  (global $SCRIPT_EXECUTE_SKIP i32 (i32.const 0)) (; host ;)
+  (global $SCRIPT_EXECUTE_ERROR_EVENT i32 (i32.const 1)) (; host ;)
+  (global $SCRIPT_EXECUTE_CLASSIC i32 (i32.const 2)) (; host ;)
+  (global $SCRIPT_EXECUTE_MODULE i32 (i32.const 3)) (; host ;)
+  (global $SCRIPT_EXECUTE_EXTERNAL i32 (i32.const 4)) (; host ;)
+  (global $SCRIPT_EXECUTE_CURRENT i32 (i32.const 8)) (; host ;)
 
   (data (i32.const 0x036eff00) "asyncsrcdefernomoduleeventforwindowonloadonload()")
 
@@ -146,7 +151,10 @@
   (func (export "script_mark_started") (param $root i64) (result i32)
     (call $beginOperation)
     (call $scriptMarkStartedSteps (local.get $root)))
-  ;; Marks every script element below $root as already started.
+  ;; Marks every script element below $root as already started and not
+  ;; "force async": the fragment parser made it (HTML 13.2.6.4.4, "insert
+  ;; a foreign element" and the script start tag: a parser's script is not
+  ;; force async, and a fragment parser's has already started).
   (func $scriptMarkStartedSteps (param $root i64) (result i32)
     (local $rootIndex i32) (local $index i32)
     (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))
@@ -157,7 +165,9 @@
       (if (call $scriptElementIs (call $selectionNode (local.get $index)))
         (then
           (call $scriptSetFlag (call $scriptCell (call $handleForIndex (local.get $index)) (i32.const 1))
-            (global.get $SCRIPT_FLAG_ALREADY_STARTED) (i32.const 1))))
+            (global.get $SCRIPT_FLAG_ALREADY_STARTED) (i32.const 1))
+          (call $scriptSetFlag (call $scriptCell (call $handleForIndex (local.get $index)) (i32.const 1))
+            (global.get $SCRIPT_FLAG_NOT_FORCE_ASYNC) (i32.const 1))))
       (local.set $index (call $formNext (local.get $index) (local.get $rootIndex)))
       (br $nodes)))
     (i32.const 1))
@@ -450,6 +460,57 @@
     (i32.and (i32.eqz (call $scriptListFirst (local.get $document) (global.get $SCRIPT_LIST_ASAP)))
       (i32.eqz (call $scriptListFirst (local.get $document) (global.get $SCRIPT_LIST_IN_ORDER)))))
 
+  ;; The queued-task cell of document $document; with $create 1, a new cell
+  ;; when it has none. 0 when it has none.
+  (func $scriptTaskCell (param $document i64) (param $create i32) (result i32)
+    (local $cell i32)
+    (local.set $cell (global.get $scriptQueuedTasks))
+    (block $done (loop $cells
+      (br_if $done (i32.eqz (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $document)) (then (return (local.get $cell))))
+      (local.set $cell (i32.load (local.get $cell)))
+      (br $cells)))
+    (if (i32.eqz (local.get $create)) (then (return (i32.const 0))))
+    (local.set $cell (call $allocate (i32.const 16)))
+    (i32.store (local.get $cell) (global.get $scriptQueuedTasks))
+    (i32.store offset=4 (local.get $cell) (i32.const 0))
+    (i64.store offset=8 (local.get $cell) (local.get $document))
+    (global.set $scriptQueuedTasks (local.get $cell))
+    (local.get $cell))
+
+  ;; A task of document $document entered its task queue.
+  (func (export "script_task_queued") (param $document i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptTaskCell (local.get $document) (i32.const 1)))
+    (i32.store offset=4 (local.get $cell) (i32.add (i32.load offset=4 (local.get $cell)) (i32.const 1)))
+    (i32.const 1))
+
+  ;; A queued task of document $document ran, or left the queue with the
+  ;; document's release. 0 when the document has no queued task.
+  (func (export "script_task_ran") (param $document i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptTaskCell (local.get $document) (i32.const 0)))
+    (if (i32.or (i32.eqz (local.get $cell)) (i32.eqz (i32.load offset=4 (local.get $cell))))
+      (then (return (i32.const 0))))
+    (i32.store offset=4 (local.get $cell) (i32.sub (i32.load offset=4 (local.get $cell)) (i32.const 1)))
+    (i32.const 1))
+
+  ;; The page work of document $document for a host that settles the page
+  ;; on a virtual clock: the $hostWork host effects in flight that the host
+  ;; counts (a fetch, a decode, a module load), and each queued task until
+  ;; it has run. Each task waits for a microtask checkpoint, so a load's end
+  ;; is page work until the task that it queued has run.
+  (func (export "script_page_work") (param $document i64) (param $hostWork i32) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $scriptTaskCell (local.get $document) (i32.const 0)))
+    (i32.add (local.get $hostWork)
+      (if (result i32) (local.get $cell)
+        (then (i32.load offset=4 (local.get $cell)))
+        (else (i32.const 0)))))
+
   ;; The script elements that a tree mutation prepares (HTML, the script
   ;; element's insertion, children changed and src steps), as u64 handles in
   ;; tree order in the standard output; the count the result. $mutation:
@@ -458,9 +519,9 @@
   ;; descendants), SCRIPT_MUTATION_SRC ($handle's src attribute was set;
   ;; $oldPresent: it had one). A listed script is connected, has no parser
   ;; document, and for SRC, had no src attribute and has one.
-  (global $SCRIPT_MUTATION_CHILDREN i32 (i32.const 0))
-  (global $SCRIPT_MUTATION_INSERTED i32 (i32.const 1))
-  (global $SCRIPT_MUTATION_SRC i32 (i32.const 2))
+  (global $SCRIPT_MUTATION_CHILDREN i32 (i32.const 0)) (; host ;)
+  (global $SCRIPT_MUTATION_INSERTED i32 (i32.const 1)) (; host ;)
+  (global $SCRIPT_MUTATION_SRC i32 (i32.const 2)) (; host ;)
   (func $scriptPrepares (param $index i32) (result i32)
     (local $node i32) (local $cell i32)
     (local.set $node (call $selectionNode (local.get $index)))
@@ -499,9 +560,9 @@
 
   ;; document.open(), close() and write() (SCRIPT_MARKUP_*) of document
   ;; $document: 1, or 0 with an InvalidStateError in an XML document.
-  (global $SCRIPT_MARKUP_OPEN i32 (i32.const 0))
-  (global $SCRIPT_MARKUP_CLOSE i32 (i32.const 1))
-  (global $SCRIPT_MARKUP_WRITE i32 (i32.const 2))
+  (global $SCRIPT_MARKUP_OPEN i32 (i32.const 0)) (; host ;)
+  (global $SCRIPT_MARKUP_CLOSE i32 (i32.const 1)) (; host ;)
+  (global $SCRIPT_MARKUP_WRITE i32 (i32.const 2)) (; host ;)
   (data (i32.const 0x036eff40)
     "document.open() is not supported in an XML document"
     "document.close() is not supported in an XML document"
@@ -524,9 +585,9 @@
   ;; current value of the event handler"): SCRIPT_HANDLER_WINDOW_ERROR for
   ;; the error handler of a window ($element 0), SCRIPT_HANDLER_SVG for an
   ;; element in the SVG namespace, else SCRIPT_HANDLER_EVENT.
-  (global $SCRIPT_HANDLER_EVENT i32 (i32.const 0))
-  (global $SCRIPT_HANDLER_WINDOW_ERROR i32 (i32.const 1))
-  (global $SCRIPT_HANDLER_SVG i32 (i32.const 2))
+  (global $SCRIPT_HANDLER_EVENT i32 (i32.const 0)) (; host ;)
+  (global $SCRIPT_HANDLER_WINDOW_ERROR i32 (i32.const 1)) (; host ;)
+  (global $SCRIPT_HANDLER_SVG i32 (i32.const 2)) (; host ;)
   (func (export "script_handler_parameters") (param $element i64) (param $error i32) (result i32)
     (local $node i32)
     (call $beginOperation)
@@ -612,4 +673,19 @@
           (call $free (local.get $cell)))
         (else (local.set $previous (local.get $cell))))
       (local.set $cell (local.get $next))
-      (br $entries))))
+      (br $entries)))
+    ;; A freed document drops its queued-task cell.
+    (local.set $previous (i32.const 0))
+    (local.set $cell (global.get $scriptQueuedTasks))
+    (block $done (loop $tasks
+      (br_if $done (i32.eqz (local.get $cell)))
+      (local.set $next (i32.load (local.get $cell)))
+      (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $handle))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (local.get $next)))
+            (else (global.set $scriptQueuedTasks (local.get $next))))
+          (call $free (local.get $cell)))
+        (else (local.set $previous (local.get $cell))))
+      (local.set $cell (local.get $next))
+      (br $tasks))))

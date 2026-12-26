@@ -25,6 +25,7 @@
 import { hostClearTimeout, hostSetTimeout } from "../host-clock.js";
 import { sharedDomCore as core } from "../dom-wasm/core.js";
 import { layoutConstant } from "../wasm/layout-table.js";
+import { timeControlOfClock } from "./time-control.js";
 
 const hostTimers = Object.freeze({ setTimer: hostSetTimeout, clearTimer: hostClearTimeout });
 
@@ -40,6 +41,8 @@ const END_REPEAT = layoutConstant("FRAME_TIMERS_END_REPEAT");
 const CLEAR_REARM = layoutConstant("FRAME_TIMERS_CLEAR_REARM");
 const DUE = Object.freeze(Object.fromEntries(["SIZE", "ID", "SEQUENCE"]
   .map((name) => [name, layoutConstant(`FRAME_TIMERS_DUE_${name}`)])));
+const PENDING = Object.freeze(Object.fromEntries(["SIZE", "ID", "REPEAT", "DUE", "TIMEOUT"]
+  .map((name) => [name, layoutConstant(`FRAME_TIMERS_PENDING_${name}`)])));
 
 // The 4-byte output of $operation: frame_timers_set, frame_timers_repeat
 // or frame_timers_clear.
@@ -58,11 +61,36 @@ export class DocumentTimers {
     this.enqueue = enqueue;
     this.host = host;
     this.handle = core.status("frame_timers_create");
+    // Each active timer's task and its handler as the page gave it (a
+    // function, or a string of script source).
     this.callbacks = new Map();
     this.lastQueued = null;
     this.hostTimer = null;
     this.frameRequest = null;
     this.released = false;
+    // The time control of the page, when the clock is one's
+    // (src/dom/time-control.js). While it holds the timers, a due timer
+    // waits; while it holds the clock, no timer becomes due, and the
+    // timers ask for no frame. A step's frame runs the due timers: the
+    // frame of the surface that drives the document, or without one a frame
+    // of the clock (followStep).
+    this.timeControl = timeControlOfClock(clock.source.now);
+    this.stepping = false;
+    this.followTimeControl = () => this.armClock();
+    this.followStep = () => this.stepFrame();
+    this.timeControl?.addEventListener("change", this.followTimeControl);
+    this.timeControl?.addEventListener("step", this.followStep);
+  }
+
+  // Whether a due timer waits for the time control's release or step
+  // (time_control_timers_wait, stage 0).
+  timersHeld() {
+    return this.timeControl !== null && core.exports.time_control_timers_wait(this.timeControl.heldCode, 0, this.stepping ? 1 : 0) === 1;
+  }
+
+  // Whether the timers ask for no frame (stage 1).
+  waitsForTimeControl() {
+    return this.timeControl !== null && core.exports.time_control_timers_wait(this.timeControl.heldCode, 1, this.stepping ? 1 : 0) === 1;
   }
 
   // The document's time now.
@@ -97,6 +125,27 @@ export class DocumentTimers {
     return this.released ? Infinity : core.status("frame_timers_next_timeout_due", this.handle);
   }
 
+  // The pending timers in due order (frame_timers_pending), for a tool
+  // that shows them: `{ id, repeat, due, timeout, handler }`, `due` on the
+  // document's clock, `handler` the function or the script source that the
+  // page gave.
+  pending() {
+    if (this.released) return [];
+    const count = core.status("frame_timers_pending", this.handle);
+    const view = count === 0 ? null : core.output("frame_timers_pending");
+    return Array.from({ length: count }, (_, index) => {
+      const at = index * PENDING.SIZE;
+      const id = view.getInt32(at + PENDING.ID, true);
+      return Object.freeze({
+        id,
+        repeat: view.getInt32(at + PENDING.REPEAT, true) === 1,
+        due: view.getFloat64(at + PENDING.DUE, true),
+        timeout: view.getFloat64(at + PENDING.TIMEOUT, true),
+        handler: this.callbacks.get(id).handler,
+      });
+    });
+  }
+
   // The timer table's state (frame_timers_state); `now`, when given, also
   // asks whether the next pending timer is due.
   state(now = -Infinity) {
@@ -111,23 +160,34 @@ export class DocumentTimers {
   // in the task queue included, and so do the timers they set that are due
   // by then. Null when there is none; otherwise a promise that settles after
   // they ran.
-  advance() {
+  // A step of the time control (`step`) runs the due timers while they
+  // are held.
+  advance(step = false) {
     if (this.released) return null;
+    if (!step && this.timersHeld()) return null;
     if ((this.state() & TIMER_QUEUED) === 0 && !this.hasDue()) return null;
-    return this.runDue();
+    return this.runDue(step);
   }
 
-  async runDue() {
-    while (!this.released) {
-      if (this.hasDue()) this.releaseDue();
-      if ((this.state() & TIMER_QUEUED) === 0) return;
-      await this.lastQueued;
+  async runDue(step = false) {
+    this.stepping = step;
+    try {
+      while (!this.released) {
+        if (this.hasDue()) this.releaseDue();
+        if ((this.state() & TIMER_QUEUED) === 0) return;
+        await this.lastQueued;
+      }
+    } finally {
+      this.stepping = false;
     }
   }
 
   // Moves every timer due by now into the document's task queue, in order.
   releaseDue() {
     if (this.released) return;
+    // Held timers wait: their release asks for a frame (armClock), and the
+    // frame's advance runs them in the order of their due times.
+    if (this.timersHeld()) return;
     const count = core.status("frame_timers_take_due", this.handle, this.now());
     const view = count === 0 ? null : core.output("frame_timers_take_due");
     const due = Array.from({ length: count }, (_, index) =>
@@ -150,32 +210,44 @@ export class DocumentTimers {
     return id;
   }
 
-  // The task of a timer.
+  // The task of a timer. Its nesting level holds until the task's
+  // microtask checkpoint has run (HTML, "clean up after running a
+  // callback": the checkpoint is part of the timer's task), so a timer that
+  // a promise continuation of the callback sets is nested too, as
+  // `await new Promise((resolve) => setTimeout(resolve, 0))` in a loop.
+  // Returns the task's end, which the task queue runs after that
+  // checkpoint (scripts.js, runTasks).
   run(id, sequence) {
-    if (this.released) return;
+    if (this.released) return null;
     const outerLevel = core.status("frame_timers_run_begin", this.handle, id, sequence);
-    if (outerLevel < 0) return;
-    try {
-      this.callbacks.get(id)();
-    } finally {
-      if (!this.released) {
-        const ending = core.status("frame_timers_run_end", this.handle, id, sequence, outerLevel);
-        if (ending === END_FORGET) this.callbacks.delete(id);
-        if (ending === END_REPEAT) {
-          this.initialized(core.status("frame_timers_repeat", this.handle, id, outerLevel, this.now()), "frame_timers_repeat");
-        }
+    if (outerLevel < 0) return null;
+    const end = () => {
+      if (this.released) return;
+      const ending = core.status("frame_timers_run_end", this.handle, id, sequence, outerLevel);
+      if (ending === END_FORGET) this.callbacks.delete(id);
+      if (ending === END_REPEAT) {
+        this.initialized(core.status("frame_timers_repeat", this.handle, id, outerLevel, this.now()), "frame_timers_repeat");
       }
+    };
+    try {
+      this.callbacks.get(id).run();
+    } catch (error) {
+      end();
+      throw error;
     }
+    return end;
   }
 
   // A released table keeps giving ids; its timers never run.
-  setTimer(callback, timeout, repeat) {
+  // `handler`, the function or the script source that the page gave, is
+  // for pending().
+  setTimer(callback, timeout, repeat, handler = callback) {
     if (this.released) {
       +timeout;
       return this.nextIdAfterRelease++;
     }
     const id = core.status("frame_timers_set", this.handle, +timeout, repeat ? 1 : 0, this.now());
-    this.callbacks.set(id, callback);
+    this.callbacks.set(id, { run: callback, handler });
     return this.initialized(id, "frame_timers_set");
   }
 
@@ -192,7 +264,7 @@ export class DocumentTimers {
   // pending: a host timer for the real clock's earliest due time; for an
   // injected clock, a frame of the driving surface or of the clock itself.
   armClock() {
-    if (this.released) {
+    if (this.released || this.waitsForTimeControl()) {
       this.disarm();
       return;
     }
@@ -232,6 +304,20 @@ export class DocumentTimers {
     }
   }
 
+  // A step of the time control while no surface drives the document: a
+  // frame of the clock at the step's time runs the timers due by then.
+  stepFrame() {
+    if (this.released || this.framingDriver() !== null || !this.hasPending) return;
+    this.disarm();
+    this.frameRequest = this.clock.requestFrame((time) => {
+      this.frameRequest = null;
+      this.clock.hold(time);
+      const running = this.advance(true);
+      this.armClock();
+      return running;
+    });
+  }
+
   disarm() {
     if (this.hostTimer !== null) {
       this.host.clearTimer(this.hostTimer);
@@ -248,6 +334,8 @@ export class DocumentTimers {
     if (this.released) return;
     this.disarm();
     this.released = true;
+    this.timeControl?.removeEventListener("change", this.followTimeControl);
+    this.timeControl?.removeEventListener("step", this.followStep);
     this.nextIdAfterRelease = core.status("frame_timers_release", this.handle);
     this.callbacks.clear();
   }

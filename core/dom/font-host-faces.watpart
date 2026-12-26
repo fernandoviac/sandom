@@ -33,7 +33,7 @@
     (param $bytes i32) (param $byteLength i32) (param $faceIndex i32)
     (param $weightMinimum f64) (param $weightMaximum f64)
     (param $stretchMinimum f64) (param $stretchMaximum f64)
-    (param $slopeMinimum f64) (param $slopeMaximum f64) (param $flags i32) (result i32)
+    (param $slopeMinimum f64) (param $slopeMaximum f64) (param $flags i32) (param $kept i32) (result i32)
     (local $axes i32) (local $index i32)
     (local $weight f64) (local $stretch f64) (local $slope f64) (local $weighted i32)
     (local $registeredWeight i32) (local $registeredWidth f32) (local $registeredSlant f32)
@@ -63,7 +63,7 @@
         (then (local.set $registeredSlant (f32.demote_f64 (f64.neg (local.get $slope))))))))
 
     (local.set $index (call $fontInstanceRegister (local.get $bytes) (local.get $byteLength) (local.get $faceIndex)
-      (local.get $registeredWeight) (local.get $registeredWidth) (local.get $registeredSlant)))
+      (local.get $registeredWeight) (local.get $registeredWidth) (local.get $registeredSlant) (local.get $kept)))
     (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const -1))))
     (if (i32.eqz (call $resourceEngineBind (local.get $scope) (local.get $resource) (local.get $index) (local.get $index)))
       (then (return (i32.const -1))))
@@ -76,26 +76,33 @@
 
   ;; Registers the engine instance of face $faceIndex of $bytes at 'wght'
   ;; $weight, 'wdth' $width and 'slnt' $slant (0: as-is) and sets its
-  ;; decoration metrics. The core copies the bytes; identical bytes and
-  ;; coordinates share one instance. Returns the engine font index, or -1
+  ;; decoration metrics. With $kept, $bytes are the kept bytes of a
+  ;; catalog face, and the engine holds them as its file
+  ;; ($renderer_engine_fontFileHold); otherwise the core copies the bytes.
+  ;; Identical bytes and coordinates share one instance. Returns the engine font index, or -1
   ;; with the error (bytes whose metrics do not read, a full font table).
   (data (i32.const 0x036af6e0) "the engine font table is full: raise FONT_TABLE_MAX_ENTRIES")
   (func $fontInstanceRegister (param $bytes i32) (param $byteLength i32) (param $faceIndex i32)
-    (param $weight i32) (param $width f32) (param $slant f32) (result i32)
+    (param $weight i32) (param $width f32) (param $slant f32) (param $kept i32) (result i32)
     (local $copy i32) (local $metrics i32) (local $status i32) (local $index i32)
-    (local.set $copy (call $allocate (local.get $byteLength)))
-    (memory.copy (local.get $copy) (local.get $bytes) (local.get $byteLength))
+    (if (local.get $kept)
+      (then
+        (call $renderer_engine_fontFileHold (local.get $bytes))
+        (local.set $copy (local.get $bytes)))
+      (else
+        (local.set $copy (call $allocate (local.get $byteLength)))
+        (memory.copy (local.get $copy) (local.get $bytes) (local.get $byteLength))))
     (local.set $metrics (call $allocate (global.get $renderer_engine_fm_result_size)))
     ;; Base and zero-advance groups, as readFontMetrics reads them.
     (local.set $status (call $renderer_engine_font_metrics_read (local.get $copy) (local.get $byteLength)
       (local.get $faceIndex) (i32.const 3) (local.get $metrics)))
     (if (local.get $status)
       (then
-        (call $free (local.get $metrics)) (call $free (local.get $copy))
+        (call $free (local.get $metrics)) (call $renderer_engine_fontFileRelease (local.get $copy))
         (call $hostedFaceMetricsError (local.get $status) (local.get $faceIndex))
         (return (i32.const -1))))
-    ;; The engine consumes the copy: it keeps it, or frees it for an
-    ;; identical registered file.
+    ;; The engine consumes this holder of the bytes: it keeps it, or
+    ;; releases it for an identical registered file.
     (local.set $index (call $renderer_engine_registerFontHashed (local.get $copy) (local.get $byteLength)
       (local.get $faceIndex) (local.get $weight) (local.get $width) (local.get $slant)
       (call $renderer_engine_fontBytesHash (local.get $copy) (local.get $byteLength))))
@@ -132,7 +139,7 @@
     (call $fontInstanceCoordinates (local.get $axes) (local.get $weight) (local.get $width) (local.get $slant) (local.get $flags))
     (local.set $registeredSlant) (local.set $registeredWidth) (local.set $registeredWeight)
     (local.set $index (call $fontInstanceRegister (local.get $bytes) (local.get $byteLength) (local.get $faceIndex)
-      (local.get $registeredWeight) (local.get $registeredWidth) (local.get $registeredSlant)))
+      (local.get $registeredWeight) (local.get $registeredWidth) (local.get $registeredSlant) (i32.const 0)))
     (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const -1))))
     (call $fontInstanceWriteReport (local.get $index) (local.get $registeredWeight) (local.get $registeredWidth) (local.get $registeredSlant) (local.get $axes))
     (local.get $index))
@@ -196,4 +203,4 @@
     (call $fontFaceSourceRegister (local.get $catalog) (local.get $scope) (local.get $faceID) (local.get $resource)
       (local.get $bytes) (local.get $byteLength) (local.get $faceIndex)
       (local.get $weight) (local.get $weight) (local.get $stretch) (local.get $stretch)
-      (local.get $slope) (local.get $slope) (i32.const 0)))
+      (local.get $slope) (local.get $slope) (i32.const 0) (i32.const 0)))

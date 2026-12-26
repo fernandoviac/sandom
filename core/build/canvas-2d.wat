@@ -113,51 +113,57 @@
 
   (memory (export "memory") 1)
 
-  (global $OUTPUT i32 (i32.const 0x0000))
-  (global $INPUT i32 (i32.const 0x0400))
-  (global $INPUT_CAPACITY i32 (i32.const 0x0F80))
-  (global $CURRENT i32 (i32.const 0x1380))
-  (global $STATE_SIZE i32 (i32.const 1552))
-  (global $PATHS i32 (i32.const 0x19A0))
-  (global $ARRAYS i32 (i32.const 0x1B80))
-  (global $KEYWORDS i32 (i32.const 0x1E00))
-  (global $HEAP_START i32 (i32.const 0x2000))
-  (global $COMMAND_SIZE i32 (i32.const 128))
+  (global $OUTPUT i32 (i32.const 0x0000)) (; host ;)
+  (global $INPUT i32 (i32.const 0x0400)) (; host ;)
+  (global $INPUT_CAPACITY i32 (i32.const 0x0F80)) (; host ;)
+  (global $CURRENT i32 (i32.const 0x1380)) (; host ;)
+  (global $STATE_SIZE i32 (i32.const 1552)) (; host ;)
+  (global $PATHS i32 (i32.const 0x19A0)) (; host ;)
+  (global $ARRAYS i32 (i32.const 0x1B80)) (; host ;)
+  (global $KEYWORDS i32 (i32.const 0x1E00)) (; host ;)
+  (global $HEAP_START i32 (i32.const 0x2000)) (; host ;)
+  (global $COMMAND_SIZE i32 (i32.const 128)) (; host ;)
+  ;; The version of the records that leave this core: the command record
+  ;; and its kinds, the geometry vertices, the clip entries, the masks and
+  ;; the paint blocks. A Glint command list carries it (sandom-glint
+  ;; docs/resources.md, "Command records"). A change of one of these
+  ;; records takes the next version.
+  (global $RECORD_VERSION i32 (i32.const 1)) (; host ;)
   ;; Every command begins with its kind (u32).
-  (global $COMMAND_KIND i32 (i32.const 0))
+  (global $COMMAND_KIND i32 (i32.const 0)) (; host ;)
   (global $TEXT_CAPACITY i32 (i32.const 256))
-  (global $DASH_CAPACITY i32 (i32.const 64))
+  (global $DASH_CAPACITY i32 (i32.const 64)) (; host ;)
   ;; The results of the exports that change the state or record a draw:
   ;; RESULT_DONE (the state changed, or the draw recorded), 0 (nothing
   ;; changed or drew), RESULT_FULL (memory growth refused) and
   ;; RESULT_UNSUPPORTED (a value beyond a fixed capacity).
-  (global $RESULT_DONE i32 (i32.const 1))
-  (global $RESULT_FULL i32 (i32.const -1))
-  (global $RESULT_UNSUPPORTED i32 (i32.const -2))
+  (global $RESULT_DONE i32 (i32.const 1)) (; host ;)
+  (global $RESULT_FULL i32 (i32.const -1)) (; host ;)
+  (global $RESULT_UNSUPPORTED i32 (i32.const -2)) (; host ;)
   ;; The style slots of set_style, paint_handle and style_text.
-  (global $STYLE_FILL i32 (i32.const 0))
-  (global $STYLE_STROKE i32 (i32.const 1))
-  (global $STYLE_SHADOW i32 (i32.const 2))
+  (global $STYLE_FILL i32 (i32.const 0)) (; host ;)
+  (global $STYLE_STROKE i32 (i32.const 1)) (; host ;)
+  (global $STYLE_SHADOW i32 (i32.const 2)) (; host ;)
 
   ;; Array headers: base (i32), capacity (elements), count (elements).
-  (global $GEOMETRY i32 (i32.const 0x1B80))        ;; vec2 f32, this flush
-  (global $CLIP_ENTRIES i32 (i32.const 0x1B90))    ;; 32 bytes, this flush
+  (global $GEOMETRY i32 (i32.const 0x1B80)) (; host ;)        ;; vec2 f32, this flush
+  (global $CLIP_ENTRIES i32 (i32.const 0x1B90)) (; host ;)    ;; 32 bytes, this flush
   (global $MASKS i32 (i32.const 0x1BA0))           ;; 32 bytes, kept
   (global $MASK_GEOMETRY i32 (i32.const 0x1BB0))   ;; vec2 f32, kept
   ;; The element sizes of the arrays a host copies: a geometry vertex
   ;; (vec2 f32) and a paint vec4 (f32); the current transform holds six
   ;; f64 (a, b, c, d, e, f).
-  (global $GEOMETRY_VERTEX_SIZE i32 (i32.const 8))
-  (global $PAINT_VECTOR_SIZE i32 (i32.const 16))
-  (global $CURRENT_TRANSFORM_COUNT i32 (i32.const 6))
+  (global $GEOMETRY_VERTEX_SIZE i32 (i32.const 8)) (; host ;)
+  (global $PAINT_VECTOR_SIZE i32 (i32.const 16)) (; host ;)
+  (global $CURRENT_TRANSFORM_COUNT i32 (i32.const 6)) (; host ;)
   ;; 0x1BC0 and 0x1BD0 belong to canvas-2d-text.watpart; GRADIENT (0x1C70)
   ;; to canvas-2d-gradient.watpart.
   ;; MEASURE_SEGMENTS (0x1BE0), MEASURE_POINTS (0x1BF0) and DASH_SOURCE
   ;; (0x1C40) belong to canvas-2d-dash.watpart; PAINTS (0x1C20) and
   ;; PAINT_STAGE (0x1C50) to canvas-2d-paint.watpart; SHADOW_PATH (0x1C60)
   ;; to canvas-2d-shadow.watpart.
-  (global $IMPORT i32 (i32.const 0x1C00))          ;; bytes
-  (global $MARKS i32 (i32.const 0x1C10))           ;; i32
+  (global $IMPORT i32 (i32.const 0x1C00)) (; host ;)          ;; bytes
+  (global $MARKS i32 (i32.const 0x1C10)) (; host ;)           ;; i32
   (global $CHOP_POINTS i32 (i32.const 0x1C30))     ;; f32 x, y
 
   (global $opaque (mut i32) (i32.const 0))
@@ -1057,8 +1063,8 @@
   ;; An export of the bitmap ($width x $height): EXPORT_TAINTED when the
   ;; bitmap is not origin-clean (SecurityError; unless $ignoreTaint, as for
   ;; transferToImageBitmap), EXPORT_EMPTY for a zero size, else RESULT_DONE.
-  (global $EXPORT_TAINTED i32 (i32.const -30))
-  (global $EXPORT_EMPTY i32 (i32.const -31))
+  (global $EXPORT_TAINTED i32 (i32.const -30)) (; host ;)
+  (global $EXPORT_EMPTY i32 (i32.const -31)) (; host ;)
   (func (export "export_check") (param $width i32) (param $height i32) (param $ignoreTaint i32) (result i32)
     (if (i32.and (i32.eqz (local.get $ignoreTaint)) (i32.eqz (global.get $originClean)))
       (then (return (global.get $EXPORT_TAINTED))))
@@ -1068,28 +1074,28 @@
   ;; ------------------------------------------------------------ ImageData
 
   ;; The failures of an ImageData shape and of a getImageData region.
-  (global $IMAGE_DATA_NO_ELEMENTS i32 (i32.const -10))
-  (global $IMAGE_DATA_LENGTH_NOT_MULTIPLE_OF_FOUR i32 (i32.const -11))
-  (global $IMAGE_DATA_WIDTH_ZERO i32 (i32.const -12))
-  (global $IMAGE_DATA_HEIGHT_ZERO i32 (i32.const -13))
-  (global $IMAGE_DATA_LENGTH_NOT_MULTIPLE_OF_ROW i32 (i32.const -14))
-  (global $IMAGE_DATA_HEIGHT_MISMATCH i32 (i32.const -15))
-  (global $IMAGE_DATA_TOO_LARGE i32 (i32.const -16))
-  (global $IMAGE_DATA_FORMAT_MISMATCH i32 (i32.const -17))
-  (global $IMAGE_DATA_TAINTED i32 (i32.const -18))
+  (global $IMAGE_DATA_NO_ELEMENTS i32 (i32.const -10)) (; host ;)
+  (global $IMAGE_DATA_LENGTH_NOT_MULTIPLE_OF_FOUR i32 (i32.const -11)) (; host ;)
+  (global $IMAGE_DATA_WIDTH_ZERO i32 (i32.const -12)) (; host ;)
+  (global $IMAGE_DATA_HEIGHT_ZERO i32 (i32.const -13)) (; host ;)
+  (global $IMAGE_DATA_LENGTH_NOT_MULTIPLE_OF_ROW i32 (i32.const -14)) (; host ;)
+  (global $IMAGE_DATA_HEIGHT_MISMATCH i32 (i32.const -15)) (; host ;)
+  (global $IMAGE_DATA_TOO_LARGE i32 (i32.const -16)) (; host ;)
+  (global $IMAGE_DATA_FORMAT_MISMATCH i32 (i32.const -17)) (; host ;)
+  (global $IMAGE_DATA_TAINTED i32 (i32.const -18)) (; host ;)
   ;; The forms of image_data_shape: new ImageData(data, sw[, sh]), new
   ;; ImageData(sw, sh), and createImageData(sw, sh), which takes the
   ;; absolute values.
-  (global $IMAGE_DATA_FORM_DATA i32 (i32.const 1))
-  (global $IMAGE_DATA_FORM_SIZE i32 (i32.const 2))
-  (global $IMAGE_DATA_FORM_CREATE i32 (i32.const 3))
+  (global $IMAGE_DATA_FORM_DATA i32 (i32.const 1)) (; host ;)
+  (global $IMAGE_DATA_FORM_SIZE i32 (i32.const 2)) (; host ;)
+  (global $IMAGE_DATA_FORM_CREATE i32 (i32.const 3)) (; host ;)
   ;; The ImageData pixel formats and the typed arrays that hold them.
-  (global $IMAGE_DATA_RGBA_UNORM8 i32 (i32.const 0))
-  (global $IMAGE_DATA_RGBA_FLOAT16 i32 (i32.const 1))
+  (global $IMAGE_DATA_RGBA_UNORM8 i32 (i32.const 0)) (; host ;)
+  (global $IMAGE_DATA_RGBA_FLOAT16 i32 (i32.const 1)) (; host ;)
   ;; The shape at OUTPUT: width, height and the element count (f64).
-  (global $IMAGE_DATA_SHAPE_WIDTH i32 (i32.const 0))
-  (global $IMAGE_DATA_SHAPE_HEIGHT i32 (i32.const 8))
-  (global $IMAGE_DATA_SHAPE_LENGTH i32 (i32.const 16))
+  (global $IMAGE_DATA_SHAPE_WIDTH i32 (i32.const 0)) (; host ;)
+  (global $IMAGE_DATA_SHAPE_HEIGHT i32 (i32.const 8)) (; host ;)
+  (global $IMAGE_DATA_SHAPE_LENGTH i32 (i32.const 16)) (; host ;)
 
   ;; The shape of an ImageData (HTML "ImageData" constructor steps and
   ;; "initialize an ImageData", Blink's messages): in $form, $width and
@@ -1129,9 +1135,9 @@
   ;; The getImageData region at OUTPUT (i32): the requested width and
   ;; height, the source x, y, the clipped width, height, and the
   ;; destination x, y.
-  (global $IMAGE_DATA_REGION_WIDTH i32 (i32.const 0))
-  (global $IMAGE_DATA_REGION_HEIGHT i32 (i32.const 4))
-  (global $IMAGE_DATA_REGION_SIZE i32 (i32.const 32))
+  (global $IMAGE_DATA_REGION_WIDTH i32 (i32.const 0)) (; host ;)
+  (global $IMAGE_DATA_REGION_HEIGHT i32 (i32.const 4)) (; host ;)
+  (global $IMAGE_DATA_REGION_SIZE i32 (i32.const 32)) (; host ;)
 
   ;; getImageData ignores transform and clip. A zero width or height fails
   ;; (IndexSizeError). Writes the region (IMAGE_DATA_REGION_*) and returns
@@ -1172,10 +1178,10 @@
 
   ;; The putImageData region at OUTPUT (i32): the source x, y, width and
   ;; height, then the destination x and y.
-  (global $PUT_IMAGE_DATA_SOURCE_X i32 (i32.const 0))
-  (global $PUT_IMAGE_DATA_SOURCE_Y i32 (i32.const 4))
-  (global $PUT_IMAGE_DATA_WIDTH i32 (i32.const 8))
-  (global $PUT_IMAGE_DATA_HEIGHT i32 (i32.const 12))
+  (global $PUT_IMAGE_DATA_SOURCE_X i32 (i32.const 0)) (; host ;)
+  (global $PUT_IMAGE_DATA_SOURCE_Y i32 (i32.const 4)) (; host ;)
+  (global $PUT_IMAGE_DATA_WIDTH i32 (i32.const 8)) (; host ;)
+  (global $PUT_IMAGE_DATA_HEIGHT i32 (i32.const 12)) (; host ;)
 
   ;; putImageData region (HTML "putImageData" steps 3 to 7), clipped to the
   ;; bitmap; without a dirty rectangle ($hasDirty 0), the whole image.
@@ -1289,7 +1295,7 @@
   ;; to that kind.
 
   (global $PAINTS i32 (i32.const 0x1C20))
-  (global $PAINT_STAGE i32 (i32.const 0x1C50))
+  (global $PAINT_STAGE i32 (i32.const 0x1C50)) (; host ;)
 
   ;; The style of the open draw: 0 fill, 1 stroke, 2 image, 3 no paint and
   ;; no composite operation (clearRect, layer records).
@@ -1457,7 +1463,7 @@
   ;; WebKit's canvas takes it: the getter gives it back, and the draws
   ;; read lighter ($compositeOp). "plus-darker" (index 28) is WebKit's
   ;; plus-darker, its own operation (canvas-raster.wgsl OP_PLUS_DARKER).
-  (global $COMPOSITE_NAMES i32 (i32.const 0x1E00))   ;; KEYWORDS (canvas-2d-core.watpart)
+  (global $COMPOSITE_NAMES i32 (i32.const 0x1E00)) (; host ;)   ;; KEYWORDS (canvas-2d-core.watpart)
   (global $COMPOSITE_COUNT i32 (i32.const 29))
   (global $COMPOSITE_PLUS_LIGHTER i32 (i32.const 27))
   (data (i32.const 0x1E00)
@@ -1545,7 +1551,7 @@
   ;; NaN); the long member wins, then the short one, then the identity's
   ;; value. Writes a, b, c, d, e, f (f64) at OUTPUT and returns RESULT_DONE,
   ;; or MATRIX_INIT_MISMATCH (TypeError).
-  (global $MATRIX_INIT_MISMATCH i32 (i32.const -7))
+  (global $MATRIX_INIT_MISMATCH i32 (i32.const -7)) (; host ;)
   (func $matrixInitPair (param $present i32) (param $index i32) (param $short f64) (param $long f64) (param $default f64)
     (result i32)
     (local $hasShort i32) (local $hasLong i32) (local $value f64)
@@ -1585,9 +1591,9 @@
   ;; invertible: it paints transparent black, as in Chrome (measured
   ;; 2026-10-12, also under globalCompositeOperation "copy").
   (global $PATTERN_PAINT_KIND i32 (i32.const 4))
-  (global $PATTERN_REPEAT_X i32 (i32.const 1))
-  (global $PATTERN_REPEAT_Y i32 (i32.const 2))
-  (global $PATTERN_EMPTY i32 (i32.const 4))
+  (global $PATTERN_REPEAT_X i32 (i32.const 1)) (; host ;)
+  (global $PATTERN_REPEAT_Y i32 (i32.const 2)) (; host ;)
+  (global $PATTERN_EMPTY i32 (i32.const 4)) (; host ;)
   ;; The words of a pattern's definition: kind, tile modes, source index,
   ;; source color space conversion (source_conversion); width,
   ;; height, 1 / width, 1 / height (float); the inverse of the pattern
@@ -1736,10 +1742,10 @@
   ;; (padded to 4, 8 or a multiple of 4 by repeating the last), then the
   ;; colors in the interpolation space.
 
-  (global $GRADIENT i32 (i32.const 0x1C70))
-  (global $GRADIENT_LINEAR i32 (i32.const 1))
-  (global $GRADIENT_CONICAL i32 (i32.const 2))
-  (global $GRADIENT_SWEEP i32 (i32.const 3))
+  (global $GRADIENT i32 (i32.const 0x1C70)) (; host ;)
+  (global $GRADIENT_LINEAR i32 (i32.const 1)) (; host ;)
+  (global $GRADIENT_CONICAL i32 (i32.const 2)) (; host ;)
+  (global $GRADIENT_SWEEP i32 (i32.const 3)) (; host ;)
   (global $GM_TRANSLATE i32 (i32.const 1))
   (global $GM_SCALE i32 (i32.const 2))
   (global $GM_AFFINE i32 (i32.const 4))
@@ -1751,12 +1757,12 @@
   ;; A stop record the facade writes: the offset (f64), 1 for a legacy sRGB
   ;; color (i32), then the color, the OKLab stop and the OKLab padding as
   ;; four f32 each.
-  (global $GRADIENT_STOP_SIZE i32 (i32.const 64))
-  (global $GRADIENT_STOP_OFFSET i32 (i32.const 0))
-  (global $GRADIENT_STOP_LEGACY i32 (i32.const 8))
-  (global $GRADIENT_STOP_COLOR i32 (i32.const 16))
-  (global $GRADIENT_STOP_OKLAB i32 (i32.const 32))
-  (global $GRADIENT_STOP_OKLAB_PADDING i32 (i32.const 48))
+  (global $GRADIENT_STOP_SIZE i32 (i32.const 64)) (; host ;)
+  (global $GRADIENT_STOP_OFFSET i32 (i32.const 0)) (; host ;)
+  (global $GRADIENT_STOP_LEGACY i32 (i32.const 8)) (; host ;)
+  (global $GRADIENT_STOP_COLOR i32 (i32.const 16)) (; host ;)
+  (global $GRADIENT_STOP_OKLAB i32 (i32.const 32)) (; host ;)
+  (global $GRADIENT_STOP_OKLAB_PADDING i32 (i32.const 48)) (; host ;)
   ;; The computation: the stop records, the Blink and Skia stop lists (40
   ;; bytes each: the position f64, the color as 4 f64), the words.
   (global $gStops (mut i32) (i32.const 0))
@@ -2396,7 +2402,7 @@
   ;; The radius of createRadialGradient(x0, y0, $r0, x1, y1, $r1) that is
   ;; negative (IndexSizeError), checked in order: GRADIENT_NEGATIVE_R0,
   ;; GRADIENT_NEGATIVE_R1, or 0.
-  (global $GRADIENT_NEGATIVE_R0 i32 (i32.const 1))
+  (global $GRADIENT_NEGATIVE_R0 i32 (i32.const 1)) (; host ;)
   (global $GRADIENT_NEGATIVE_R1 i32 (i32.const 2))
   (func (export "gradient_negative_radius") (param $r0 f64) (param $r1 f64) (result i32)
     (if (f64.lt (local.get $r0) (f64.const 0)) (then (return (global.get $GRADIENT_NEGATIVE_R0))))
@@ -2475,8 +2481,8 @@
 
   ;; The draw a staged filter block applies to: the draw itself or its
   ;; shadow.
-  (global $FILTER_BLOCK_DRAW i32 (i32.const 0))
-  (global $FILTER_BLOCK_SHADOW i32 (i32.const 1))
+  (global $FILTER_BLOCK_DRAW i32 (i32.const 0)) (; host ;)
+  (global $FILTER_BLOCK_SHADOW i32 (i32.const 1)) (; host ;)
   ;; Room in PAINTS for the $count words of a filter block, padded to a
   ;; vec4. Returns the address the facade writes the words to and stores
   ;; 1 + the block's first vec4 in $drawFilter ($which FILTER_BLOCK_DRAW)
@@ -2512,13 +2518,13 @@
   ;; the shadow's offset x, offset y and standard deviation (half the blur)
   ;; in single precision (f64) and its color (i32, 8-bit, red in the low
   ;; byte), at the FILTER_SHADOW_* offsets.
-  (global $FILTER_STAGE_FILTER i32 (i32.const 1))
-  (global $FILTER_STAGE_SHADOW i32 (i32.const 2))
-  (global $FILTER_SHADOW_OFFSET_X i32 (i32.const 0))
-  (global $FILTER_SHADOW_OFFSET_Y i32 (i32.const 8))
-  (global $FILTER_SHADOW_DEVIATION i32 (i32.const 16))
-  (global $FILTER_SHADOW_COLOR i32 (i32.const 24))
-  (global $FILTER_SHADOW_SIZE i32 (i32.const 28))
+  (global $FILTER_STAGE_FILTER i32 (i32.const 1)) (; host ;)
+  (global $FILTER_STAGE_SHADOW i32 (i32.const 2)) (; host ;)
+  (global $FILTER_SHADOW_OFFSET_X i32 (i32.const 0)) (; host ;)
+  (global $FILTER_SHADOW_OFFSET_Y i32 (i32.const 8)) (; host ;)
+  (global $FILTER_SHADOW_DEVIATION i32 (i32.const 16)) (; host ;)
+  (global $FILTER_SHADOW_COLOR i32 (i32.const 24)) (; host ;)
+  (global $FILTER_SHADOW_SIZE i32 (i32.const 28)) (; host ;)
   (func (export "filter_stage_plan") (param $patternPaint i32) (result i32)
     (local $plan i32)
     (if (i32.gt_s (i32.load offset=1452 (global.get $CURRENT)) (i32.const 0))
@@ -2651,6 +2657,46 @@
     (call $compositeBounds (local.get $x) (local.get $y) (local.get $width) (local.get $height) (call $strokeOutset))
     (call $drawClose (call $strokeRect (local.get $x) (local.get $y) (local.get $width) (local.get $height))))
 
+  ;; Whether a draw of ($x, $y, $width, $height) through the current
+  ;; transform replaces every pixel of the $bitmapWidth x $bitmapHeight
+  ;; bitmap: the commands before it then draw nothing that shows, and a
+  ;; host that keeps its command list drops them (canvas-2d.md, "Recorded
+  ;; command lists"). The transform is axis-aligned and the rectangle
+  ;; covers the bitmap; no clip is set. $fill 0 asks for clear_rect; $fill
+  ;; 1 for fill_rect, which also needs an opaque color fill style without
+  ;; a paint, globalAlpha 1, source-over, no shadow and no filter.
+  (func (export "covers_bitmap") (param $x f64) (param $y f64) (param $width f64) (param $height f64)
+    (param $bitmapWidth f64) (param $bitmapHeight f64) (param $fill i32) (result i32)
+    (local $a f64) (local $d f64) (local $left f64) (local $top f64) (local $right f64) (local $bottom f64)
+    (if (i32.or (f64.ne (f64.load offset=8 (global.get $CURRENT)) (f64.const 0))
+          (f64.ne (f64.load offset=16 (global.get $CURRENT)) (f64.const 0)))
+      (then (return (i32.const 0))))
+    (if (i32.or (i32.load offset=884 (global.get $CURRENT))
+          (i32.or (i32.or (f64.ne (f64.load offset=888 (global.get $CURRENT)) (f64.const -inf))
+              (f64.ne (f64.load offset=896 (global.get $CURRENT)) (f64.const -inf)))
+            (i32.or (f64.ne (f64.load offset=904 (global.get $CURRENT)) (f64.const inf))
+              (f64.ne (f64.load offset=912 (global.get $CURRENT)) (f64.const inf)))))
+      (then (return (i32.const 0))))
+    (if (local.get $fill)
+      (then
+        (if (i32.or (i32.or (i32.load offset=1432 (global.get $CURRENT))
+              (i32.ne (i32.shr_u (i32.load offset=64 (global.get $CURRENT)) (i32.const 24)) (i32.const 255)))
+            (i32.or (i32.or (f64.ne (f64.load offset=48 (global.get $CURRENT)) (f64.const 1))
+                (i32.load offset=1440 (global.get $CURRENT)))
+              (i32.or (call $shadowDrawn (i32.const 0)) (i32.gt_s (i32.load offset=1452 (global.get $CURRENT)) (i32.const 0)))))
+          (then (return (i32.const 0))))))
+    (local.set $a (f64.load offset=0 (global.get $CURRENT)))
+    (local.set $d (f64.load offset=24 (global.get $CURRENT)))
+    (local.set $left (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.load offset=32 (global.get $CURRENT))))
+    (local.set $right (f64.add (f64.mul (local.get $a) (f64.add (local.get $x) (local.get $width))) (f64.load offset=32 (global.get $CURRENT))))
+    (local.set $top (f64.add (f64.mul (local.get $d) (local.get $y)) (f64.load offset=40 (global.get $CURRENT))))
+    (local.set $bottom (f64.add (f64.mul (local.get $d) (f64.add (local.get $y) (local.get $height))) (f64.load offset=40 (global.get $CURRENT))))
+    (i32.and
+      (i32.and (f64.le (f64.min (local.get $left) (local.get $right)) (f64.const 0))
+        (f64.le (f64.min (local.get $top) (local.get $bottom)) (f64.const 0)))
+      (i32.and (f64.ge (f64.max (local.get $left) (local.get $right)) (local.get $bitmapWidth))
+        (f64.ge (f64.max (local.get $top) (local.get $bottom)) (local.get $bitmapHeight)))))
+
   (func (export "clear_rect") (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
     (if (i32.lt_s (call $drawOpen (i32.const 3)) (i32.const 0)) (then (return (i32.const -1))))
     (call $drawClose (call $clearRect (local.get $x) (local.get $y) (local.get $width) (local.get $height))))
@@ -2690,9 +2736,9 @@
 
   ;; The drawImage() overloads: (image, dx, dy), (image, dx, dy, dw, dh)
   ;; and (image, sx, sy, sw, sh, dx, dy, dw, dh).
-  (global $DRAW_IMAGE_AT i32 (i32.const 3))
-  (global $DRAW_IMAGE_SCALED i32 (i32.const 5))
-  (global $DRAW_IMAGE_CROPPED i32 (i32.const 9))
+  (global $DRAW_IMAGE_AT i32 (i32.const 3)) (; host ;)
+  (global $DRAW_IMAGE_SCALED i32 (i32.const 5)) (; host ;)
+  (global $DRAW_IMAGE_CROPPED i32 (i32.const 9)) (; host ;)
 
   ;; drawImage(): $form is the overload and $a1 to $a8 its numbers in
   ;; order; the source rectangle is the whole image and the destination
@@ -2749,25 +2795,25 @@
   ;; source's size, the bitmap's crop and size, and the recording of a
   ;; bitmap that is not its source's image as it is.
 
-  (global $BITMAP_CROP_WIDTH_ZERO i32 (i32.const -20))
-  (global $BITMAP_CROP_HEIGHT_ZERO i32 (i32.const -21))
-  (global $BITMAP_RESIZE_ZERO i32 (i32.const -22))
-  (global $BITMAP_SOURCE_WIDTH_ZERO i32 (i32.const -23))
-  (global $BITMAP_SOURCE_HEIGHT_ZERO i32 (i32.const -24))
-  (global $BITMAP_NO_NATURAL_SIZE i32 (i32.const -25))
+  (global $BITMAP_CROP_WIDTH_ZERO i32 (i32.const -20)) (; host ;)
+  (global $BITMAP_CROP_HEIGHT_ZERO i32 (i32.const -21)) (; host ;)
+  (global $BITMAP_RESIZE_ZERO i32 (i32.const -22)) (; host ;)
+  (global $BITMAP_SOURCE_WIDTH_ZERO i32 (i32.const -23)) (; host ;)
+  (global $BITMAP_SOURCE_HEIGHT_ZERO i32 (i32.const -24)) (; host ;)
+  (global $BITMAP_NO_NATURAL_SIZE i32 (i32.const -25)) (; host ;)
   ;; The bitmap takes its source's image whole, or a recording of it.
-  (global $BITMAP_WHOLE i32 (i32.const 1))
-  (global $BITMAP_DERIVED i32 (i32.const 2))
+  (global $BITMAP_WHOLE i32 (i32.const 1)) (; host ;)
+  (global $BITMAP_DERIVED i32 (i32.const 2)) (; host ;)
   ;; The geometry at OUTPUT (f64): the crop x, y, width, height, then the
   ;; bitmap's width and height.
-  (global $BITMAP_CROP_X i32 (i32.const 0))
-  (global $BITMAP_CROP_Y i32 (i32.const 8))
-  (global $BITMAP_CROP_WIDTH i32 (i32.const 16))
-  (global $BITMAP_CROP_HEIGHT i32 (i32.const 24))
-  (global $BITMAP_WIDTH i32 (i32.const 32))
-  (global $BITMAP_HEIGHT i32 (i32.const 40))
+  (global $BITMAP_CROP_X i32 (i32.const 0)) (; host ;)
+  (global $BITMAP_CROP_Y i32 (i32.const 8)) (; host ;)
+  (global $BITMAP_CROP_WIDTH i32 (i32.const 16)) (; host ;)
+  (global $BITMAP_CROP_HEIGHT i32 (i32.const 24)) (; host ;)
+  (global $BITMAP_WIDTH i32 (i32.const 32)) (; host ;)
+  (global $BITMAP_HEIGHT i32 (i32.const 40)) (; host ;)
   ;; The ResizeQuality values in their enumeration order.
-  (global $BITMAP_RESIZE_PIXELATED i32 (i32.const 0))
+  (global $BITMAP_RESIZE_PIXELATED i32 (i32.const 0)) (; host ;)
 
   ;; The crop rect ($hasCrop, its width $cropWidth and height $cropHeight)
   ;; and the resize sizes ($hasResizeWidth, $hasResizeHeight) before the
@@ -3719,12 +3765,12 @@
   ;; x = 2.5). The reset is an analytic instance of kind 16, drawn as the
   ;; analytic clear is, with the destination-over blend.
 
-  (global $OP_SOURCE_IN i32 (i32.const 1))
-  (global $OP_SOURCE_OUT i32 (i32.const 2))
-  (global $OP_DESTINATION_IN i32 (i32.const 5))
-  (global $OP_DESTINATION_ATOP i32 (i32.const 7))
-  (global $OP_COPY i32 (i32.const 9))
-  (global $OP_CLEAR i32 (i32.const 26))
+  (global $OP_SOURCE_IN i32 (i32.const 1)) (; host ;)
+  (global $OP_SOURCE_OUT i32 (i32.const 2)) (; host ;)
+  (global $OP_DESTINATION_IN i32 (i32.const 5)) (; host ;)
+  (global $OP_DESTINATION_ATOP i32 (i32.const 7)) (; host ;)
+  (global $OP_COPY i32 (i32.const 9)) (; host ;)
+  (global $OP_CLEAR i32 (i32.const 26)) (; host ;)
   ;; The extent of a clip side that the clip leaves open.
   (global $OPEN_CLIP f64 (f64.const 1e6))
 
@@ -3971,10 +4017,10 @@
   (global $PATH_HEADER_SIZE i32 (i32.const 160))
   ;; The current path's slot (a Path2D builder's own path) and the slot of
   ;; an imported Path2D.
-  (global $PATH_SLOT_CURRENT i32 (i32.const 0))
-  (global $PATH_SLOT_PATH2D i32 (i32.const 1))
+  (global $PATH_SLOT_CURRENT i32 (i32.const 0)) (; host ;)
+  (global $PATH_SLOT_PATH2D i32 (i32.const 1)) (; host ;)
   ;; The bytes of one stream item (an f64).
-  (global $PATH_DATA_SIZE i32 (i32.const 8))
+  (global $PATH_DATA_SIZE i32 (i32.const 8)) (; host ;)
   (global $NEARLY_ZERO f64 (f64.const 0.000244140625))
   (global $ROOT2_OVER_2 f64 (f64.const 0.7071067690849304))
   (global $PI f64 (f64.const 3.141592653589793))
@@ -4582,9 +4628,9 @@
   ;; roundRect), with the radius in single precision (f64) at OUTPUT, and
   ;; of a roundRect radii list of a length outside 1 to 4.
   (global $PATH_NEGATIVE_RADIUS i32 (i32.const -3))
-  (global $PATH_NEGATIVE_RADIUS_X i32 (i32.const -4))
-  (global $PATH_NEGATIVE_RADIUS_Y i32 (i32.const -5))
-  (global $PATH_RADII_COUNT i32 (i32.const -6))
+  (global $PATH_NEGATIVE_RADIUS_X i32 (i32.const -4)) (; host ;)
+  (global $PATH_NEGATIVE_RADIUS_Y i32 (i32.const -5)) (; host ;)
+  (global $PATH_RADII_COUNT i32 (i32.const -6)) (; host ;)
 
   (func $negativeRadius (param $code i32) (param $radius f64) (result i32)
     (f64.store (global.get $OUTPUT) (call $single (local.get $radius)))
@@ -5859,7 +5905,7 @@
   (global $strokeHalf (mut f64) (f64.const 0.5))
   (global $strokeCap (mut i32) (i32.const 0))
   (global $strokeJoin (mut i32) (i32.const 0))
-  (global $PATCH_VEC2S i32 (i32.const 8))
+  (global $PATCH_VEC2S i32 (i32.const 8)) (; host ;)
   (global $MAX_PARAMETRIC_SEGMENTS_P4 f32 (f32.const 1048576))       ;; 32^4
   (global $MAX_SEGMENTS_PER_CURVE_P4 f32 (f32.const 1099511627776))  ;; 1024^4
   (global $patchFailed (mut i32) (i32.const 0))
@@ -8486,8 +8532,8 @@
   ;; (u32), fill rule (u32), first vertex and vertex count in
   ;; MASK_GEOMETRY (u32), device bounds left, top, right, bottom (f32).
 
-  (global $CLIP_ENTRY_SIZE i32 (i32.const 32))
-  (global $MASK_SIZE i32 (i32.const 32))
+  (global $CLIP_ENTRY_SIZE i32 (i32.const 32)) (; host ;)
+  (global $MASK_SIZE i32 (i32.const 32)) (; host ;)
   (global $ATLAS_LIMIT f64 (f64.const 32))
   (global $rectLeft (mut f64) (f64.const 0)) (global $rectTop (mut f64) (f64.const 0))
   (global $rectRight (mut f64) (f64.const 0)) (global $rectBottom (mut f64) (f64.const 0))
@@ -9736,7 +9782,7 @@
   ;; offset 92) or a pattern (word 3): the shader samples the source in its
   ;; own color space and converts the sample, as Skia filters an image
   ;; before its color space transform.
-  (global $SOURCE_CONVERSION_NONE i32 (i32.const 0))
+  (global $SOURCE_CONVERSION_NONE i32 (i32.const 0)) (; host ;)
   (global $SOURCE_CONVERSION_SRGB_TO_DISPLAY_P3 i32 (i32.const 1))
   (global $SOURCE_CONVERSION_DISPLAY_P3_TO_SRGB i32 (i32.const 2))
   (global $imageConversion (mut i32) (i32.const 0))
@@ -9948,41 +9994,41 @@
 ;; beyond its fixed capacity.
 
   (global $TEXT_STATES i32 (i32.const 0x1BC0))
-  (global $TEXT_STATE_SIZE i32 (i32.const 2496))
+  (global $TEXT_STATE_SIZE i32 (i32.const 2496)) (; host ;)
   (global $SPACING_TEXT_CAPACITY i32 (i32.const 32))
   (global $LANG_CAPACITY i32 (i32.const 256))
   (global $FONT_TEXT_CAPACITY i32 (i32.const 1024))
   ;; The fields above by name (TEXT_STATE_*), for the host reader.
-  (global $TEXT_STATE_FONT_LENGTH i32 (i32.const 0))
-  (global $TEXT_STATE_FAMILY_OFFSET i32 (i32.const 4))
-  (global $TEXT_STATE_FONT_SIZE i32 (i32.const 8))
-  (global $TEXT_STATE_FONT_WEIGHT i32 (i32.const 16))
-  (global $TEXT_STATE_FONT_SLOPE i32 (i32.const 24))
-  (global $TEXT_STATE_FONT_STYLE i32 (i32.const 32))
-  (global $TEXT_STATE_AUTHORED_LENGTH i32 (i32.const 36))
-  (global $TEXT_STATE_TEXT_ALIGN i32 (i32.const 40))
-  (global $TEXT_STATE_TEXT_BASELINE i32 (i32.const 44))
-  (global $TEXT_STATE_DIRECTION i32 (i32.const 48))
+  (global $TEXT_STATE_FONT_LENGTH i32 (i32.const 0)) (; host ;)
+  (global $TEXT_STATE_FAMILY_OFFSET i32 (i32.const 4)) (; host ;)
+  (global $TEXT_STATE_FONT_SIZE i32 (i32.const 8)) (; host ;)
+  (global $TEXT_STATE_FONT_WEIGHT i32 (i32.const 16)) (; host ;)
+  (global $TEXT_STATE_FONT_SLOPE i32 (i32.const 24)) (; host ;)
+  (global $TEXT_STATE_FONT_STYLE i32 (i32.const 32)) (; host ;)
+  (global $TEXT_STATE_AUTHORED_LENGTH i32 (i32.const 36)) (; host ;)
+  (global $TEXT_STATE_TEXT_ALIGN i32 (i32.const 40)) (; host ;)
+  (global $TEXT_STATE_TEXT_BASELINE i32 (i32.const 44)) (; host ;)
+  (global $TEXT_STATE_DIRECTION i32 (i32.const 48)) (; host ;)
   ;; The direction that takes the canvas element's.
   (global $TEXT_DIRECTION_INHERIT i32 (i32.const 2))
-  (global $TEXT_STATE_FONT_KERNING i32 (i32.const 52))
-  (global $TEXT_STATE_FONT_STRETCH i32 (i32.const 56))
-  (global $TEXT_STATE_FONT_VARIANT_CAPS i32 (i32.const 60))
-  (global $TEXT_STATE_TEXT_RENDERING i32 (i32.const 64))
-  (global $TEXT_STATE_LETTER_NUMBER i32 (i32.const 72))
-  (global $TEXT_STATE_LETTER_PX i32 (i32.const 80))
-  (global $TEXT_STATE_WORD_NUMBER i32 (i32.const 88))
-  (global $TEXT_STATE_WORD_PX i32 (i32.const 96))
-  (global $TEXT_STATE_LETTER_UNIT i32 (i32.const 104))
-  (global $TEXT_STATE_WORD_UNIT i32 (i32.const 108))
-  (global $TEXT_STATE_LETTER_TEXT_LENGTH i32 (i32.const 112))
-  (global $TEXT_STATE_WORD_TEXT_LENGTH i32 (i32.const 116))
-  (global $TEXT_STATE_LANG_LENGTH i32 (i32.const 120))
-  (global $TEXT_STATE_LETTER_TEXT i32 (i32.const 128))
-  (global $TEXT_STATE_WORD_TEXT i32 (i32.const 160))
-  (global $TEXT_STATE_LANG i32 (i32.const 192))
-  (global $TEXT_STATE_FONT i32 (i32.const 448))
-  (global $TEXT_STATE_AUTHORED i32 (i32.const 1472))
+  (global $TEXT_STATE_FONT_KERNING i32 (i32.const 52)) (; host ;)
+  (global $TEXT_STATE_FONT_STRETCH i32 (i32.const 56)) (; host ;)
+  (global $TEXT_STATE_FONT_VARIANT_CAPS i32 (i32.const 60)) (; host ;)
+  (global $TEXT_STATE_TEXT_RENDERING i32 (i32.const 64)) (; host ;)
+  (global $TEXT_STATE_LETTER_NUMBER i32 (i32.const 72)) (; host ;)
+  (global $TEXT_STATE_LETTER_PX i32 (i32.const 80)) (; host ;)
+  (global $TEXT_STATE_WORD_NUMBER i32 (i32.const 88)) (; host ;)
+  (global $TEXT_STATE_WORD_PX i32 (i32.const 96)) (; host ;)
+  (global $TEXT_STATE_LETTER_UNIT i32 (i32.const 104)) (; host ;)
+  (global $TEXT_STATE_WORD_UNIT i32 (i32.const 108)) (; host ;)
+  (global $TEXT_STATE_LETTER_TEXT_LENGTH i32 (i32.const 112)) (; host ;)
+  (global $TEXT_STATE_WORD_TEXT_LENGTH i32 (i32.const 116)) (; host ;)
+  (global $TEXT_STATE_LANG_LENGTH i32 (i32.const 120)) (; host ;)
+  (global $TEXT_STATE_LETTER_TEXT i32 (i32.const 128)) (; host ;)
+  (global $TEXT_STATE_WORD_TEXT i32 (i32.const 160)) (; host ;)
+  (global $TEXT_STATE_LANG i32 (i32.const 192)) (; host ;)
+  (global $TEXT_STATE_FONT i32 (i32.const 448)) (; host ;)
+  (global $TEXT_STATE_AUTHORED i32 (i32.const 1472)) (; host ;)
 
   ;; The initial text state: "10px sans-serif", lang "inherit".
   (data (i32.const 0x03A0) "10px sans-serifinherit")
@@ -10136,8 +10182,8 @@
   ;; serialization ($textLength bytes) of $number in $unit, which resolves
   ;; to $px. Chrome changes nothing when the number and the unit are those
   ;; of the current value.
-  (global $SPACING_LETTER i32 (i32.const 0))
-  (global $SPACING_WORD i32 (i32.const 1))
+  (global $SPACING_LETTER i32 (i32.const 0)) (; host ;)
+  (global $SPACING_WORD i32 (i32.const 1)) (; host ;)
   (func (export "set_spacing") (param $which i32) (param $number f64) (param $unit i32) (param $px f64)
     (param $textLength i32) (result i32)
     (local $state i32) (local $field i32)
@@ -10271,37 +10317,37 @@
   ;; y; 2 quadratic cx, cy, x, y; 3 cubic six values; 4 close; values f32 in
   ;; font units, y up).
 
-  (global $GLYPH_RUN_KIND i32 (i32.const 12))
+  (global $GLYPH_RUN_KIND i32 (i32.const 12)) (; host ;)
   ;; The glyph run command fields (above), and the import buffer layouts:
   ;; a fill_text run header (TEXT_RUN_*) with its glyphs (TEXT_GLYPH_*),
   ;; and a stroke_text outline header (OUTLINE_*).
-  (global $GLYPH_RUN_FIRST i32 (i32.const 4))
-  (global $GLYPH_RUN_COLOR i32 (i32.const 8))
-  (global $GLYPH_RUN_ALPHA i32 (i32.const 12))
-  (global $GLYPH_RUN_TRANSFORM i32 (i32.const 32))
-  (global $GLYPH_RUN_MAXIMUM_SCALE i32 (i32.const 56))
-  (global $GLYPH_RUN_CLIP i32 (i32.const 60))
-  (global $GLYPH_RUN_COUNT i32 (i32.const 64))
-  (global $GLYPH_RUN_FONT i32 (i32.const 68))
-  (global $GLYPH_RUN_FONT_SIZE i32 (i32.const 72))
-  (global $TEXT_RUN_HEADER_SIZE i32 (i32.const 16))
-  (global $TEXT_RUN_FONT i32 (i32.const 0))
-  (global $TEXT_RUN_COUNT i32 (i32.const 4))
-  (global $TEXT_RUN_FONT_SIZE i32 (i32.const 8))
-  (global $TEXT_RUN_OBLIQUE i32 (i32.const 12))
-  (global $TEXT_GLYPH_SIZE i32 (i32.const 12))
-  (global $TEXT_GLYPH_X i32 (i32.const 0))
-  (global $TEXT_GLYPH_Y i32 (i32.const 4))
-  (global $TEXT_GLYPH_ID i32 (i32.const 8))
-  (global $OUTLINE_HEADER_SIZE i32 (i32.const 32))
-  (global $OUTLINE_X i32 (i32.const 0))
-  (global $OUTLINE_Y i32 (i32.const 4))
-  (global $OUTLINE_OBLIQUE i32 (i32.const 8))
-  (global $OUTLINE_LENGTH i32 (i32.const 12))
-  (global $OUTLINE_FONT_SIZE i32 (i32.const 16))
-  (global $OUTLINE_UPEM i32 (i32.const 24))
+  (global $GLYPH_RUN_FIRST i32 (i32.const 4)) (; host ;)
+  (global $GLYPH_RUN_COLOR i32 (i32.const 8)) (; host ;)
+  (global $GLYPH_RUN_ALPHA i32 (i32.const 12)) (; host ;)
+  (global $GLYPH_RUN_TRANSFORM i32 (i32.const 32)) (; host ;)
+  (global $GLYPH_RUN_MAXIMUM_SCALE i32 (i32.const 56)) (; host ;)
+  (global $GLYPH_RUN_CLIP i32 (i32.const 60)) (; host ;)
+  (global $GLYPH_RUN_COUNT i32 (i32.const 64)) (; host ;)
+  (global $GLYPH_RUN_FONT i32 (i32.const 68)) (; host ;)
+  (global $GLYPH_RUN_FONT_SIZE i32 (i32.const 72)) (; host ;)
+  (global $TEXT_RUN_HEADER_SIZE i32 (i32.const 16)) (; host ;)
+  (global $TEXT_RUN_FONT i32 (i32.const 0)) (; host ;)
+  (global $TEXT_RUN_COUNT i32 (i32.const 4)) (; host ;)
+  (global $TEXT_RUN_FONT_SIZE i32 (i32.const 8)) (; host ;)
+  (global $TEXT_RUN_OBLIQUE i32 (i32.const 12)) (; host ;)
+  (global $TEXT_GLYPH_SIZE i32 (i32.const 12)) (; host ;)
+  (global $TEXT_GLYPH_X i32 (i32.const 0)) (; host ;)
+  (global $TEXT_GLYPH_Y i32 (i32.const 4)) (; host ;)
+  (global $TEXT_GLYPH_ID i32 (i32.const 8)) (; host ;)
+  (global $OUTLINE_HEADER_SIZE i32 (i32.const 32)) (; host ;)
+  (global $OUTLINE_X i32 (i32.const 0)) (; host ;)
+  (global $OUTLINE_Y i32 (i32.const 4)) (; host ;)
+  (global $OUTLINE_OBLIQUE i32 (i32.const 8)) (; host ;)
+  (global $OUTLINE_LENGTH i32 (i32.const 12)) (; host ;)
+  (global $OUTLINE_FONT_SIZE i32 (i32.const 16)) (; host ;)
+  (global $OUTLINE_UPEM i32 (i32.const 24)) (; host ;)
   (global $SYNTHETIC_OBLIQUE_SKEW f64 (f64.const -0.25))
-  (global $GLYPH_SLOT i32 (i32.const 1))
+  (global $GLYPH_SLOT i32 (i32.const 1)) (; host ;)
   ;; The location and the maxWidth scale of the text draw; $textScaled is
   ;; 1 when maxWidth scales the text.
   (global $textX (mut f64) (f64.const 0)) (global $textY (mut f64) (f64.const 0))

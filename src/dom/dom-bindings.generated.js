@@ -10,7 +10,6 @@ const ANIMATION_CONTROL_PLAYBACK_RATE = layoutConstant("ANIMATION_CONTROL_PLAYBA
 const ANIMATION_CONTROL_REVERSE = layoutConstant("ANIMATION_CONTROL_REVERSE");
 const ANIMATION_CONTROL_START_TIME = layoutConstant("ANIMATION_CONTROL_START_TIME");
 const ANIMATION_VALUE_CURRENT_TIME = layoutConstant("ANIMATION_VALUE_CURRENT_TIME");
-const ANIMATION_VALUE_PLAYBACK_RATE = layoutConstant("ANIMATION_VALUE_PLAYBACK_RATE");
 const ANIMATION_VALUE_START_TIME = layoutConstant("ANIMATION_VALUE_START_TIME");
 const CANVAS_BITMAP_HEIGHT = layoutConstant("CANVAS_BITMAP_HEIGHT");
 const CANVAS_BITMAP_WIDTH = layoutConstant("CANVAS_BITMAP_WIDTH");
@@ -181,6 +180,15 @@ export function createIntersectionObserverClass(runtime) {
     }
     takeRecords() {
       return this["_transportTakeRecords"]();
+    }
+    get root() {
+      return this["_bindingRoot"]();
+    }
+    get rootMargin() {
+      return this["_bindingRootMargin"]();
+    }
+    get thresholds() {
+      return this["_bindingThresholds"]();
     }
   };
   recordInstalledBinding(binding.prototype, "IntersectionObserver");
@@ -1206,23 +1214,6 @@ export function installDocumentBindings(runtime, prototype) {
   return prototype;
 }
 
-export function installTreeWalkerBindings(runtime, prototype) {
-  const binding = {
-    nextNode() {
-      return this["_bindingTraverse"](false);
-    },
-    previousNode() {
-      return this["_bindingTraverse"](true);
-    },
-  };
-  Object.defineProperty(binding, "nextNode", {"enumerable": false});
-  Object.defineProperty(binding, "previousNode", {"enumerable": false});
-  const descriptors = Object.getOwnPropertyDescriptors(binding);
-  Object.defineProperties(prototype, descriptors);
-  recordInstalledBinding(prototype, "SDTreeWalker");
-  return prototype;
-}
-
 export function installCSSRuleBindings(runtime, prototype) {
   const binding = {
     get parentStyleSheet() {
@@ -1232,7 +1223,8 @@ export function installCSSRuleBindings(runtime, prototype) {
       return this["_bindingParentRule"]();
     },
     get type() {
-      return 0;
+      let type = this._domCore["status"]("css_rule_type", this._coreRuleHandle);
+      return type;
     },
     get cssText() {
       let text = this._domCore["string"]("css_rule_text", this._coreRuleHandle);
@@ -1746,6 +1738,25 @@ export function installStylesheetElementBindings(runtime, prototype) {
   return prototype;
 }
 
+export function installStyleElementDisabledBindings(runtime, prototype) {
+  const binding = {
+    get disabled() {
+      let disabled = this._domCore["status"]("scope_style_element_disabled", this._coreHandle, 0, 0);
+      disabled = !!(disabled);
+      return disabled;
+    },
+    set disabled(value) {
+      let disabled = !!(value);
+      this._domCore["status"]("scope_style_element_disabled", this._coreHandle, 1, disabled);
+    },
+  };
+  Object.defineProperty(binding, "disabled", {"enumerable": false});
+  const descriptors = Object.getOwnPropertyDescriptors(binding);
+  Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "StyleElementDisabled");
+  return prototype;
+}
+
 export function installElementCollectionBindings(runtime, prototype) {
   const binding = {
     getElementsByTagName(qualifiedName) {
@@ -2206,7 +2217,7 @@ export function installAnimationBindings(runtime, prototype) {
       this["_scriptControl"](ANIMATION_CONTROL_START_TIME, time);
     },
     get playbackRate() {
-      return this["_value"](ANIMATION_VALUE_PLAYBACK_RATE);
+      return runtime["readRate"](this);
     },
     set playbackRate(value) {
       let rate = runtime["rateInput"](value);
@@ -2224,6 +2235,12 @@ export function installAnimationBindings(runtime, prototype) {
     get finished() {
       return runtime["readFinished"](this);
     },
+    get effect() {
+      return runtime["readEffect"](this);
+    },
+    set effect(value) {
+      runtime["writeEffect"](this, value);
+    },
     get timeline() {
       return runtime["readTimeline"](this);
     },
@@ -2233,6 +2250,24 @@ export function installAnimationBindings(runtime, prototype) {
     updatePlaybackRate(rate) {
       this.playbackRate = rate;
       null;
+    },
+    get onfinish() {
+      return runtime["getEventHandler"](this, "finish");
+    },
+    set onfinish(candidate) {
+      runtime["setEventHandler"](this, "finish", candidate);
+    },
+    get oncancel() {
+      return runtime["getEventHandler"](this, "cancel");
+    },
+    set oncancel(candidate) {
+      runtime["setEventHandler"](this, "cancel", candidate);
+    },
+    get onremove() {
+      return runtime["getEventHandler"](this, "remove");
+    },
+    set onremove(candidate) {
+      runtime["setEventHandler"](this, "remove", candidate);
     },
   };
   Object.defineProperty(binding, "pause", {"enumerable": false});
@@ -2247,8 +2282,12 @@ export function installAnimationBindings(runtime, prototype) {
   Object.defineProperty(binding, "pending", {"enumerable": false});
   Object.defineProperty(binding, "ready", {"enumerable": false});
   Object.defineProperty(binding, "finished", {"enumerable": false});
+  Object.defineProperty(binding, "effect", {"enumerable": false});
   Object.defineProperty(binding, "timeline", {"enumerable": false});
   Object.defineProperty(binding, "updatePlaybackRate", {"enumerable": false});
+  Object.defineProperty(binding, "onfinish", {"enumerable": false});
+  Object.defineProperty(binding, "oncancel", {"enumerable": false});
+  Object.defineProperty(binding, "onremove", {"enumerable": false});
   const descriptors = Object.getOwnPropertyDescriptors(binding);
   delete descriptors["playState"].set;
   delete descriptors["pending"].set;
@@ -3169,6 +3208,57 @@ export function installFormSubmissionBindings(runtime, prototype) {
   return prototype;
 }
 
+export function installMediaElementBindings(runtime, prototype) {
+  const binding = {
+    get networkState() {
+      return runtime["mediaNetworkState"](this);
+    },
+    get readyState() {
+      return runtime["mediaReadyState"](this);
+    },
+    get currentSrc() {
+      return runtime["mediaCurrentSrc"](this);
+    },
+    get error() {
+      return runtime["mediaError"](this);
+    },
+    load() {
+      runtime["loadMedia"](this);
+    },
+  };
+  Object.defineProperty(prototype.constructor, "NETWORK_EMPTY", { value: 0, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype, "NETWORK_EMPTY", { value: 0, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype.constructor, "NETWORK_IDLE", { value: 1, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype, "NETWORK_IDLE", { value: 1, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype.constructor, "NETWORK_LOADING", { value: 2, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype, "NETWORK_LOADING", { value: 2, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype.constructor, "NETWORK_NO_SOURCE", { value: 3, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype, "NETWORK_NO_SOURCE", { value: 3, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype.constructor, "HAVE_NOTHING", { value: 0, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype, "HAVE_NOTHING", { value: 0, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype.constructor, "HAVE_METADATA", { value: 1, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype, "HAVE_METADATA", { value: 1, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype.constructor, "HAVE_CURRENT_DATA", { value: 2, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype, "HAVE_CURRENT_DATA", { value: 2, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype.constructor, "HAVE_FUTURE_DATA", { value: 3, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype, "HAVE_FUTURE_DATA", { value: 3, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype.constructor, "HAVE_ENOUGH_DATA", { value: 4, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(prototype, "HAVE_ENOUGH_DATA", { value: 4, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(binding, "networkState", {"enumerable": true});
+  Object.defineProperty(binding, "readyState", {"enumerable": true});
+  Object.defineProperty(binding, "currentSrc", {"enumerable": true});
+  Object.defineProperty(binding, "error", {"enumerable": true});
+  Object.defineProperty(binding, "load", {"enumerable": false});
+  const descriptors = Object.getOwnPropertyDescriptors(binding);
+  delete descriptors["networkState"].set;
+  delete descriptors["readyState"].set;
+  delete descriptors["currentSrc"].set;
+  delete descriptors["error"].set;
+  Object.defineProperties(prototype, descriptors);
+  recordInstalledBinding(prototype, "HTMLMediaElement");
+  return prototype;
+}
+
 export function installDialogBindings(runtime, prototype) {
   const binding = {
     show() {
@@ -3257,27 +3347,49 @@ export function createElementFamily(runtime) {
   };
 }
 
-export function createAnimationEffectBindings(runtime) {
-  const binding = {
-    get target() {
-      return runtime["readTarget"]();
-    },
-    get pseudoElement() {
-      return runtime["readPseudoElement"]();
-    },
-    get composite() {
-      return runtime["readComposite"]();
-    },
-    getKeyframes() {
-      return runtime["reportKeyframes"]();
-    },
+export function createAnimationEffectClass(runtime) {
+  const binding = class AnimationEffect extends runtime["Base"] {
+    constructor() {
+      runtime["constructAnimationEffect"]();
+      super();
+    }
     getTiming() {
-      return runtime["reportTiming"]();
-    },
+      return runtime["reportTiming"](this);
+    }
     getComputedTiming() {
-      return runtime["computeTiming"]();
-    },
+      return runtime["computeTiming"](this);
+    }
   };
+  recordInstalledBinding(binding.prototype, "AnimationEffect");
+  Object.defineProperty(binding.prototype, "getTiming", {"enumerable": true});
+  Object.defineProperty(binding.prototype, "getComputedTiming", {"enumerable": true});
+  return binding;
+}
+
+export function createKeyframeEffectClass(runtime) {
+  const binding = class KeyframeEffect extends runtime["AnimationEffect"] {
+    constructor(source) {
+      runtime["constructKeyframeEffect"]();
+      super();
+    }
+    get target() {
+      return runtime["readTarget"](this);
+    }
+    get pseudoElement() {
+      return runtime["readPseudoElement"](this);
+    }
+    get composite() {
+      return runtime["readComposite"](this);
+    }
+    getKeyframes() {
+      return runtime["reportKeyframes"](this);
+    }
+  };
+  recordInstalledBinding(binding.prototype, "KeyframeEffect");
+  Object.defineProperty(binding.prototype, "target", {"enumerable": true});
+  Object.defineProperty(binding.prototype, "pseudoElement", {"enumerable": true});
+  Object.defineProperty(binding.prototype, "composite", {"enumerable": true});
+  Object.defineProperty(binding.prototype, "getKeyframes", {"enumerable": true});
   return binding;
 }
 
@@ -4026,753 +4138,841 @@ export function installAttributeReflections(interfaces) {
     set className(value) { this.setAttribute("class", `${value}`); },
     get slot() { return this._domCore.string("element_reflect_string", this._coreHandle, 2); },
     set slot(value) { this.setAttribute("slot", `${value}`); },
+    get role() { return this._domCore.getAttribute(this._coreHandle, "role"); },
+    set role(value) { this._reflectSet(3, 0, value === null ? null : `${value}`); },
+    get ariaAtomic() { return this._domCore.getAttribute(this._coreHandle, "aria-atomic"); },
+    set ariaAtomic(value) { this._reflectSet(4, 0, value === null ? null : `${value}`); },
+    get ariaAutoComplete() { return this._domCore.getAttribute(this._coreHandle, "aria-autocomplete"); },
+    set ariaAutoComplete(value) { this._reflectSet(5, 0, value === null ? null : `${value}`); },
+    get ariaBrailleLabel() { return this._domCore.getAttribute(this._coreHandle, "aria-braillelabel"); },
+    set ariaBrailleLabel(value) { this._reflectSet(6, 0, value === null ? null : `${value}`); },
+    get ariaBrailleRoleDescription() { return this._domCore.getAttribute(this._coreHandle, "aria-brailleroledescription"); },
+    set ariaBrailleRoleDescription(value) { this._reflectSet(7, 0, value === null ? null : `${value}`); },
+    get ariaBusy() { return this._domCore.getAttribute(this._coreHandle, "aria-busy"); },
+    set ariaBusy(value) { this._reflectSet(8, 0, value === null ? null : `${value}`); },
+    get ariaChecked() { return this._domCore.getAttribute(this._coreHandle, "aria-checked"); },
+    set ariaChecked(value) { this._reflectSet(9, 0, value === null ? null : `${value}`); },
+    get ariaColCount() { return this._domCore.getAttribute(this._coreHandle, "aria-colcount"); },
+    set ariaColCount(value) { this._reflectSet(10, 0, value === null ? null : `${value}`); },
+    get ariaColIndex() { return this._domCore.getAttribute(this._coreHandle, "aria-colindex"); },
+    set ariaColIndex(value) { this._reflectSet(11, 0, value === null ? null : `${value}`); },
+    get ariaColIndexText() { return this._domCore.getAttribute(this._coreHandle, "aria-colindextext"); },
+    set ariaColIndexText(value) { this._reflectSet(12, 0, value === null ? null : `${value}`); },
+    get ariaColSpan() { return this._domCore.getAttribute(this._coreHandle, "aria-colspan"); },
+    set ariaColSpan(value) { this._reflectSet(13, 0, value === null ? null : `${value}`); },
+    get ariaCurrent() { return this._domCore.getAttribute(this._coreHandle, "aria-current"); },
+    set ariaCurrent(value) { this._reflectSet(14, 0, value === null ? null : `${value}`); },
+    get ariaDescription() { return this._domCore.getAttribute(this._coreHandle, "aria-description"); },
+    set ariaDescription(value) { this._reflectSet(15, 0, value === null ? null : `${value}`); },
+    get ariaDisabled() { return this._domCore.getAttribute(this._coreHandle, "aria-disabled"); },
+    set ariaDisabled(value) { this._reflectSet(16, 0, value === null ? null : `${value}`); },
+    get ariaExpanded() { return this._domCore.getAttribute(this._coreHandle, "aria-expanded"); },
+    set ariaExpanded(value) { this._reflectSet(17, 0, value === null ? null : `${value}`); },
+    get ariaHasPopup() { return this._domCore.getAttribute(this._coreHandle, "aria-haspopup"); },
+    set ariaHasPopup(value) { this._reflectSet(18, 0, value === null ? null : `${value}`); },
+    get ariaHidden() { return this._domCore.getAttribute(this._coreHandle, "aria-hidden"); },
+    set ariaHidden(value) { this._reflectSet(19, 0, value === null ? null : `${value}`); },
+    get ariaInvalid() { return this._domCore.getAttribute(this._coreHandle, "aria-invalid"); },
+    set ariaInvalid(value) { this._reflectSet(20, 0, value === null ? null : `${value}`); },
+    get ariaKeyShortcuts() { return this._domCore.getAttribute(this._coreHandle, "aria-keyshortcuts"); },
+    set ariaKeyShortcuts(value) { this._reflectSet(21, 0, value === null ? null : `${value}`); },
+    get ariaLabel() { return this._domCore.getAttribute(this._coreHandle, "aria-label"); },
+    set ariaLabel(value) { this._reflectSet(22, 0, value === null ? null : `${value}`); },
+    get ariaLevel() { return this._domCore.getAttribute(this._coreHandle, "aria-level"); },
+    set ariaLevel(value) { this._reflectSet(23, 0, value === null ? null : `${value}`); },
+    get ariaLive() { return this._domCore.getAttribute(this._coreHandle, "aria-live"); },
+    set ariaLive(value) { this._reflectSet(24, 0, value === null ? null : `${value}`); },
+    get ariaModal() { return this._domCore.getAttribute(this._coreHandle, "aria-modal"); },
+    set ariaModal(value) { this._reflectSet(25, 0, value === null ? null : `${value}`); },
+    get ariaMultiLine() { return this._domCore.getAttribute(this._coreHandle, "aria-multiline"); },
+    set ariaMultiLine(value) { this._reflectSet(26, 0, value === null ? null : `${value}`); },
+    get ariaMultiSelectable() { return this._domCore.getAttribute(this._coreHandle, "aria-multiselectable"); },
+    set ariaMultiSelectable(value) { this._reflectSet(27, 0, value === null ? null : `${value}`); },
+    get ariaOrientation() { return this._domCore.getAttribute(this._coreHandle, "aria-orientation"); },
+    set ariaOrientation(value) { this._reflectSet(28, 0, value === null ? null : `${value}`); },
+    get ariaPlaceholder() { return this._domCore.getAttribute(this._coreHandle, "aria-placeholder"); },
+    set ariaPlaceholder(value) { this._reflectSet(29, 0, value === null ? null : `${value}`); },
+    get ariaPosInSet() { return this._domCore.getAttribute(this._coreHandle, "aria-posinset"); },
+    set ariaPosInSet(value) { this._reflectSet(30, 0, value === null ? null : `${value}`); },
+    get ariaPressed() { return this._domCore.getAttribute(this._coreHandle, "aria-pressed"); },
+    set ariaPressed(value) { this._reflectSet(31, 0, value === null ? null : `${value}`); },
+    get ariaReadOnly() { return this._domCore.getAttribute(this._coreHandle, "aria-readonly"); },
+    set ariaReadOnly(value) { this._reflectSet(32, 0, value === null ? null : `${value}`); },
+    get ariaRelevant() { return this._domCore.getAttribute(this._coreHandle, "aria-relevant"); },
+    set ariaRelevant(value) { this._reflectSet(33, 0, value === null ? null : `${value}`); },
+    get ariaRequired() { return this._domCore.getAttribute(this._coreHandle, "aria-required"); },
+    set ariaRequired(value) { this._reflectSet(34, 0, value === null ? null : `${value}`); },
+    get ariaRoleDescription() { return this._domCore.getAttribute(this._coreHandle, "aria-roledescription"); },
+    set ariaRoleDescription(value) { this._reflectSet(35, 0, value === null ? null : `${value}`); },
+    get ariaRowCount() { return this._domCore.getAttribute(this._coreHandle, "aria-rowcount"); },
+    set ariaRowCount(value) { this._reflectSet(36, 0, value === null ? null : `${value}`); },
+    get ariaRowIndex() { return this._domCore.getAttribute(this._coreHandle, "aria-rowindex"); },
+    set ariaRowIndex(value) { this._reflectSet(37, 0, value === null ? null : `${value}`); },
+    get ariaRowIndexText() { return this._domCore.getAttribute(this._coreHandle, "aria-rowindextext"); },
+    set ariaRowIndexText(value) { this._reflectSet(38, 0, value === null ? null : `${value}`); },
+    get ariaRowSpan() { return this._domCore.getAttribute(this._coreHandle, "aria-rowspan"); },
+    set ariaRowSpan(value) { this._reflectSet(39, 0, value === null ? null : `${value}`); },
+    get ariaSelected() { return this._domCore.getAttribute(this._coreHandle, "aria-selected"); },
+    set ariaSelected(value) { this._reflectSet(40, 0, value === null ? null : `${value}`); },
+    get ariaSetSize() { return this._domCore.getAttribute(this._coreHandle, "aria-setsize"); },
+    set ariaSetSize(value) { this._reflectSet(41, 0, value === null ? null : `${value}`); },
+    get ariaSort() { return this._domCore.getAttribute(this._coreHandle, "aria-sort"); },
+    set ariaSort(value) { this._reflectSet(42, 0, value === null ? null : `${value}`); },
+    get ariaValueMax() { return this._domCore.getAttribute(this._coreHandle, "aria-valuemax"); },
+    set ariaValueMax(value) { this._reflectSet(43, 0, value === null ? null : `${value}`); },
+    get ariaValueMin() { return this._domCore.getAttribute(this._coreHandle, "aria-valuemin"); },
+    set ariaValueMin(value) { this._reflectSet(44, 0, value === null ? null : `${value}`); },
+    get ariaValueNow() { return this._domCore.getAttribute(this._coreHandle, "aria-valuenow"); },
+    set ariaValueNow(value) { this._reflectSet(45, 0, value === null ? null : `${value}`); },
+    get ariaValueText() { return this._domCore.getAttribute(this._coreHandle, "aria-valuetext"); },
+    set ariaValueText(value) { this._reflectSet(46, 0, value === null ? null : `${value}`); },
   });
   define("HTMLDetailsElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 3); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 47); },
     set name(value) { this.setAttribute("name", `${value}`); },
   });
   define("HTMLFieldSetElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 4); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 48); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get disabled() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 5) === 1; },
-    set disabled(value) { this._reflectSet(5, value ? 1 : 0); },
+    get disabled() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 49) === 1; },
+    set disabled(value) { this._reflectSet(49, value ? 1 : 0); },
   });
   define("HTMLMapElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 6); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 50); },
     set name(value) { this.setAttribute("name", `${value}`); },
   });
   define("HTMLOutputElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 7); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 51); },
     set name(value) { this.setAttribute("name", `${value}`); },
   });
   define("HTMLSlotElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 8); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 52); },
     set name(value) { this.setAttribute("name", `${value}`); },
   });
   define("HTMLElement", {
-    get title() { return this._domCore.string("element_reflect_string", this._coreHandle, 9); },
+    get title() { return this._domCore.string("element_reflect_string", this._coreHandle, 53); },
     set title(value) { this.setAttribute("title", `${value}`); },
-    get lang() { return this._domCore.string("element_reflect_string", this._coreHandle, 10); },
+    get lang() { return this._domCore.string("element_reflect_string", this._coreHandle, 54); },
     set lang(value) { this.setAttribute("lang", `${value}`); },
-    get accessKey() { return this._domCore.string("element_reflect_string", this._coreHandle, 11); },
+    get accessKey() { return this._domCore.string("element_reflect_string", this._coreHandle, 55); },
     set accessKey(value) { this.setAttribute("accesskey", `${value}`); },
-    get dir() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 12); },
+    get dir() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 56); },
     set dir(value) { this.setAttribute("dir", `${value}`); },
-    get translate() { return this._domCore.status("element_reflect_state", this._coreHandle, 13) === 1; },
-    set translate(value) { this._reflectSet(13, value ? 1 : 0); },
-    get draggable() { return this._domCore.status("element_reflect_state", this._coreHandle, 14) === 1; },
-    set draggable(value) { this._reflectSet(14, value ? 1 : 0); },
-    get spellcheck() { return this._domCore.status("element_reflect_state", this._coreHandle, 15) === 1; },
-    set spellcheck(value) { this._reflectSet(15, value ? 1 : 0); },
-    get writingSuggestions() { return this._domCore.status("element_reflect_state", this._coreHandle, 16) === 1 ? "true" : "false"; },
+    get translate() { return this._domCore.status("element_reflect_state", this._coreHandle, 57) === 1; },
+    set translate(value) { this._reflectSet(57, value ? 1 : 0); },
+    get draggable() { return this._domCore.status("element_reflect_state", this._coreHandle, 58) === 1; },
+    set draggable(value) { this._reflectSet(58, value ? 1 : 0); },
+    get spellcheck() { return this._domCore.status("element_reflect_state", this._coreHandle, 59) === 1; },
+    set spellcheck(value) { this._reflectSet(59, value ? 1 : 0); },
+    get writingSuggestions() { return this._domCore.status("element_reflect_state", this._coreHandle, 60) === 1 ? "true" : "false"; },
     set writingSuggestions(value) { this.setAttribute("writingsuggestions", `${value}`); },
-    get autocapitalize() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 17); },
+    get autocapitalize() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 61); },
     set autocapitalize(value) { this.setAttribute("autocapitalize", `${value}`); },
-    get enterKeyHint() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 18); },
+    get enterKeyHint() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 62); },
     set enterKeyHint(value) { this.setAttribute("enterkeyhint", `${value}`); },
-    get inputMode() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 19); },
+    get inputMode() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 63); },
     set inputMode(value) { this.setAttribute("inputmode", `${value}`); },
-    get inert() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 20) === 1; },
-    set inert(value) { this._reflectSet(20, value ? 1 : 0); },
-    get popover() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 21); },
-    set popover(value) { this._reflectSet(21, 0, value === null ? null : `${value}`); },
+    get inert() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 64) === 1; },
+    set inert(value) { this._reflectSet(64, value ? 1 : 0); },
+    get popover() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 65); },
+    set popover(value) { this._reflectSet(65, 0, value === null ? null : `${value}`); },
   });
   define("HTMLAnchorElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 22); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 66); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get download() { return this._domCore.string("element_reflect_string", this._coreHandle, 23); },
+    get download() { return this._domCore.string("element_reflect_string", this._coreHandle, 67); },
     set download(value) { this.setAttribute("download", `${value}`); },
-    get ping() { return this._domCore.string("element_reflect_string", this._coreHandle, 24); },
+    get ping() { return this._domCore.string("element_reflect_string", this._coreHandle, 68); },
     set ping(value) { this.setAttribute("ping", `${value}`.toWellFormed()); },
-    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 25); },
+    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 69); },
     set rel(value) { this.setAttribute("rel", `${value}`); },
-    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 26); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 70); },
     set target(value) { this.setAttribute("target", `${value}`); },
-    get hreflang() { return this._domCore.string("element_reflect_string", this._coreHandle, 27); },
+    get hreflang() { return this._domCore.string("element_reflect_string", this._coreHandle, 71); },
     set hreflang(value) { this.setAttribute("hreflang", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 28); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 72); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 29); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 73); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get coords() { return this._domCore.string("element_reflect_string", this._coreHandle, 30); },
+    get coords() { return this._domCore.string("element_reflect_string", this._coreHandle, 74); },
     set coords(value) { this.setAttribute("coords", `${value}`); },
-    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 31); },
+    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 75); },
     set charset(value) { this.setAttribute("charset", `${value}`); },
-    get rev() { return this._domCore.string("element_reflect_string", this._coreHandle, 32); },
+    get rev() { return this._domCore.string("element_reflect_string", this._coreHandle, 76); },
     set rev(value) { this.setAttribute("rev", `${value}`); },
-    get shape() { return this._domCore.string("element_reflect_string", this._coreHandle, 33); },
+    get shape() { return this._domCore.string("element_reflect_string", this._coreHandle, 77); },
     set shape(value) { this.setAttribute("shape", `${value}`); },
   });
   define("HTMLAreaElement", {
-    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 34); },
+    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 78); },
     set alt(value) { this.setAttribute("alt", `${value}`); },
-    get coords() { return this._domCore.string("element_reflect_string", this._coreHandle, 35); },
+    get coords() { return this._domCore.string("element_reflect_string", this._coreHandle, 79); },
     set coords(value) { this.setAttribute("coords", `${value}`); },
-    get shape() { return this._domCore.string("element_reflect_string", this._coreHandle, 36); },
+    get shape() { return this._domCore.string("element_reflect_string", this._coreHandle, 80); },
     set shape(value) { this.setAttribute("shape", `${value}`); },
-    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 37); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 81); },
     set target(value) { this.setAttribute("target", `${value}`); },
-    get download() { return this._domCore.string("element_reflect_string", this._coreHandle, 38); },
+    get download() { return this._domCore.string("element_reflect_string", this._coreHandle, 82); },
     set download(value) { this.setAttribute("download", `${value}`); },
-    get ping() { return this._domCore.string("element_reflect_string", this._coreHandle, 39); },
+    get ping() { return this._domCore.string("element_reflect_string", this._coreHandle, 83); },
     set ping(value) { this.setAttribute("ping", `${value}`.toWellFormed()); },
-    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 40); },
+    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 84); },
     set rel(value) { this.setAttribute("rel", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 41); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 85); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get noHref() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 42) === 1; },
-    set noHref(value) { this._reflectSet(42, value ? 1 : 0); },
+    get noHref() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 86) === 1; },
+    set noHref(value) { this._reflectSet(86, value ? 1 : 0); },
   });
   define("HTMLBaseElement", {
-    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 43); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 87); },
     set target(value) { this.setAttribute("target", `${value}`); },
   });
   define("HTMLBodyElement", {
-    get text() { return this._domCore.string("element_reflect_string", this._coreHandle, 44); },
+    get text() { return this._domCore.string("element_reflect_string", this._coreHandle, 88); },
     set text(value) { this.setAttribute("text", value === null ? "" : `${value}`); },
-    get link() { return this._domCore.string("element_reflect_string", this._coreHandle, 45); },
+    get link() { return this._domCore.string("element_reflect_string", this._coreHandle, 89); },
     set link(value) { this.setAttribute("link", value === null ? "" : `${value}`); },
-    get vLink() { return this._domCore.string("element_reflect_string", this._coreHandle, 46); },
+    get vLink() { return this._domCore.string("element_reflect_string", this._coreHandle, 90); },
     set vLink(value) { this.setAttribute("vlink", value === null ? "" : `${value}`); },
-    get aLink() { return this._domCore.string("element_reflect_string", this._coreHandle, 47); },
+    get aLink() { return this._domCore.string("element_reflect_string", this._coreHandle, 91); },
     set aLink(value) { this.setAttribute("alink", value === null ? "" : `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 48); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 92); },
     set bgColor(value) { this.setAttribute("bgcolor", value === null ? "" : `${value}`); },
-    get background() { return this._domCore.string("element_reflect_string", this._coreHandle, 49); },
+    get background() { return this._domCore.string("element_reflect_string", this._coreHandle, 93); },
     set background(value) { this.setAttribute("background", `${value}`); },
   });
   define("HTMLBRElement", {
-    get clear() { return this._domCore.string("element_reflect_string", this._coreHandle, 50); },
+    get clear() { return this._domCore.string("element_reflect_string", this._coreHandle, 94); },
     set clear(value) { this.setAttribute("clear", `${value}`); },
   });
   define("HTMLButtonElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 51); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 95); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 52); },
+    get type() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 96); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get formEnctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 53); },
+    get formEnctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 97); },
     set formEnctype(value) { this.setAttribute("formenctype", `${value}`); },
-    get formMethod() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 54); },
+    get formMethod() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 98); },
     set formMethod(value) { this.setAttribute("formmethod", `${value}`); },
-    get formNoValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 55) === 1; },
-    set formNoValidate(value) { this._reflectSet(55, value ? 1 : 0); },
-    get formTarget() { return this._domCore.string("element_reflect_string", this._coreHandle, 56); },
+    get formNoValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 99) === 1; },
+    set formNoValidate(value) { this._reflectSet(99, value ? 1 : 0); },
+    get formTarget() { return this._domCore.string("element_reflect_string", this._coreHandle, 100); },
     set formTarget(value) { this.setAttribute("formtarget", `${value}`); },
-    get popoverTargetAction() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 57); },
+    get popoverTargetAction() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 101); },
     set popoverTargetAction(value) { this.setAttribute("popovertargetaction", `${value}`); },
-    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 58); },
+    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 102); },
     set value(value) { this.setAttribute("value", `${value}`); },
   });
   define("HTMLDataElement", {
-    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 59); },
+    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 103); },
     set value(value) { this.setAttribute("value", `${value}`); },
   });
   define("HTMLDirectoryElement", {
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 60) === 1; },
-    set compact(value) { this._reflectSet(60, value ? 1 : 0); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 104) === 1; },
+    set compact(value) { this._reflectSet(104, value ? 1 : 0); },
   });
   define("HTMLDivElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 61); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 105); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLDListElement", {
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 62) === 1; },
-    set compact(value) { this._reflectSet(62, value ? 1 : 0); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 106) === 1; },
+    set compact(value) { this._reflectSet(106, value ? 1 : 0); },
   });
   define("HTMLEmbedElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 63); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 107); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 64); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 108); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 65); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 109); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 66); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 110); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 67); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 111); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 68); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 112); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLFontElement", {
-    get color() { return this._domCore.string("element_reflect_string", this._coreHandle, 69); },
+    get color() { return this._domCore.string("element_reflect_string", this._coreHandle, 113); },
     set color(value) { this.setAttribute("color", value === null ? "" : `${value}`); },
-    get face() { return this._domCore.string("element_reflect_string", this._coreHandle, 70); },
+    get face() { return this._domCore.string("element_reflect_string", this._coreHandle, 114); },
     set face(value) { this.setAttribute("face", `${value}`); },
-    get size() { return this._domCore.string("element_reflect_string", this._coreHandle, 71); },
+    get size() { return this._domCore.string("element_reflect_string", this._coreHandle, 115); },
     set size(value) { this.setAttribute("size", `${value}`); },
   });
   define("HTMLFormElement", {
-    get action() { return this._domCore.string("element_reflect_url", this._coreHandle, 72); },
+    get action() { return this._domCore.string("element_reflect_url", this._coreHandle, 116); },
     set action(value) { this.setAttribute("action", `${value}`.toWellFormed()); },
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 73); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 117); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get method() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 74); },
+    get method() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 118); },
     set method(value) { this.setAttribute("method", `${value}`); },
-    get enctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 75); },
+    get enctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 119); },
     set enctype(value) { this.setAttribute("enctype", `${value}`); },
-    get encoding() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 76); },
+    get encoding() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 120); },
     set encoding(value) { this.setAttribute("enctype", `${value}`); },
-    get autocomplete() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 77); },
+    get autocomplete() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 121); },
     set autocomplete(value) { this.setAttribute("autocomplete", `${value}`); },
-    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 78); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 122); },
     set target(value) { this.setAttribute("target", `${value}`); },
-    get acceptCharset() { return this._domCore.string("element_reflect_string", this._coreHandle, 79); },
+    get acceptCharset() { return this._domCore.string("element_reflect_string", this._coreHandle, 123); },
     set acceptCharset(value) { this.setAttribute("accept-charset", `${value}`); },
-    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 80); },
+    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 124); },
     set rel(value) { this.setAttribute("rel", `${value}`); },
-    get noValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 81) === 1; },
-    set noValidate(value) { this._reflectSet(81, value ? 1 : 0); },
+    get noValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 125) === 1; },
+    set noValidate(value) { this._reflectSet(125, value ? 1 : 0); },
   });
   define("HTMLFrameElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 82); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 126); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get scrolling() { return this._domCore.string("element_reflect_string", this._coreHandle, 83); },
+    get scrolling() { return this._domCore.string("element_reflect_string", this._coreHandle, 127); },
     set scrolling(value) { this.setAttribute("scrolling", `${value}`); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 84); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 128); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get frameBorder() { return this._domCore.string("element_reflect_string", this._coreHandle, 85); },
+    get frameBorder() { return this._domCore.string("element_reflect_string", this._coreHandle, 129); },
     set frameBorder(value) { this.setAttribute("frameborder", `${value}`); },
-    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 86); },
+    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 130); },
     set longDesc(value) { this.setAttribute("longdesc", `${value}`.toWellFormed()); },
-    get noResize() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 87) === 1; },
-    set noResize(value) { this._reflectSet(87, value ? 1 : 0); },
-    get marginHeight() { return this._domCore.string("element_reflect_string", this._coreHandle, 88); },
+    get noResize() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 131) === 1; },
+    set noResize(value) { this._reflectSet(131, value ? 1 : 0); },
+    get marginHeight() { return this._domCore.string("element_reflect_string", this._coreHandle, 132); },
     set marginHeight(value) { this.setAttribute("marginheight", value === null ? "" : `${value}`); },
-    get marginWidth() { return this._domCore.string("element_reflect_string", this._coreHandle, 89); },
+    get marginWidth() { return this._domCore.string("element_reflect_string", this._coreHandle, 133); },
     set marginWidth(value) { this.setAttribute("marginwidth", value === null ? "" : `${value}`); },
   });
   define("HTMLFrameSetElement", {
-    get cols() { return this._domCore.string("element_reflect_string", this._coreHandle, 90); },
+    get cols() { return this._domCore.string("element_reflect_string", this._coreHandle, 134); },
     set cols(value) { this.setAttribute("cols", `${value}`); },
-    get rows() { return this._domCore.string("element_reflect_string", this._coreHandle, 91); },
+    get rows() { return this._domCore.string("element_reflect_string", this._coreHandle, 135); },
     set rows(value) { this.setAttribute("rows", `${value}`); },
   });
   define("HTMLHeadingElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 92); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 136); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLHRElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 93); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 137); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get color() { return this._domCore.string("element_reflect_string", this._coreHandle, 94); },
+    get color() { return this._domCore.string("element_reflect_string", this._coreHandle, 138); },
     set color(value) { this.setAttribute("color", `${value}`); },
-    get noShade() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 95) === 1; },
-    set noShade(value) { this._reflectSet(95, value ? 1 : 0); },
-    get size() { return this._domCore.string("element_reflect_string", this._coreHandle, 96); },
+    get noShade() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 139) === 1; },
+    set noShade(value) { this._reflectSet(139, value ? 1 : 0); },
+    get size() { return this._domCore.string("element_reflect_string", this._coreHandle, 140); },
     set size(value) { this.setAttribute("size", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 97); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 141); },
     set width(value) { this.setAttribute("width", `${value}`); },
   });
   define("HTMLHtmlElement", {
-    get version() { return this._domCore.string("element_reflect_string", this._coreHandle, 98); },
+    get version() { return this._domCore.string("element_reflect_string", this._coreHandle, 142); },
     set version(value) { this.setAttribute("version", `${value}`); },
   });
   define("HTMLIFrameElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 99); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 143); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 100); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 144); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get allow() { return this._domCore.string("element_reflect_string", this._coreHandle, 101); },
+    get allow() { return this._domCore.string("element_reflect_string", this._coreHandle, 145); },
     set allow(value) { this.setAttribute("allow", `${value}`); },
-    get allowFullscreen() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 102) === 1; },
-    set allowFullscreen(value) { this._reflectSet(102, value ? 1 : 0); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 103); },
+    get allowFullscreen() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 146) === 1; },
+    set allowFullscreen(value) { this._reflectSet(146, value ? 1 : 0); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 147); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 104); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 148); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 105); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 149); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get loading() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 106); },
+    get loading() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 150); },
     set loading(value) { this.setAttribute("loading", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 107); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 151); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get scrolling() { return this._domCore.string("element_reflect_string", this._coreHandle, 108); },
+    get scrolling() { return this._domCore.string("element_reflect_string", this._coreHandle, 152); },
     set scrolling(value) { this.setAttribute("scrolling", `${value}`); },
-    get frameBorder() { return this._domCore.string("element_reflect_string", this._coreHandle, 109); },
+    get frameBorder() { return this._domCore.string("element_reflect_string", this._coreHandle, 153); },
     set frameBorder(value) { this.setAttribute("frameborder", `${value}`); },
-    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 110); },
+    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 154); },
     set longDesc(value) { this.setAttribute("longdesc", `${value}`.toWellFormed()); },
-    get marginHeight() { return this._domCore.string("element_reflect_string", this._coreHandle, 111); },
+    get marginHeight() { return this._domCore.string("element_reflect_string", this._coreHandle, 155); },
     set marginHeight(value) { this.setAttribute("marginheight", value === null ? "" : `${value}`); },
-    get marginWidth() { return this._domCore.string("element_reflect_string", this._coreHandle, 112); },
+    get marginWidth() { return this._domCore.string("element_reflect_string", this._coreHandle, 156); },
     set marginWidth(value) { this.setAttribute("marginwidth", value === null ? "" : `${value}`); },
   });
   define("HTMLImageElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 113); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 157); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 114); },
-    set crossOrigin(value) { this._reflectSet(114, 0, value === null ? null : `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 115); },
+    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 158); },
+    set crossOrigin(value) { this._reflectSet(158, 0, value === null ? null : `${value}`); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 159); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get decoding() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 116); },
+    get decoding() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 160); },
     set decoding(value) { this.setAttribute("decoding", `${value}`); },
-    get loading() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 117); },
+    get loading() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 161); },
     set loading(value) { this.setAttribute("loading", `${value}`); },
-    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 118); },
+    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 162); },
     set fetchPriority(value) { this.setAttribute("fetchpriority", `${value}`); },
-    get lowsrc() { return this._domCore.string("element_reflect_url", this._coreHandle, 119); },
+    get lowsrc() { return this._domCore.string("element_reflect_url", this._coreHandle, 163); },
     set lowsrc(value) { this.setAttribute("lowsrc", `${value}`.toWellFormed()); },
-    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 120); },
-    set hspace(value) { this._reflectSet(120, +value); },
-    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 121); },
-    set vspace(value) { this._reflectSet(121, +value); },
-    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 122); },
+    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 164); },
+    set hspace(value) { this._reflectSet(164, +value); },
+    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 165); },
+    set vspace(value) { this._reflectSet(165, +value); },
+    get longDesc() { return this._domCore.string("element_reflect_url", this._coreHandle, 166); },
     set longDesc(value) { this.setAttribute("longdesc", `${value}`.toWellFormed()); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 123); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 167); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 124); },
+    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 168); },
     set alt(value) { this.setAttribute("alt", `${value}`); },
-    get srcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 125); },
+    get srcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 169); },
     set srcset(value) { this.setAttribute("srcset", `${value}`.toWellFormed()); },
-    get sizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 126); },
+    get sizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 170); },
     set sizes(value) { this.setAttribute("sizes", `${value}`); },
-    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 127); },
+    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 171); },
     set useMap(value) { this.setAttribute("usemap", `${value}`); },
-    get isMap() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 128) === 1; },
-    set isMap(value) { this._reflectSet(128, value ? 1 : 0); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 129); },
+    get isMap() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 172) === 1; },
+    set isMap(value) { this._reflectSet(172, value ? 1 : 0); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 173); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 130); },
+    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 174); },
     set border(value) { this.setAttribute("border", value === null ? "" : `${value}`); },
   });
   define("HTMLInputElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 131); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 175); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get accept() { return this._domCore.string("element_reflect_string", this._coreHandle, 132); },
+    get accept() { return this._domCore.string("element_reflect_string", this._coreHandle, 176); },
     set accept(value) { this.setAttribute("accept", `${value}`); },
-    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 133); },
+    get alt() { return this._domCore.string("element_reflect_string", this._coreHandle, 177); },
     set alt(value) { this.setAttribute("alt", `${value}`); },
-    get dirName() { return this._domCore.string("element_reflect_string", this._coreHandle, 134); },
+    get dirName() { return this._domCore.string("element_reflect_string", this._coreHandle, 178); },
     set dirName(value) { this.setAttribute("dirname", `${value}`); },
-    get formEnctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 135); },
+    get formEnctype() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 179); },
     set formEnctype(value) { this.setAttribute("formenctype", `${value}`); },
-    get formMethod() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 136); },
+    get formMethod() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 180); },
     set formMethod(value) { this.setAttribute("formmethod", `${value}`); },
-    get formNoValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 137) === 1; },
-    set formNoValidate(value) { this._reflectSet(137, value ? 1 : 0); },
-    get formTarget() { return this._domCore.string("element_reflect_string", this._coreHandle, 138); },
+    get formNoValidate() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 181) === 1; },
+    set formNoValidate(value) { this._reflectSet(181, value ? 1 : 0); },
+    get formTarget() { return this._domCore.string("element_reflect_string", this._coreHandle, 182); },
     set formTarget(value) { this.setAttribute("formtarget", `${value}`); },
-    get max() { return this._domCore.string("element_reflect_string", this._coreHandle, 139); },
+    get max() { return this._domCore.string("element_reflect_string", this._coreHandle, 183); },
     set max(value) { this.setAttribute("max", `${value}`); },
-    get maxLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 140); },
-    set maxLength(value) { this._reflectSet(140, +value); },
-    get min() { return this._domCore.string("element_reflect_string", this._coreHandle, 141); },
+    get maxLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 184); },
+    set maxLength(value) { this._reflectSet(184, +value); },
+    get min() { return this._domCore.string("element_reflect_string", this._coreHandle, 185); },
     set min(value) { this.setAttribute("min", `${value}`); },
-    get minLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 142); },
-    set minLength(value) { this._reflectSet(142, +value); },
-    get multiple() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 143) === 1; },
-    set multiple(value) { this._reflectSet(143, value ? 1 : 0); },
-    get pattern() { return this._domCore.string("element_reflect_string", this._coreHandle, 144); },
+    get minLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 186); },
+    set minLength(value) { this._reflectSet(186, +value); },
+    get multiple() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 187) === 1; },
+    set multiple(value) { this._reflectSet(187, value ? 1 : 0); },
+    get pattern() { return this._domCore.string("element_reflect_string", this._coreHandle, 188); },
     set pattern(value) { this.setAttribute("pattern", `${value}`); },
-    get readOnly() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 145) === 1; },
-    set readOnly(value) { this._reflectSet(145, value ? 1 : 0); },
-    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 146) === 1; },
-    set required(value) { this._reflectSet(146, value ? 1 : 0); },
-    get size() { return this._domCore.status("element_reflect_number", this._coreHandle, 147); },
-    set size(value) { this._reflectSet(147, +value); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 148); },
+    get readOnly() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 189) === 1; },
+    set readOnly(value) { this._reflectSet(189, value ? 1 : 0); },
+    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 190) === 1; },
+    set required(value) { this._reflectSet(190, value ? 1 : 0); },
+    get size() { return this._domCore.status("element_reflect_number", this._coreHandle, 191); },
+    set size(value) { this._reflectSet(191, +value); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 192); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get step() { return this._domCore.string("element_reflect_string", this._coreHandle, 149); },
+    get step() { return this._domCore.string("element_reflect_string", this._coreHandle, 193); },
     set step(value) { this.setAttribute("step", `${value}`); },
-    get popoverTargetAction() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 150); },
+    get popoverTargetAction() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 194); },
     set popoverTargetAction(value) { this.setAttribute("popovertargetaction", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 151); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 195); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 152); },
+    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 196); },
     set useMap(value) { this.setAttribute("usemap", `${value}`); },
-    get placeholder() { return this._domCore.string("element_reflect_string", this._coreHandle, 153); },
+    get placeholder() { return this._domCore.string("element_reflect_string", this._coreHandle, 197); },
     set placeholder(value) { this.setAttribute("placeholder", `${value}`); },
   });
   define("HTMLLabelElement", {
-    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 154); },
+    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 198); },
     set htmlFor(value) { this.setAttribute("for", `${value}`); },
   });
   define("HTMLLegendElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 155); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 199); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLLIElement", {
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 156); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 200); },
     set type(value) { this.setAttribute("type", `${value}`); },
   });
   define("HTMLLinkElement", {
-    get href() { return this._domCore.string("element_reflect_url", this._coreHandle, 157); },
+    get href() { return this._domCore.string("element_reflect_url", this._coreHandle, 201); },
     set href(value) { this.setAttribute("href", `${value}`.toWellFormed()); },
-    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 158); },
-    set crossOrigin(value) { this._reflectSet(158, 0, value === null ? null : `${value}`); },
-    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 159); },
+    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 202); },
+    set crossOrigin(value) { this._reflectSet(202, 0, value === null ? null : `${value}`); },
+    get rel() { return this._domCore.string("element_reflect_string", this._coreHandle, 203); },
     set rel(value) { this.setAttribute("rel", `${value}`); },
-    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 160); },
+    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 204); },
     set media(value) { this.setAttribute("media", `${value}`); },
-    get integrity() { return this._domCore.string("element_reflect_string", this._coreHandle, 161); },
+    get integrity() { return this._domCore.string("element_reflect_string", this._coreHandle, 205); },
     set integrity(value) { this.setAttribute("integrity", `${value}`); },
-    get hreflang() { return this._domCore.string("element_reflect_string", this._coreHandle, 162); },
+    get hreflang() { return this._domCore.string("element_reflect_string", this._coreHandle, 206); },
     set hreflang(value) { this.setAttribute("hreflang", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 163); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 207); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get imageSrcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 164); },
+    get imageSrcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 208); },
     set imageSrcset(value) { this.setAttribute("imagesrcset", `${value}`.toWellFormed()); },
-    get imageSizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 165); },
+    get imageSizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 209); },
     set imageSizes(value) { this.setAttribute("imagesizes", `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 166); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 210); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 167); },
+    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 211); },
     set fetchPriority(value) { this.setAttribute("fetchpriority", `${value}`); },
-    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 168); },
+    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 212); },
     set charset(value) { this.setAttribute("charset", `${value}`); },
-    get rev() { return this._domCore.string("element_reflect_string", this._coreHandle, 169); },
+    get rev() { return this._domCore.string("element_reflect_string", this._coreHandle, 213); },
     set rev(value) { this.setAttribute("rev", `${value}`); },
-    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 170); },
+    get target() { return this._domCore.string("element_reflect_string", this._coreHandle, 214); },
     set target(value) { this.setAttribute("target", `${value}`); },
   });
   define("HTMLMarqueeElement", {
-    get behavior() { return this._domCore.string("element_reflect_string", this._coreHandle, 171); },
+    get behavior() { return this._domCore.string("element_reflect_string", this._coreHandle, 215); },
     set behavior(value) { this.setAttribute("behavior", `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 172); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 216); },
     set bgColor(value) { this.setAttribute("bgcolor", `${value}`); },
-    get direction() { return this._domCore.string("element_reflect_string", this._coreHandle, 173); },
+    get direction() { return this._domCore.string("element_reflect_string", this._coreHandle, 217); },
     set direction(value) { this.setAttribute("direction", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 174); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 218); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 175); },
-    set hspace(value) { this._reflectSet(175, +value); },
-    get scrollAmount() { return this._domCore.status("element_reflect_number", this._coreHandle, 176); },
-    set scrollAmount(value) { this._reflectSet(176, +value); },
-    get scrollDelay() { return this._domCore.status("element_reflect_number", this._coreHandle, 177); },
-    set scrollDelay(value) { this._reflectSet(177, +value); },
-    get trueSpeed() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 178) === 1; },
-    set trueSpeed(value) { this._reflectSet(178, value ? 1 : 0); },
-    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 179); },
-    set vspace(value) { this._reflectSet(179, +value); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 180); },
+    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 219); },
+    set hspace(value) { this._reflectSet(219, +value); },
+    get scrollAmount() { return this._domCore.status("element_reflect_number", this._coreHandle, 220); },
+    set scrollAmount(value) { this._reflectSet(220, +value); },
+    get scrollDelay() { return this._domCore.status("element_reflect_number", this._coreHandle, 221); },
+    set scrollDelay(value) { this._reflectSet(221, +value); },
+    get trueSpeed() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 222) === 1; },
+    set trueSpeed(value) { this._reflectSet(222, value ? 1 : 0); },
+    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 223); },
+    set vspace(value) { this._reflectSet(223, +value); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 224); },
     set width(value) { this.setAttribute("width", `${value}`); },
   });
   define("HTMLMediaElement", {
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 181); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 225); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 182); },
-    set crossOrigin(value) { this._reflectSet(182, 0, value === null ? null : `${value}`); },
-    get autoplay() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 183) === 1; },
-    set autoplay(value) { this._reflectSet(183, value ? 1 : 0); },
-    get loop() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 184) === 1; },
-    set loop(value) { this._reflectSet(184, value ? 1 : 0); },
-    get controls() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 185) === 1; },
-    set controls(value) { this._reflectSet(185, value ? 1 : 0); },
-    get defaultMuted() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 186) === 1; },
-    set defaultMuted(value) { this._reflectSet(186, value ? 1 : 0); },
-    get disableRemotePlayback() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 187) === 1; },
-    set disableRemotePlayback(value) { this._reflectSet(187, value ? 1 : 0); },
+    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 226); },
+    set crossOrigin(value) { this._reflectSet(226, 0, value === null ? null : `${value}`); },
+    get autoplay() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 227) === 1; },
+    set autoplay(value) { this._reflectSet(227, value ? 1 : 0); },
+    get loop() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 228) === 1; },
+    set loop(value) { this._reflectSet(228, value ? 1 : 0); },
+    get controls() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 229) === 1; },
+    set controls(value) { this._reflectSet(229, value ? 1 : 0); },
+    get defaultMuted() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 230) === 1; },
+    set defaultMuted(value) { this._reflectSet(230, value ? 1 : 0); },
+    get disableRemotePlayback() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 231) === 1; },
+    set disableRemotePlayback(value) { this._reflectSet(231, value ? 1 : 0); },
   });
   define("HTMLMenuElement", {
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 188) === 1; },
-    set compact(value) { this._reflectSet(188, value ? 1 : 0); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 232) === 1; },
+    set compact(value) { this._reflectSet(232, value ? 1 : 0); },
   });
   define("HTMLMetaElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 189); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 233); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get httpEquiv() { return this._domCore.string("element_reflect_string", this._coreHandle, 190); },
+    get httpEquiv() { return this._domCore.string("element_reflect_string", this._coreHandle, 234); },
     set httpEquiv(value) { this.setAttribute("http-equiv", `${value}`); },
-    get content() { return this._domCore.string("element_reflect_string", this._coreHandle, 191); },
+    get content() { return this._domCore.string("element_reflect_string", this._coreHandle, 235); },
     set content(value) { this.setAttribute("content", `${value}`); },
-    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 192); },
+    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 236); },
     set media(value) { this.setAttribute("media", `${value}`); },
-    get scheme() { return this._domCore.string("element_reflect_string", this._coreHandle, 193); },
+    get scheme() { return this._domCore.string("element_reflect_string", this._coreHandle, 237); },
     set scheme(value) { this.setAttribute("scheme", `${value}`); },
   });
   define("HTMLModElement", {
-    get cite() { return this._domCore.string("element_reflect_url", this._coreHandle, 194); },
+    get cite() { return this._domCore.string("element_reflect_url", this._coreHandle, 238); },
     set cite(value) { this.setAttribute("cite", `${value}`.toWellFormed()); },
-    get dateTime() { return this._domCore.string("element_reflect_string", this._coreHandle, 195); },
+    get dateTime() { return this._domCore.string("element_reflect_string", this._coreHandle, 239); },
     set dateTime(value) { this.setAttribute("datetime", `${value}`); },
   });
   define("HTMLObjectElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 196); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 240); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get data() { return this._domCore.string("element_reflect_url", this._coreHandle, 197); },
+    get data() { return this._domCore.string("element_reflect_url", this._coreHandle, 241); },
     set data(value) { this.setAttribute("data", `${value}`.toWellFormed()); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 198); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 242); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 199); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 243); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 200); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 244); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 201); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 245); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get archive() { return this._domCore.string("element_reflect_string", this._coreHandle, 202); },
+    get archive() { return this._domCore.string("element_reflect_string", this._coreHandle, 246); },
     set archive(value) { this.setAttribute("archive", `${value}`); },
-    get code() { return this._domCore.string("element_reflect_string", this._coreHandle, 203); },
+    get code() { return this._domCore.string("element_reflect_string", this._coreHandle, 247); },
     set code(value) { this.setAttribute("code", `${value}`); },
-    get declare() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 204) === 1; },
-    set declare(value) { this._reflectSet(204, value ? 1 : 0); },
-    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 205); },
-    set hspace(value) { this._reflectSet(205, +value); },
-    get standby() { return this._domCore.string("element_reflect_string", this._coreHandle, 206); },
+    get declare() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 248) === 1; },
+    set declare(value) { this._reflectSet(248, value ? 1 : 0); },
+    get hspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 249); },
+    set hspace(value) { this._reflectSet(249, +value); },
+    get standby() { return this._domCore.string("element_reflect_string", this._coreHandle, 250); },
     set standby(value) { this.setAttribute("standby", `${value}`); },
-    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 207); },
-    set vspace(value) { this._reflectSet(207, +value); },
-    get codeBase() { return this._domCore.string("element_reflect_url", this._coreHandle, 208); },
+    get vspace() { return this._domCore.status("element_reflect_number", this._coreHandle, 251); },
+    set vspace(value) { this._reflectSet(251, +value); },
+    get codeBase() { return this._domCore.string("element_reflect_url", this._coreHandle, 252); },
     set codeBase(value) { this.setAttribute("codebase", `${value}`); },
-    get codeType() { return this._domCore.string("element_reflect_string", this._coreHandle, 209); },
+    get codeType() { return this._domCore.string("element_reflect_string", this._coreHandle, 253); },
     set codeType(value) { this.setAttribute("codetype", `${value}`); },
-    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 210); },
+    get useMap() { return this._domCore.string("element_reflect_string", this._coreHandle, 254); },
     set useMap(value) { this.setAttribute("usemap", `${value}`); },
-    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 211); },
+    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 255); },
     set border(value) { this.setAttribute("border", value === null ? "" : `${value}`); },
   });
   define("HTMLOListElement", {
-    get reversed() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 212) === 1; },
-    set reversed(value) { this._reflectSet(212, value ? 1 : 0); },
-    get start() { return this._domCore.status("element_reflect_number", this._coreHandle, 213); },
-    set start(value) { this._reflectSet(213, +value); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 214); },
+    get reversed() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 256) === 1; },
+    set reversed(value) { this._reflectSet(256, value ? 1 : 0); },
+    get start() { return this._domCore.status("element_reflect_number", this._coreHandle, 257); },
+    set start(value) { this._reflectSet(257, +value); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 258); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 215) === 1; },
-    set compact(value) { this._reflectSet(215, value ? 1 : 0); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 259) === 1; },
+    set compact(value) { this._reflectSet(259, value ? 1 : 0); },
   });
   define("HTMLOptGroupElement", {
-    get label() { return this._domCore.string("element_reflect_string", this._coreHandle, 216); },
+    get label() { return this._domCore.string("element_reflect_string", this._coreHandle, 260); },
     set label(value) { this.setAttribute("label", `${value}`); },
   });
   define("HTMLOptionElement", {
-    get defaultSelected() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 217) === 1; },
-    set defaultSelected(value) { this._reflectSet(217, value ? 1 : 0); },
+    get defaultSelected() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 261) === 1; },
+    set defaultSelected(value) { this._reflectSet(261, value ? 1 : 0); },
   });
   define("HTMLParagraphElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 218); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 262); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLParamElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 219); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 263); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 220); },
+    get value() { return this._domCore.string("element_reflect_string", this._coreHandle, 264); },
     set value(value) { this.setAttribute("value", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 221); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 265); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get valueType() { return this._domCore.string("element_reflect_string", this._coreHandle, 222); },
+    get valueType() { return this._domCore.string("element_reflect_string", this._coreHandle, 266); },
     set valueType(value) { this.setAttribute("valuetype", `${value}`); },
   });
   define("HTMLPreElement", {
-    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 223); },
-    set width(value) { this._reflectSet(223, +value); },
+    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 267); },
+    set width(value) { this._reflectSet(267, +value); },
   });
   define("HTMLQuoteElement", {
-    get cite() { return this._domCore.string("element_reflect_url", this._coreHandle, 224); },
+    get cite() { return this._domCore.string("element_reflect_url", this._coreHandle, 268); },
     set cite(value) { this.setAttribute("cite", `${value}`.toWellFormed()); },
   });
   define("HTMLScriptElement", {
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 225); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 269); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 226); },
+    get charset() { return this._domCore.string("element_reflect_string", this._coreHandle, 270); },
     set charset(value) { this.setAttribute("charset", `${value}`); },
-    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 227); },
-    set crossOrigin(value) { this._reflectSet(227, 0, value === null ? null : `${value}`); },
-    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 228); },
+    get crossOrigin() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 271); },
+    set crossOrigin(value) { this._reflectSet(271, 0, value === null ? null : `${value}`); },
+    get referrerPolicy() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 272); },
     set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); },
-    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 229); },
+    get fetchPriority() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 273); },
     set fetchPriority(value) { this.setAttribute("fetchpriority", `${value}`); },
-    get defer() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 230) === 1; },
-    set defer(value) { this._reflectSet(230, value ? 1 : 0); },
-    get noModule() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 231) === 1; },
-    set noModule(value) { this._reflectSet(231, value ? 1 : 0); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 232); },
+    get defer() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 274) === 1; },
+    set defer(value) { this._reflectSet(274, value ? 1 : 0); },
+    get noModule() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 275) === 1; },
+    set noModule(value) { this._reflectSet(275, value ? 1 : 0); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 276); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get integrity() { return this._domCore.string("element_reflect_string", this._coreHandle, 233); },
+    get integrity() { return this._domCore.string("element_reflect_string", this._coreHandle, 277); },
     set integrity(value) { this.setAttribute("integrity", `${value}`); },
-    get event() { return this._domCore.string("element_reflect_string", this._coreHandle, 234); },
+    get event() { return this._domCore.string("element_reflect_string", this._coreHandle, 278); },
     set event(value) { this.setAttribute("event", `${value}`); },
-    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 235); },
+    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 279); },
     set htmlFor(value) { this.setAttribute("for", `${value}`); },
   });
   define("HTMLSelectElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 236); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 280); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get size() { return this._domCore.status("element_reflect_number", this._coreHandle, 237); },
-    set size(value) { this._reflectSet(237, +value); },
-    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 238) === 1; },
-    set required(value) { this._reflectSet(238, value ? 1 : 0); },
-    get multiple() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 239) === 1; },
-    set multiple(value) { this._reflectSet(239, value ? 1 : 0); },
+    get size() { return this._domCore.status("element_reflect_number", this._coreHandle, 281); },
+    set size(value) { this._reflectSet(281, +value); },
+    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 282) === 1; },
+    set required(value) { this._reflectSet(282, value ? 1 : 0); },
+    get multiple() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 283) === 1; },
+    set multiple(value) { this._reflectSet(283, value ? 1 : 0); },
   });
   define("HTMLSourceElement", {
-    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 240); },
-    set width(value) { this._reflectSet(240, +value); },
-    get height() { return this._domCore.status("element_reflect_number", this._coreHandle, 241); },
-    set height(value) { this._reflectSet(241, +value); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 242); },
+    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 284); },
+    set width(value) { this._reflectSet(284, +value); },
+    get height() { return this._domCore.status("element_reflect_number", this._coreHandle, 285); },
+    set height(value) { this._reflectSet(285, +value); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 286); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 243); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 287); },
     set type(value) { this.setAttribute("type", `${value}`); },
-    get srcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 244); },
+    get srcset() { return this._domCore.string("element_reflect_string", this._coreHandle, 288); },
     set srcset(value) { this.setAttribute("srcset", `${value}`.toWellFormed()); },
-    get sizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 245); },
+    get sizes() { return this._domCore.string("element_reflect_string", this._coreHandle, 289); },
     set sizes(value) { this.setAttribute("sizes", `${value}`); },
-    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 246); },
+    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 290); },
     set media(value) { this.setAttribute("media", `${value}`); },
   });
   define("HTMLStyleElement", {
-    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 247); },
+    get media() { return this._domCore.string("element_reflect_string", this._coreHandle, 291); },
     set media(value) { this.setAttribute("media", `${value}`); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 248); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 292); },
     set type(value) { this.setAttribute("type", `${value}`); },
   });
   define("HTMLTableCaptionElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 249); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 293); },
     set align(value) { this.setAttribute("align", `${value}`); },
   });
   define("HTMLTableCellElement", {
-    get colSpan() { return this._domCore.status("element_reflect_number", this._coreHandle, 250); },
-    set colSpan(value) { this._reflectSet(250, +value); },
-    get rowSpan() { return this._domCore.status("element_reflect_number", this._coreHandle, 251); },
-    set rowSpan(value) { this._reflectSet(251, +value); },
-    get headers() { return this._domCore.string("element_reflect_string", this._coreHandle, 252); },
+    get colSpan() { return this._domCore.status("element_reflect_number", this._coreHandle, 294); },
+    set colSpan(value) { this._reflectSet(294, +value); },
+    get rowSpan() { return this._domCore.status("element_reflect_number", this._coreHandle, 295); },
+    set rowSpan(value) { this._reflectSet(295, +value); },
+    get headers() { return this._domCore.string("element_reflect_string", this._coreHandle, 296); },
     set headers(value) { this.setAttribute("headers", `${value}`); },
-    get scope() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 253); },
+    get scope() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 297); },
     set scope(value) { this.setAttribute("scope", `${value}`); },
-    get abbr() { return this._domCore.string("element_reflect_string", this._coreHandle, 254); },
+    get abbr() { return this._domCore.string("element_reflect_string", this._coreHandle, 298); },
     set abbr(value) { this.setAttribute("abbr", `${value}`); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 255); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 299); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get axis() { return this._domCore.string("element_reflect_string", this._coreHandle, 256); },
+    get axis() { return this._domCore.string("element_reflect_string", this._coreHandle, 300); },
     set axis(value) { this.setAttribute("axis", `${value}`); },
-    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 257); },
+    get height() { return this._domCore.string("element_reflect_string", this._coreHandle, 301); },
     set height(value) { this.setAttribute("height", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 258); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 302); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 259); },
+    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 303); },
     set ch(value) { this.setAttribute("char", `${value}`); },
-    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 260); },
+    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 304); },
     set chOff(value) { this.setAttribute("charoff", `${value}`); },
-    get noWrap() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 261) === 1; },
-    set noWrap(value) { this._reflectSet(261, value ? 1 : 0); },
-    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 262); },
+    get noWrap() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 305) === 1; },
+    set noWrap(value) { this._reflectSet(305, value ? 1 : 0); },
+    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 306); },
     set vAlign(value) { this.setAttribute("valign", `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 263); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 307); },
     set bgColor(value) { this.setAttribute("bgcolor", value === null ? "" : `${value}`); },
   });
   define("HTMLTableColElement", {
-    get span() { return this._domCore.status("element_reflect_number", this._coreHandle, 264); },
-    set span(value) { this._reflectSet(264, +value); },
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 265); },
+    get span() { return this._domCore.status("element_reflect_number", this._coreHandle, 308); },
+    set span(value) { this._reflectSet(308, +value); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 309); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 266); },
+    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 310); },
     set ch(value) { this.setAttribute("char", `${value}`); },
-    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 267); },
+    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 311); },
     set chOff(value) { this.setAttribute("charoff", `${value}`); },
-    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 268); },
+    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 312); },
     set vAlign(value) { this.setAttribute("valign", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 269); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 313); },
     set width(value) { this.setAttribute("width", `${value}`); },
   });
   define("HTMLTableElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 270); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 314); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 271); },
+    get border() { return this._domCore.string("element_reflect_string", this._coreHandle, 315); },
     set border(value) { this.setAttribute("border", `${value}`); },
-    get frame() { return this._domCore.string("element_reflect_string", this._coreHandle, 272); },
+    get frame() { return this._domCore.string("element_reflect_string", this._coreHandle, 316); },
     set frame(value) { this.setAttribute("frame", `${value}`); },
-    get rules() { return this._domCore.string("element_reflect_string", this._coreHandle, 273); },
+    get rules() { return this._domCore.string("element_reflect_string", this._coreHandle, 317); },
     set rules(value) { this.setAttribute("rules", `${value}`); },
-    get summary() { return this._domCore.string("element_reflect_string", this._coreHandle, 274); },
+    get summary() { return this._domCore.string("element_reflect_string", this._coreHandle, 318); },
     set summary(value) { this.setAttribute("summary", `${value}`); },
-    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 275); },
+    get width() { return this._domCore.string("element_reflect_string", this._coreHandle, 319); },
     set width(value) { this.setAttribute("width", `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 276); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 320); },
     set bgColor(value) { this.setAttribute("bgcolor", value === null ? "" : `${value}`); },
-    get cellPadding() { return this._domCore.string("element_reflect_string", this._coreHandle, 277); },
+    get cellPadding() { return this._domCore.string("element_reflect_string", this._coreHandle, 321); },
     set cellPadding(value) { this.setAttribute("cellpadding", value === null ? "" : `${value}`); },
-    get cellSpacing() { return this._domCore.string("element_reflect_string", this._coreHandle, 278); },
+    get cellSpacing() { return this._domCore.string("element_reflect_string", this._coreHandle, 322); },
     set cellSpacing(value) { this.setAttribute("cellspacing", value === null ? "" : `${value}`); },
   });
   define("HTMLTableRowElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 279); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 323); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 280); },
+    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 324); },
     set ch(value) { this.setAttribute("char", `${value}`); },
-    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 281); },
+    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 325); },
     set chOff(value) { this.setAttribute("charoff", `${value}`); },
-    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 282); },
+    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 326); },
     set vAlign(value) { this.setAttribute("valign", `${value}`); },
-    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 283); },
+    get bgColor() { return this._domCore.string("element_reflect_string", this._coreHandle, 327); },
     set bgColor(value) { this.setAttribute("bgcolor", value === null ? "" : `${value}`); },
   });
   define("HTMLTableSectionElement", {
-    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 284); },
+    get align() { return this._domCore.string("element_reflect_string", this._coreHandle, 328); },
     set align(value) { this.setAttribute("align", `${value}`); },
-    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 285); },
+    get ch() { return this._domCore.string("element_reflect_string", this._coreHandle, 329); },
     set ch(value) { this.setAttribute("char", `${value}`); },
-    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 286); },
+    get chOff() { return this._domCore.string("element_reflect_string", this._coreHandle, 330); },
     set chOff(value) { this.setAttribute("charoff", `${value}`); },
-    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 287); },
+    get vAlign() { return this._domCore.string("element_reflect_string", this._coreHandle, 331); },
     set vAlign(value) { this.setAttribute("valign", `${value}`); },
   });
   define("HTMLTemplateElement", {
-    get shadowRootMode() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 288); },
+    get shadowRootMode() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 332); },
     set shadowRootMode(value) { this.setAttribute("shadowrootmode", `${value}`); },
-    get shadowRootDelegatesFocus() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 289) === 1; },
-    set shadowRootDelegatesFocus(value) { this._reflectSet(289, value ? 1 : 0); },
-    get shadowRootClonable() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 290) === 1; },
-    set shadowRootClonable(value) { this._reflectSet(290, value ? 1 : 0); },
-    get shadowRootSerializable() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 291) === 1; },
-    set shadowRootSerializable(value) { this._reflectSet(291, value ? 1 : 0); },
-    get shadowRootCustomElementRegistry() { return this._domCore.string("element_reflect_string", this._coreHandle, 292); },
+    get shadowRootDelegatesFocus() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 333) === 1; },
+    set shadowRootDelegatesFocus(value) { this._reflectSet(333, value ? 1 : 0); },
+    get shadowRootClonable() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 334) === 1; },
+    set shadowRootClonable(value) { this._reflectSet(334, value ? 1 : 0); },
+    get shadowRootSerializable() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 335) === 1; },
+    set shadowRootSerializable(value) { this._reflectSet(335, value ? 1 : 0); },
+    get shadowRootCustomElementRegistry() { return this._domCore.string("element_reflect_string", this._coreHandle, 336); },
     set shadowRootCustomElementRegistry(value) { this.setAttribute("shadowrootcustomelementregistry", `${value}`); },
-    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 293); },
+    get htmlFor() { return this._domCore.string("element_reflect_string", this._coreHandle, 337); },
     set htmlFor(value) { this.setAttribute("for", `${value}`); },
   });
   define("HTMLTextAreaElement", {
-    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 294); },
+    get name() { return this._domCore.string("element_reflect_string", this._coreHandle, 338); },
     set name(value) { this.setAttribute("name", `${value}`); },
-    get rows() { return this._domCore.status("element_reflect_number", this._coreHandle, 295); },
-    set rows(value) { this._reflectSet(295, +value); },
-    get cols() { return this._domCore.status("element_reflect_number", this._coreHandle, 296); },
-    set cols(value) { this._reflectSet(296, +value); },
-    get dirName() { return this._domCore.string("element_reflect_string", this._coreHandle, 297); },
+    get rows() { return this._domCore.status("element_reflect_number", this._coreHandle, 339); },
+    set rows(value) { this._reflectSet(339, +value); },
+    get cols() { return this._domCore.status("element_reflect_number", this._coreHandle, 340); },
+    set cols(value) { this._reflectSet(340, +value); },
+    get dirName() { return this._domCore.string("element_reflect_string", this._coreHandle, 341); },
     set dirName(value) { this.setAttribute("dirname", `${value}`); },
-    get maxLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 298); },
-    set maxLength(value) { this._reflectSet(298, +value); },
-    get minLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 299); },
-    set minLength(value) { this._reflectSet(299, +value); },
-    get readOnly() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 300) === 1; },
-    set readOnly(value) { this._reflectSet(300, value ? 1 : 0); },
-    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 301) === 1; },
-    set required(value) { this._reflectSet(301, value ? 1 : 0); },
-    get wrap() { return this._domCore.string("element_reflect_string", this._coreHandle, 302); },
+    get maxLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 342); },
+    set maxLength(value) { this._reflectSet(342, +value); },
+    get minLength() { return this._domCore.status("element_reflect_number", this._coreHandle, 343); },
+    set minLength(value) { this._reflectSet(343, +value); },
+    get readOnly() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 344) === 1; },
+    set readOnly(value) { this._reflectSet(344, value ? 1 : 0); },
+    get required() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 345) === 1; },
+    set required(value) { this._reflectSet(345, value ? 1 : 0); },
+    get wrap() { return this._domCore.string("element_reflect_string", this._coreHandle, 346); },
     set wrap(value) { this.setAttribute("wrap", `${value}`); },
-    get placeholder() { return this._domCore.string("element_reflect_string", this._coreHandle, 303); },
+    get placeholder() { return this._domCore.string("element_reflect_string", this._coreHandle, 347); },
     set placeholder(value) { this.setAttribute("placeholder", `${value}`); },
   });
   define("HTMLTimeElement", {
-    get dateTime() { return this._domCore.string("element_reflect_string", this._coreHandle, 304); },
+    get dateTime() { return this._domCore.string("element_reflect_string", this._coreHandle, 348); },
     set dateTime(value) { this.setAttribute("datetime", `${value}`); },
   });
   define("HTMLTrackElement", {
-    get kind() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 305); },
+    get kind() { return this._domCore.string("element_reflect_keyword", this._coreHandle, 349); },
     set kind(value) { this.setAttribute("kind", `${value}`); },
-    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 306); },
+    get src() { return this._domCore.string("element_reflect_url", this._coreHandle, 350); },
     set src(value) { this.setAttribute("src", `${value}`.toWellFormed()); },
-    get srclang() { return this._domCore.string("element_reflect_string", this._coreHandle, 307); },
+    get srclang() { return this._domCore.string("element_reflect_string", this._coreHandle, 351); },
     set srclang(value) { this.setAttribute("srclang", `${value}`); },
-    get label() { return this._domCore.string("element_reflect_string", this._coreHandle, 308); },
+    get label() { return this._domCore.string("element_reflect_string", this._coreHandle, 352); },
     set label(value) { this.setAttribute("label", `${value}`); },
-    get default() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 309) === 1; },
-    set default(value) { this._reflectSet(309, value ? 1 : 0); },
+    get default() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 353) === 1; },
+    set default(value) { this._reflectSet(353, value ? 1 : 0); },
   });
   define("HTMLUListElement", {
-    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 310) === 1; },
-    set compact(value) { this._reflectSet(310, value ? 1 : 0); },
-    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 311); },
+    get compact() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 354) === 1; },
+    set compact(value) { this._reflectSet(354, value ? 1 : 0); },
+    get type() { return this._domCore.string("element_reflect_string", this._coreHandle, 355); },
     set type(value) { this.setAttribute("type", `${value}`); },
   });
   define("HTMLVideoElement", {
-    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 312); },
-    set width(value) { this._reflectSet(312, +value); },
-    get height() { return this._domCore.status("element_reflect_number", this._coreHandle, 313); },
-    set height(value) { this._reflectSet(313, +value); },
-    get poster() { return this._domCore.string("element_reflect_url", this._coreHandle, 314); },
+    get width() { return this._domCore.status("element_reflect_number", this._coreHandle, 356); },
+    set width(value) { this._reflectSet(356, +value); },
+    get height() { return this._domCore.status("element_reflect_number", this._coreHandle, 357); },
+    set height(value) { this._reflectSet(357, +value); },
+    get poster() { return this._domCore.string("element_reflect_url", this._coreHandle, 358); },
     set poster(value) { this.setAttribute("poster", `${value}`.toWellFormed()); },
-    get playsInline() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 315) === 1; },
-    set playsInline(value) { this._reflectSet(315, value ? 1 : 0); },
-    get disablePictureInPicture() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 316) === 1; },
-    set disablePictureInPicture(value) { this._reflectSet(316, value ? 1 : 0); },
+    get playsInline() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 359) === 1; },
+    set playsInline(value) { this._reflectSet(359, value ? 1 : 0); },
+    get disablePictureInPicture() { return this._domCore.status("element_reflect_boolean", this._coreHandle, 360) === 1; },
+    set disablePictureInPicture(value) { this._reflectSet(360, value ? 1 : 0); },
   });
 }

@@ -162,7 +162,7 @@ export async function captureDocumentRaster(document, { root, layer = null, envi
   }
   const running = surface.running;
   const previous = {
-    root: surface.selectedRoot,
+    roots: surface.selectedRoots,
     layer: surface.selectedLayer,
     rectangle: surface.visibleRectangle,
     background: surface.background,
@@ -171,7 +171,7 @@ export async function captureDocumentRaster(document, { root, layer = null, envi
   await surface.whenIdle();
   try {
     surface.setSelectedLayer(layer);
-    if (layer === null) surface.setSelectedRoot(root);
+    if (layer === null) surface.setSelectedRoots(root === null ? null : [root]);
     surface.setBackground(placement.backdrop);
     let rectangle = placement.rectangle;
     if (rectangle === null && root !== null) {
@@ -207,7 +207,7 @@ export async function captureDocumentRaster(document, { root, layer = null, envi
   } finally {
     if (!surface._shutdown) {
       surface.setSelectedLayer(previous.layer);
-      if (previous.layer === null) surface.setSelectedRoot(previous.root);
+      if (previous.layer === null) surface.setSelectedRoots(previous.roots);
       surface.setVisibleRectangle(previous.rectangle);
       surface.setBackground(previous.background);
       if (running) surface.start();
@@ -281,4 +281,23 @@ export async function readRasterArtifact(artifact, destination = null) {
     colorEncoding: read.colorEncoding ?? artifact.colorEncoding,
     alphaMode: read.alphaMode ?? artifact.alphaMode,
   });
+}
+
+// The declarations of an element's cascade, for a debugging reader: each
+// declaration that applies to the element (or to its pseudo-element), the
+// highest precedence first, { property, value, shorthand, important, origin ("user-agent" or
+// "author"), specificity: [a, b, c], won, rule }, where `property` is the
+// name that CSS text uses (margin-top, -webkit-text-fill-color, --custom), `won` tells whether
+// it gives the computed property and `rule` is { selector, sheet } for a
+// declaration of a style rule (its sheet a CSSStyleSheet) and null for an inline declaration, a presentational hint or
+// a value the engine sets. A longhand of a shorthand that substitutes var()
+// has the shorthand's name in `shorthand` and the declared tokens as its
+// value; `shorthand` is null otherwise. Rendering never reads this; it runs a cascade of
+// its own for the element and leaves the element's computed style as it is.
+export function inspectCascade(element, pseudoElement = null) {
+  const document = element?.ownerDocument;
+  if (!document?._styleSystem) {
+    throw new TypeError(`inspectCascade requires an element of a Sandom document; got ${String(element)}`);
+  }
+  return document._styleSystem.inspectCascade(element, pseudoElement);
 }

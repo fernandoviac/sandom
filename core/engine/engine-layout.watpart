@@ -416,7 +416,7 @@
     (if (i32.eqz (global.get $shapeStyleSynthesisControls)) (then (return (i32.const 0))))
     (i32.load8_u (i32.add (global.get $shapeStyleSynthesisControls) (local.get $context))))
   (func $paintFontStyle (param $node i32) (result i32)
-    (if (call $shapeStyleSynthesisDisabled (i32.load8_u (i32.add (local.get $node) (global.get $NODE_LANGUAGE))))
+    (if (call $shapeStyleSynthesisDisabled (call $nodeShapeContext (local.get $node)))
       (then (return (i32.const 0))))
     (i32.load8_u (i32.add (local.get $node) (global.get $NODE_FONT_STYLE))))
 
@@ -450,17 +450,29 @@
   ;; The control blocks of the variation keys of the frames of another core,
   ;; by that core's key, or 0. A component that draws those frames installs
   ;; the table. That core's key k is variation key
-  ;; LANGUAGE_TABLE_MAX_ENTRIES + k, so a core that draws its own document
+  ;; EXTERNAL_VARIATION_KEY_BASE + k, so a core that draws its own document
   ;; and the frames of another core keeps both apart.
   (global $externalVariationControls (mut i32) (i32.const 0))
-  (func $shapeVariationControl (param $context i32) (result i32)
-    (if (i32.ge_u (local.get $context) (global.get $LANGUAGE_TABLE_MAX_ENTRIES))
+  ;; The control of shaping context $context, 0 for none.
+  (func $contextVariationControl (param $context i32) (result i32)
+    (if (i32.eqz (global.get $shapeVariationControls)) (then (return (i32.const 0))))
+    (i32.load (i32.add (global.get $shapeVariationControls) (i32.shl (local.get $context) (i32.const 2)))))
+  ;; The document's variation keys: an allocated block of
+  ;; EXTERNAL_VARIATION_KEY_BASE control pointers, key k at k; key 0 is no
+  ;; control. $paintVariationKey assigns them in first-use order.
+  (global $documentVariationKeyControls (mut i32) (i32.const 0))
+  (global $documentVariationKeyCount (mut i32) (i32.const 1))
+  ;; The control of variation key $key, 0 for none: a document key below
+  ;; EXTERNAL_VARIATION_KEY_BASE, or a key of the frames of another core.
+  (func $shapeVariationControl (param $key i32) (result i32)
+    (if (i32.ge_u (local.get $key) (global.get $EXTERNAL_VARIATION_KEY_BASE))
       (then
         (if (i32.eqz (global.get $externalVariationControls)) (then (return (i32.const 0))))
         (return (i32.load (i32.add (global.get $externalVariationControls)
-          (i32.shl (i32.sub (local.get $context) (global.get $LANGUAGE_TABLE_MAX_ENTRIES)) (i32.const 2)))))))
-    (if (i32.eqz (global.get $shapeVariationControls)) (then (return (i32.const 0))))
-    (i32.load (i32.add (global.get $shapeVariationControls) (i32.shl (local.get $context) (i32.const 2)))))
+          (i32.shl (i32.sub (local.get $key) (global.get $EXTERNAL_VARIATION_KEY_BASE)) (i32.const 2)))))))
+    (if (i32.or (i32.eqz (local.get $key)) (i32.ge_u (local.get $key) (global.get $documentVariationKeyCount)))
+      (then (return (i32.const 0))))
+    (i32.load (i32.add (global.get $documentVariationKeyControls) (i32.shl (local.get $key) (i32.const 2)))))
   ;; Whether variation controls $first and $second (0 for none) are equal:
   ;; an 8-byte header {pair count, optical sizing none} and 8 bytes per
   ;; {tag, value} pair.
@@ -479,28 +491,42 @@
       (br $words)))
     (i32.const 1))
   ;; The variation key of the glyphs that shaping context $context paints:
-  ;; 0 when it has no variation control, else the first context with an
-  ;; equal control. Contexts are never removed, so a key names one control
-  ;; for the life of the engine, and equal controls share one key.
+  ;; 0 when it has no variation control, else the document key of an equal
+  ;; control, assigned on its first use. Contexts are never removed, so a
+  ;; key names one control for the life of the engine, and equal controls
+  ;; share one key. A document with more distinct variation controls than
+  ;; its keys traps.
   (func $paintVariationKey (param $context i32) (result i32)
-    (local $control i32) (local $index i32)
-    (local.set $control (call $shapeVariationControl (local.get $context)))
+    (local $control i32) (local $key i32)
+    (local.set $control (call $contextVariationControl (local.get $context)))
     (if (i32.eqz (local.get $control)) (then (return (i32.const 0))))
-    (local.set $index (i32.const 1))
-    (loop $contexts
-      (if (call $variationControlsEqual (call $shapeVariationControl (local.get $index)) (local.get $control))
-        (then (return (local.get $index))))
-      (local.set $index (i32.add (local.get $index) (i32.const 1)))
-      (br_if $contexts (i32.le_u (local.get $index) (local.get $context))))
-    (unreachable))
+    (if (i32.eqz (global.get $documentVariationKeyControls))
+      (then
+        (global.set $documentVariationKeyControls
+          (call $hb_malloc (i32.shl (global.get $EXTERNAL_VARIATION_KEY_BASE) (i32.const 2))))
+        ;; The allocator reports exhaustion with a null pointer.
+        (if (i32.eqz (global.get $documentVariationKeyControls)) (then (unreachable)))))
+    (local.set $key (i32.const 1))
+    (block $missing (loop $keys
+      (br_if $missing (i32.ge_u (local.get $key) (global.get $documentVariationKeyCount)))
+      (if (call $variationControlsEqual (call $shapeVariationControl (local.get $key)) (local.get $control))
+        (then (return (local.get $key))))
+      (local.set $key (i32.add (local.get $key) (i32.const 1)))
+      (br $keys)))
+    (if (i32.ge_u (local.get $key) (global.get $EXTERNAL_VARIATION_KEY_BASE)) (then (unreachable)))
+    (i32.store (i32.add (global.get $documentVariationKeyControls) (i32.shl (local.get $key) (i32.const 2))) (local.get $control))
+    (global.set $documentVariationKeyCount (i32.add (local.get $key) (i32.const 1)))
+    (local.get $key))
   ;; The variation control of variation key $key (0 for none), for hosts
   ;; that describe a text command.
   (func (export "text_variation_control") (param $key i32) (result i32)
     (if (i32.ge_u (local.get $key) (global.get $VARIATION_KEY_LIMIT)) (then (unreachable)))
     (call $shapeVariationControl (local.get $key)))
-  ;; The shaping context of $node (NODE_LANGUAGE).
+  ;; The shaping context of $node: NODE_LANGUAGE, the low byte, and
+  ;; NODE_LANGUAGE_HIGH.
   (func $nodeShapeContext (param $node i32) (result i32)
-    (i32.load8_u (i32.add (local.get $node) (global.get $NODE_LANGUAGE))))
+    (i32.or (i32.load8_u (i32.add (local.get $node) (global.get $NODE_LANGUAGE)))
+      (i32.shl (i32.load8_u (i32.add (local.get $node) (global.get $NODE_LANGUAGE_HIGH))) (i32.const 8))))
 
   ;; The CSS size after font-size-adjust, before font-cache quantization.
   ;; Registered font bytes follow Blink's custom-face path: resolve the
@@ -521,7 +547,7 @@
     (local $size f32) (local $control i64) (local $metric i32) (local $target f32)
     (local $primary i32) (local $entry i32) (local $descriptionSize f32) (local $adjustedSize f32)
     (local.set $size (f32.load (i32.add (local.get $node) (global.get $NODE_FONT_SIZE))))
-    (local.set $control (call $shapeSizeAdjustment (i32.load8_u (i32.add (local.get $node) (global.get $NODE_LANGUAGE)))))
+    (local.set $control (call $shapeSizeAdjustment (call $nodeShapeContext (local.get $node))))
     (if (i64.eqz (local.get $control)) (then (return (local.get $size))))
     (if (f32.eq (local.get $size) (f32.const 0)) (then (return (f32.const 0))))
     (local.set $primary (call $nodePrimaryFont (local.get $node)))
@@ -562,7 +588,7 @@
   (func $usedFontSizeForFace (param $node i32) (param $font i32) (result f32)
     (call $effectiveFontSize (call $adjustedFontSize (local.get $node) (local.get $font))))
   (func $usedFontSize (param $node i32) (result f32)
-    (if (i64.eqz (call $shapeSizeAdjustment (i32.load8_u (i32.add (local.get $node) (global.get $NODE_LANGUAGE)))))
+    (if (i64.eqz (call $shapeSizeAdjustment (call $nodeShapeContext (local.get $node))))
       (then (return (call $effectiveFontSize (f32.load (i32.add (local.get $node) (global.get $NODE_FONT_SIZE)))))))
     (call $usedFontSizeForFace (local.get $node) (call $nodePrimaryFont (local.get $node))))
 
@@ -999,20 +1025,25 @@
     (i32.store (i32.add (local.get $node) (global.get $NODE_CHANGED_GEN)) (local.get $generation)))
 
   ;; Stamps a row that a sample or a restored base changed with a
-  ;; generation that the last layout did not see. Inside a frame, before
-  ;; its layout, that is the current generation. After a layout at the
-  ;; current generation (a cancel, a style change's tick or a remap between
-  ;; frames), it is the next generation, which the next frame or
-  ;; analytical layout takes: an unchanged row keeps its stamp, and the
-  ;; layout lays the node out again. At the last generation, the next
-  ;; advance rebases every stamp and lays out every node.
-  (func $animationStampChanged (param $node i32)
+  ;; generation that the last layout and the last paint did not see.
+  ;; Inside a frame, before its layout and paint, that is the current
+  ;; generation. After a layout or a paint at the current generation (a
+  ;; cancel, a style change's tick or a remap between frames; a retained
+  ;; frame paints without a layout), it is the next generation, which the
+  ;; next frame or analytical layout takes: an unchanged row keeps its
+  ;; stamp, the layout lays the node out again, and the paint classifies
+  ;; it ($retainedFrameNode). At the last generation, the next advance
+  ;; rebases every stamp and lays out every node.
+  (func $animationStampGeneration (result i32)
     (local $generation i32)
     (local.set $generation (i32.load (i32.add (global.get $HEADER_BASE) (global.get $HEADER_GENERATION))))
-    (call $animationStampChangedAt (local.get $node)
-      (select (i32.add (local.get $generation) (i32.const 1)) (local.get $generation)
-        (i32.and (i32.eq (local.get $generation) (global.get $layoutGeneration))
-          (i32.ne (local.get $generation) (i32.const -1))))))
+    (select (i32.add (local.get $generation) (i32.const 1)) (local.get $generation)
+      (i32.and
+        (i32.or (i32.eq (local.get $generation) (global.get $layoutGeneration))
+          (i32.eq (local.get $generation) (global.get $lastPaintedGen)))
+        (i32.ne (local.get $generation) (i32.const -1)))))
+  (func $animationStampChanged (param $node i32)
+    (call $animationStampChangedAt (local.get $node) (call $animationStampGeneration)))
 
   ;; Whether a sample of animated $property changes only what paint reads:
   ;; background-color (13), color (16) and outline-color (31). No layout
@@ -1028,12 +1059,7 @@
   ;; changed with the generation $animationStampChanged would give it, in
   ;; its paint generation (NODE_PAINT_GEN): its layout generation stays.
   (func $animationStampPainted (param $node i32)
-    (local $generation i32)
-    (local.set $generation (i32.load (i32.add (global.get $HEADER_BASE) (global.get $HEADER_GENERATION))))
-    (i32.store (i32.add (local.get $node) (global.get $NODE_PAINT_GEN))
-      (select (i32.add (local.get $generation) (i32.const 1)) (local.get $generation)
-        (i32.and (i32.eq (local.get $generation) (global.get $layoutGeneration))
-          (i32.ne (local.get $generation) (i32.const -1))))))
+    (i32.store (i32.add (local.get $node) (global.get $NODE_PAINT_GEN)) (call $animationStampGeneration)))
 
   ;; The stamp of a change of $property's value in the row at $node.
   (func $animationStampProperty (param $node i32) (param $property i32)
@@ -1133,14 +1159,20 @@
     (i32.const 4))
 
   ;; The animation properties whose animated value the DOM core's computed
-  ;; resolution owns (font-size: an element's lengths and its children
-  ;; depend on it; animation-dependencies.watpart). Their tracks hold the
-  ;; timing and send the lifecycle events; the row takes the animated value
-  ;; from the scene build, so a track neither restores a base into it nor
-  ;; writes a sample.
-  (global $ANIMATION_PROPERTY_FONT_SIZE i32 (i32.const 24))
+  ;; resolution owns (animation-dependencies.watpart): font-size, which an
+  ;; element's lengths and its children depend on, and letter-spacing and
+  ;; word-spacing, which the text runs of the element and of its children
+  ;; take from its computed values and which have no field in a node row.
+  ;; Their tracks hold the timing and send the lifecycle events; the row
+  ;; takes the animated value from the scene build, so a track neither
+  ;; restores a base into it nor writes a sample.
+  (global $ANIMATION_PROPERTY_FONT_SIZE i32 (i32.const 24)) (; host ;)
+  (global $ANIMATION_PROPERTY_LETTER_SPACING i32 (i32.const 39)) (; host ;)
+  (global $ANIMATION_PROPERTY_WORD_SPACING i32 (i32.const 40)) (; host ;)
   (func $animationPropertyComputed (param $property i32) (result i32)
-    (i32.eq (local.get $property) (global.get $ANIMATION_PROPERTY_FONT_SIZE)))
+    (i32.or (i32.eq (local.get $property) (global.get $ANIMATION_PROPERTY_FONT_SIZE))
+      (i32.or (i32.eq (local.get $property) (global.get $ANIMATION_PROPERTY_LETTER_SPACING))
+        (i32.eq (local.get $property) (global.get $ANIMATION_PROPERTY_WORD_SPACING)))))
 
   (func $animationRestoreBase (param $record i32) (param $node i32) (result i32)
     (local $property i32) (local $kind i32)
@@ -1212,9 +1244,14 @@
           (then (local.set $changed (i32.const 1))))
         (i32.store8 (i32.add (local.get $node) (local.get $tagOffset))
           (i32.load8_u offset=58 (local.get $record)))))
-    ;; A margin's base holds its auto flag second (record+64).
+    ;; A margin's base holds its auto flag second (record+64) and its
+    ;; percentage in percent units third (record+68).
     (if (call $animationMarginAutoBit (local.get $property))
       (then
+        (local.set $percentageOffset (i32.add (local.get $destination) (global.get $EDGE_PERCENT_DELTA)))
+        (if (i32.ne (i32.load (local.get $percentageOffset)) (i32.load offset=68 (local.get $record)))
+          (then (local.set $changed (i32.const 1))))
+        (i32.store (local.get $percentageOffset) (i32.load offset=68 (local.get $record)))
         (local.set $length (i32.load8_u (i32.add (local.get $node) (global.get $NODE_MARGIN_AUTO))))
         (local.set $i (select
           (i32.or (local.get $length) (call $animationMarginAutoBit (local.get $property)))
@@ -1477,45 +1514,69 @@
       (call $animationFrameComposite (local.get $record) (local.get $to)) (i32.const 0))))
     (f32.add (local.get $start) (f32.mul (f32.sub (local.get $end) (local.get $start)) (local.get $progress))))
 
-  ;; A margin track's sample. Each keyframe holds pixels and an auto flag
-  ;; (values 0 and 1). Two lengths interpolate (an additive track adds the
-  ;; value beneath it); a pair with an auto margin is discrete and flips at
-  ;; progress 0.5 (css-values-4, "not interpolable"). An auto sample sets
-  ;; the side's NODE_MARGIN_AUTO bit, a length clears it.
+  ;; A margin track's sample. Each keyframe holds pixels, an auto flag and
+  ;; a percentage as a fraction (values 0, 1 and 2). Two lengths
+  ;; interpolate their pixels and their percentages (an additive track adds
+  ;; the value beneath it); a pair with an auto margin is discrete and flips
+  ;; at progress 0.5 (css-values-4, "not interpolable"). An auto sample sets
+  ;; the side's NODE_MARGIN_AUTO bit, a length clears it. The percentage
+  ;; lands in percent units in the side's percentage field, which layout
+  ;; resolves against the containing block ($edgeUsed).
   (func $animationWriteMarginSample
     (param $record i32) (param $from i32) (param $to i32) (param $progress f32)
     (param $node i32) (param $property i32) (result i32)
     (local $bit i32) (local $flags i32) (local $auto i32) (local $value f32) (local $selected i32)
-    (local $destination i32) (local $changed i32)
+    (local $destination i32) (local $changed i32) (local $percentageField i32) (local $percentage f32)
     (local $underlyingWeight f32)
     (local.set $underlyingWeight
       (call $animationUnderlyingWeight (local.get $record) (local.get $from) (local.get $to) (local.get $progress)))
     (local.set $bit (call $animationMarginAutoBit (local.get $property)))
     (local.set $destination (i32.add (local.get $node) (call $animationPropertyValueOffset (local.get $property))))
+    (local.set $percentageField (i32.add (local.get $destination) (global.get $EDGE_PERCENT_DELTA)))
     (local.set $value (f32.load (local.get $destination)))
+    (local.set $percentage (f32.load (local.get $percentageField)))
     (if (i32.or (f32.ne (f32.load offset=28 (local.get $from)) (f32.const 0))
           (f32.ne (f32.load offset=28 (local.get $to)) (f32.const 0)))
       (then
         (local.set $selected (select (local.get $from) (local.get $to) (f32.lt (local.get $progress) (f32.const 0.5))))
         (local.set $auto (f32.ne (f32.load offset=28 (local.get $selected)) (f32.const 0)))
-        (if (i32.eqz (local.get $auto)) (then (local.set $value (f32.load offset=24 (local.get $selected))))))
+        (if (i32.eqz (local.get $auto))
+          (then
+            (local.set $value (f32.load offset=24 (local.get $selected)))
+            (local.set $percentage (f32.mul (f32.load offset=32 (local.get $selected)) (f32.const 100))))))
       (else
         (local.set $value (f32.add (f32.load offset=24 (local.get $from))
           (f32.mul (f32.sub (f32.load offset=24 (local.get $to)) (f32.load offset=24 (local.get $from))) (local.get $progress))))
+        ;; In f64, narrowed once, as Blink interpolates lengths in double:
+        ;; -40% to 100% halfway is 30% exactly, not 29.999998%.
+        (local.set $percentage (f32.demote_f64 (f64.mul (f64.const 100)
+          (f64.add (f64.promote_f32 (f32.load offset=32 (local.get $from)))
+            (f64.mul
+              (f64.sub (f64.promote_f32 (f32.load offset=32 (local.get $to))) (f64.promote_f32 (f32.load offset=32 (local.get $from))))
+              (f64.promote_f32 (local.get $progress)))))))
         (if (f32.ne (local.get $underlyingWeight) (f32.const 0))
-          (then (local.set $value (f32.add (local.get $value)
-            (f32.mul (local.get $underlyingWeight)
-              (if (result f32) (call $animationHasEarlierEffect (local.get $record))
-                (then (f32.load (local.get $destination)))
-                (else (f32.load offset=60 (local.get $record)))))))))))
+          (then
+            (local.set $value (f32.add (local.get $value)
+              (f32.mul (local.get $underlyingWeight)
+                (if (result f32) (call $animationHasEarlierEffect (local.get $record))
+                  (then (f32.load (local.get $destination)))
+                  (else (f32.load offset=60 (local.get $record)))))))
+            (local.set $percentage (f32.add (local.get $percentage)
+              (f32.mul (local.get $underlyingWeight)
+                (if (result f32) (call $animationHasEarlierEffect (local.get $record))
+                  (then (f32.load (local.get $percentageField)))
+                  (else (f32.load offset=68 (local.get $record)))))))))))
     (local.set $flags (i32.load8_u (i32.add (local.get $node) (global.get $NODE_MARGIN_AUTO))))
     (local.set $flags (select (i32.or (local.get $flags) (local.get $bit))
       (i32.and (local.get $flags) (i32.xor (local.get $bit) (i32.const -1))) (local.get $auto)))
     (local.set $changed (i32.or
       (i32.ne (i32.load8_u (i32.add (local.get $node) (global.get $NODE_MARGIN_AUTO))) (local.get $flags))
-      (i32.ne (i32.load (local.get $destination)) (i32.reinterpret_f32 (local.get $value)))))
+      (i32.or
+        (i32.ne (i32.load (local.get $destination)) (i32.reinterpret_f32 (local.get $value)))
+        (i32.ne (i32.load (local.get $percentageField)) (i32.reinterpret_f32 (local.get $percentage))))))
     (i32.store8 (i32.add (local.get $node) (global.get $NODE_MARGIN_AUTO)) (local.get $flags))
     (f32.store (local.get $destination) (local.get $value))
+    (f32.store (local.get $percentageField) (local.get $percentage))
     (if (local.get $changed) (then (call $animationStampChanged (local.get $node))))
     (local.get $changed))
 
@@ -1766,6 +1827,7 @@
   (func $animationTiming (param $record i32) (param $time f64) (result i32)
     (local $flags i32) (local $localTime f64) (local $duration f64) (local $iterationCount f32)
     (local $total f64) (local $iteration i32) (local $progress f32) (local $direction i32) (local $phase i32)
+    (local $iterations f64) (local $overall f64) (local $simple f64) (local $index f64)
     (local.set $flags (i32.load8_u offset=5 (local.get $record)))
     (local.set $localTime (f64.sub
       (f64.sub
@@ -1775,11 +1837,20 @@
       (f64.load offset=40 (local.get $record))))
     (local.set $duration (f64.load offset=32 (local.get $record)))
     (local.set $iterationCount (f32.load offset=48 (local.get $record)))
+    (local.set $iterations (if (result f64) (f32.lt (local.get $iterationCount) (f32.const 0))
+      (then (f64.const inf)) (else (f64.promote_f32 (local.get $iterationCount)))))
     (local.set $total (if (result f64) (f32.lt (local.get $iterationCount) (f32.const 0))
       (then (f64.const inf))
-      (else (f64.mul (local.get $duration) (f64.promote_f32 (local.get $iterationCount))))))
+      (else (f64.mul (local.get $duration) (local.get $iterations)))))
     (global.set $animationLocalTime (local.get $localTime))
     (global.set $animationTotal (local.get $total))
+    ;; The overall progress (Web Animations 1, 4.8.3): the iteration start
+    ;; ($animationIterationStarts) before the active interval, the iteration start plus
+    ;; the iteration count after it, and the iteration start plus the
+    ;; active time over the duration in it.
+    (if (global.get $animationIterationStarts)
+      (then (local.set $overall (f64.promote_f32 (f32.load (i32.add (global.get $animationIterationStarts)
+        (i32.shl (call $animationTrackIndexOf (local.get $record)) (i32.const 2))))))))
     (if (f64.lt (local.get $localTime) (f64.const 0))
       (then
         (if (i32.eqz (i32.and (local.get $flags) (i32.const 2))) (then (return (i32.const 0))))
@@ -1789,23 +1860,29 @@
           (then
             (if (i32.eqz (i32.and (local.get $flags) (i32.const 1))) (then (return (i32.const 4))))
             (local.set $phase (i32.const 3))
-            ;; An iteration index beyond the 32-bit range saturates; the
-            ;; progress within the iteration does not depend on it.
-            (local.set $iteration (i32.trunc_sat_f32_u
-              (f32.max (f32.const 0) (f32.sub (f32.ceil (local.get $iterationCount)) (f32.const 1)))))
-            (local.set $progress
-              (if (result f32) (f32.eq (local.get $iterationCount) (f32.floor (local.get $iterationCount)))
-                (then (f32.const 1))
-                (else (f32.sub (local.get $iterationCount) (f32.floor (local.get $iterationCount)))))))
+            (local.set $overall (f64.add (local.get $overall) (local.get $iterations))))
           (else
             (local.set $phase (i32.const 2))
-            (if (f64.le (local.get $duration) (f64.const 0))
-              (then (local.set $progress (f32.const 1)))
-              (else
-                (local.set $iteration (i32.trunc_sat_f64_u (f64.floor (f64.div (local.get $localTime) (local.get $duration)))))
-                (local.set $progress (f32.demote_f64
-                  (f64.sub (f64.div (local.get $localTime) (local.get $duration))
-                    (f64.floor (f64.div (local.get $localTime) (local.get $duration))))))))))))
+            (local.set $overall (f64.add (local.get $overall)
+              (if (result f64) (f64.le (local.get $duration) (f64.const 0))
+                (then (local.get $iterations))
+                (else (f64.div (local.get $localTime) (local.get $duration))))))))))
+    ;; The simple iteration progress and the current iteration (4.8.4 and
+    ;; 4.8.5): an iteration that ends exactly at the end of the active
+    ;; interval has progress 1 in its own iteration. An iteration index
+    ;; beyond the 32-bit range saturates; the progress within the
+    ;; iteration does not depend on it.
+    (local.set $index (f64.floor (local.get $overall)))
+    (local.set $simple (f64.sub (local.get $overall) (local.get $index)))
+    (if (i32.and (f64.eq (local.get $simple) (f64.const 0))
+          (i32.and (i32.ge_u (local.get $phase) (i32.const 2))
+            (i32.and (f64.ne (local.get $iterations) (f64.const 0))
+              (i32.or (i32.eq (local.get $phase) (i32.const 3)) (f64.le (local.get $duration) (f64.const 0))))))
+      (then
+        (local.set $simple (f64.const 1))
+        (local.set $index (f64.sub (local.get $index) (f64.const 1)))))
+    (local.set $iteration (i32.trunc_sat_f64_u (f64.max (f64.const 0) (local.get $index))))
+    (local.set $progress (f32.demote_f64 (local.get $simple)))
     ;; Direction bits: 0 normal, 1 reverse, 2 alternate, 3 alternate-reverse.
     (local.set $direction (i32.and (i32.shr_u (local.get $flags) (i32.const 2)) (i32.const 3)))
     (if (i32.or
@@ -2423,6 +2500,11 @@
     (call $resolveNodeTransform (local.get $node) (local.get $boxW) (local.get $boxH))
     (call $animationSampleTransform (local.get $record) (local.get $keyIndex) (local.get $progress)
       (local.get $boxW) (local.get $boxH))
+    ;; An SVG shape has no laid-out box: its transform-origin resolves
+    ;; against its nearest viewport (transform-box: view-box), which paint
+    ;; knows. Its sample stays unfolded, and $resolveAnimatedTransforms
+    ;; writes it as a CSS-form transform that paint folds there.
+    (if (call $animationSvgShape (local.get $node)) (then (return)))
     (local.set $originDeltaX
       (f32.add
         (f32.load (i32.add (local.get $node) (global.get $NODE_TRANSFORM_ORIGIN_X)))
@@ -2553,6 +2635,11 @@
               (f32.store (i32.add (local.get $destination) (i32.const 12)) (global.get $animationD))
               (f32.store (i32.add (local.get $destination) (i32.const 16)) (global.get $animationE))
               (f32.store (i32.add (local.get $destination) (i32.const 20)) (global.get $animationF))
+              ;; An SVG shape's sample is unfolded: paint resolves it as a
+              ;; CSS-form transform about its nearest viewport.
+              (if (call $animationSvgShape (local.get $node)) (then
+                (memory.fill (i32.add (local.get $node) (global.get $NODE_TRANSFORM_PERCENT)) (i32.const 0) (i32.const 16))
+                (i32.store8 (i32.add (local.get $node) (global.get $NODE_TRANSFORM_KIND)) (i32.const 1))))
               ;; The layout of this generation ran before the resolution,
               ;; which paints at this generation.
               (call $animationStampChangedAt (local.get $node)
@@ -2561,6 +2648,11 @@
       (local.set $trackIndex (i32.add (local.get $trackIndex) (i32.const 1)))
       (br $resolve)))
     (local.get $writes))
+;; Whether the node at $node is an SVG shape or group (DISPLAY_SVG_SHAPE),
+  ;; which layout gives no box and paint transforms about its nearest
+  ;; viewport ($nodeOwnAffine).
+  (func $animationSvgShape (param $node i32) (result i32)
+    (i32.eq (i32.load8_u (i32.add (local.get $node) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_SVG_SHAPE)))
   ;; Node index → computed-box pointer.
   (func $boxPtrOf (param $nodeIndex i32) (result i32)
     (i32.add (global.get $COMPUTED_BOX_BUFFER_BASE)
@@ -2643,7 +2735,7 @@
     (local.set $weight (i32.load16_u (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_WEIGHT))))
     (if (i32.eqz (local.get $weight)) (then (local.set $weight (local.get $weightDefault))))
     (local.set $width (f32.load (i32.add (call $fontVariationPtr (local.get $fontPtr)) (global.get $FONT_VARIATION_OFFSET_WIDTH))))
-    (local.set $control (call $shapeVariationControl (local.get $context)))
+    (local.set $control (call $contextVariationControl (local.get $context)))
     (if (local.get $control)
       (then
         (local.set $authored (i32.load (local.get $control)))
@@ -2867,7 +2959,7 @@
   ;; segment-property guess stays.
   (func $shapeSetLanguage (param $buffer i32) (param $nodePtr i32)
     (local $index i32) (local $entry i32) (local $override i32)
-    (local.set $index (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LANGUAGE))))
+    (local.set $index (call $nodeShapeContext (local.get $nodePtr)))
     (if (i32.eqz (local.get $index)) (then (return)))
     (local.set $override (call $shapeLanguageOverride (local.get $index)))
     (if (local.get $override)
@@ -2887,7 +2979,7 @@
   ;; The CJK languages take Hangul, Hiragana and Han.
   (func $shapeSetLocaleScript (param $buffer i32) (param $nodePtr i32) (param $text i32) (param $start i32) (param $end i32)
     (local $index i32) (local $entry i32) (local $length i32) (local $byte i32) (local $first i32) (local $second i32)
-    (local.set $index (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LANGUAGE))))
+    (local.set $index (call $nodeShapeContext (local.get $nodePtr)))
     (if (i32.eqz (local.get $index)) (then (return)))
     (local.set $entry (i32.add (global.get $LANGUAGE_TABLE_BASE)
       (i32.mul (local.get $index) (global.get $LANGUAGE_TABLE_ENTRY_SIZE))))
@@ -2936,7 +3028,7 @@
     (local $entry i32) (local $pairs i32) (local $count i32) (local $variants i32)
     (local $spaced i32) (local $index i32) (local $tag i32) (local $needed i32)
     (local.set $entry (i32.add (global.get $LANGUAGE_TABLE_FEATURES_BASE)
-      (i32.mul (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LANGUAGE)))
+      (i32.mul (call $nodeShapeContext (local.get $nodePtr))
         (global.get $LANGUAGE_TABLE_FEATURES_ENTRY_SIZE))))
     (local.set $pairs (i32.load (local.get $entry)))
     (local.set $count (i32.load16_u (i32.add (local.get $entry) (global.get $LANGUAGE_TABLE_FEATURES_OFFSET_COUNT))))
@@ -3436,7 +3528,7 @@
           ;; the node's content language (NODE_LANGUAGE).
           (local.set $runFont (call $registryFallbackFont (local.get $nodePtr)
             (call $bidiUtf8CodePoint (i32.add (local.get $text) (local.get $rangeStart)))
-            (call $coverageLanguage (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LANGUAGE))))))
+            (call $coverageLanguage (call $nodeShapeContext (local.get $nodePtr)))))
           (if (i32.ge_s (local.get $runFont) (i32.const 0))
             (then (call $fontApplyVariations (call $fontTableEntry (local.get $runFont))
               (f32.div (call $adjustedFontSize (local.get $nodePtr) (local.get $runFont))
@@ -3720,7 +3812,6 @@
   ;; breaks the run, so that the level bytes of a run are contiguous.
   (func $shapeSegmentsPrepare (param $rootIndex i32)
     (local $rootPtr i32) (local $childCount i32) (local $firstChild i32) (local $childIndex i32)
-    (local $index i32) (local $last i32)
     (global.set $shapeSegmentCount (i32.const 0))
     (global.set $shapeSegmentCursor (i32.const 0))
     (global.set $shapeSegmentBreak (i32.const 1))
@@ -3735,8 +3826,12 @@
           (call $shapeSegmentsCollect (i32.add (local.get $firstChild) (local.get $childIndex)))
           (local.set $childIndex (i32.add (local.get $childIndex) (i32.const 1)))
           (br $children)))))
-    ;; An entry is the last member of its run when the next entry starts
-    ;; another run.
+    (call $shapeSegmentsMarkLast))
+
+  ;; Gives each entry of the list the last member of its run: an entry is
+  ;; the last member when the next entry starts another run.
+  (func $shapeSegmentsMarkLast
+    (local $index i32) (local $last i32)
     (local.set $index (global.get $shapeSegmentCount))
     (block $done (loop $entries
       (br_if $done (i32.eqz (local.get $index)))
@@ -3893,8 +3988,8 @@
             (i32.ne (i32.load8_u (i32.add (local.get $a) (global.get $NODE_FONT_STYLE)))
               (i32.load8_u (i32.add (local.get $b) (global.get $NODE_FONT_STYLE)))))
           (i32.or
-            (i32.ne (i32.load8_u (i32.add (local.get $a) (global.get $NODE_LANGUAGE)))
-              (i32.load8_u (i32.add (local.get $b) (global.get $NODE_LANGUAGE))))
+            (i32.ne (call $nodeShapeContext (local.get $a))
+              (call $nodeShapeContext (local.get $b)))
             (i32.ne
               (i32.and (i32.load8_u (i32.add (local.get $a) (global.get $NODE_LINE_BREAK))) (global.get $TEXT_SPACING_TRIM_MASK))
               (i32.and (i32.load8_u (i32.add (local.get $b) (global.get $NODE_LINE_BREAK))) (global.get $TEXT_SPACING_TRIM_MASK)))))
@@ -5227,7 +5322,8 @@
   ;; The object bounding box of the SVG text node $nodeIndex in its user
   ;; space (left, top, right, bottom), as Blink's SVG text fragments give
   ;; it: its line from the start its anchor places at x, and from its
-  ;; baseline y less the primary font's ascent to y plus its descent. Blink
+  ;; baseline, y shifted by its dominant-baseline ($svgTextBaselineShift),
+  ;; less the primary font's ascent to that baseline plus its descent. Blink
   ;; lays SVG text out in a font of $screenScale times its size (the scale
   ;; of its transform to the screen, LayoutSVGInlineText's scaled font),
   ;; floored to 0.01 px as FontDescription::EffectiveFontSize does: the
@@ -5271,7 +5367,8 @@
       (then (local.set $left (f32.sub (local.get $left) (f32.div (local.get $width) (f32.const 2))))))
     (if (i32.eq (local.get $anchor) (global.get $SVG_TEXT_ANCHOR_END))
       (then (local.set $left (f32.sub (local.get $left) (local.get $width)))))
-    (local.set $y (f32.mul (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_Y))) (local.get $screenScale)))
+    (local.set $y (f32.add (f32.mul (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_Y))) (local.get $screenScale))
+      (call $svgTextBaselineShift (local.get $nodePtr) (local.get $scale))))
     (f32.div (local.get $left) (local.get $screenScale))
     (f32.div (f32.sub (local.get $y)
       (call $fontMetricPx (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_ASCENDER))) (local.get $scale)))
@@ -5281,6 +5378,98 @@
       (call $fontMetricPx (i32.sub (i32.const 0) (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_DESCENDER))))
         (local.get $scale)))
       (local.get $screenScale)))
+
+  ;; The object bounding box of SVG text node $nodeIndex as its paint
+  ;; servers take it ($svgTextBox at $screenScale): a segment of text
+  ;; content that holds elements takes the box of its whole text, the union
+  ;; of its segments' boxes (SVG 2 §8.10: the bounding box of a text
+  ;; content element is the text element's; Blink paints a text fragment's
+  ;; paint server against LayoutSVGText::ObjectBoundingBox). A text without
+  ;; a box returns right < left.
+  (global $svgTextUnionLeft (mut f32) (f32.const 0))
+  (global $svgTextUnionTop (mut f32) (f32.const 0))
+  (global $svgTextUnionRight (mut f32) (f32.const 0))
+  (global $svgTextUnionBottom (mut f32) (f32.const 0))
+  (func $svgTextObjectBox (param $nodeIndex i32) (param $screenScale f32) (result f32 f32 f32 f32)
+    (local $root i32)
+    (local.set $root (i32.load (i32.add (call $nodePtrOf (local.get $nodeIndex)) (global.get $NODE_SVG_TEXT_ROOT))))
+    (if (i32.eqz (local.get $root))
+      (then (return (call $svgTextBox (local.get $nodeIndex) (local.get $screenScale)))))
+    (global.set $svgTextUnionLeft (f32.const inf))
+    (global.set $svgTextUnionTop (f32.const inf))
+    (global.set $svgTextUnionRight (f32.const -inf))
+    (global.set $svgTextUnionBottom (f32.const -inf))
+    (call $svgTextUniteBoxes (i32.sub (local.get $root) (i32.const 1)) (local.get $screenScale))
+    (if (f32.lt (global.get $svgTextUnionRight) (global.get $svgTextUnionLeft))
+      (then (return (f32.const 0) (f32.const 0) (f32.const -1) (f32.const 0))))
+    (global.get $svgTextUnionLeft) (global.get $svgTextUnionTop)
+    (global.get $svgTextUnionRight) (global.get $svgTextUnionBottom))
+
+  ;; Unites the boxes of the segments under node $nodeIndex, a record of
+  ;; SVG_KIND_TEXT or a segment.
+  (func $svgTextUniteBoxes (param $nodeIndex i32) (param $screenScale f32)
+    (local $nodePtr i32) (local $first i32) (local $count i32) (local $child i32)
+    (local $left f32) (local $top f32) (local $right f32) (local $bottom f32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_TEXT))
+      (then
+        (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ANCHOR)))) (then (return)))
+        (call $svgTextBox (local.get $nodeIndex) (local.get $screenScale))
+        (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
+        (if (f32.lt (local.get $right) (local.get $left)) (then (return)))
+        (global.set $svgTextUnionLeft (f32.min (global.get $svgTextUnionLeft) (local.get $left)))
+        (global.set $svgTextUnionTop (f32.min (global.get $svgTextUnionTop) (local.get $top)))
+        (global.set $svgTextUnionRight (f32.max (global.get $svgTextUnionRight) (local.get $right)))
+        (global.set $svgTextUnionBottom (f32.max (global.get $svgTextUnionBottom) (local.get $bottom)))
+        (return)))
+    (if (i32.or (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_SVG_SHAPE))
+          (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_KIND))) (global.get $SVG_KIND_TEXT)))
+      (then (return)))
+    (local.set $count (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (local.set $first (call $nodeFirstChildIdx (local.get $nodePtr)))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $child) (local.get $count)))
+      (call $svgTextUniteBoxes (i32.add (local.get $first) (local.get $child)) (local.get $screenScale))
+      (local.set $child (i32.add (local.get $child) (i32.const 1)))
+      (br $children))))
+
+  ;; How far below y the alphabetic baseline of SVG text $nodePtr lies, so
+  ;; that the baseline its dominant-baseline names lies at y, in pixels of
+  ;; its primary font at $scale pixels per font unit. As Blink's
+  ;; ComputeAlignmentBaselineShift gives the baselines from the font's
+  ;; ascent and descent (whole pixels, $fontMetricPx) and its x-height
+  ;; (the ex unit's, $fontAdjustMetricRatio): text-top the ascent, middle
+  ;; half the x-height, central half the ascent less the descent, hanging
+  ;; 80% and mathematical 50% of the ascent, and text-bottom and
+  ;; ideographic minus the descent. Auto and alphabetic are 0.
+  (func $svgTextBaselineShift (param $nodePtr i32) (param $scale f32) (result f32)
+    (local $baseline i32) (local $fontPtr i32) (local $ascent f32) (local $descent f32)
+    (local.set $baseline (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_BASELINE))))
+    (if (i32.le_u (local.get $baseline) (global.get $SVG_TEXT_BASELINE_ALPHABETIC)) (then (return (f32.const 0))))
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (if (i32.eq (local.get $baseline) (global.get $SVG_TEXT_BASELINE_MIDDLE))
+      (then (return (f32.mul (f32.const 0.5)
+        (f32.mul (f32.demote_f64 (call $fontAdjustMetricRatio (call $nodePrimaryFont (local.get $nodePtr))
+            (call $usedFontSize (local.get $nodePtr)) (i32.const 0)))
+          (f32.mul (local.get $scale)
+            (f32.convert_i32_u (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_UPEM))))))))))
+    (local.set $ascent (call $fontMetricPx
+      (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_ASCENDER))) (local.get $scale)))
+    (local.set $descent (call $fontMetricPx
+      (i32.sub (i32.const 0) (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_DESCENDER)))) (local.get $scale)))
+    (if (i32.eq (local.get $baseline) (global.get $SVG_TEXT_BASELINE_CENTRAL))
+      (then (return (f32.mul (f32.sub (local.get $ascent) (local.get $descent)) (f32.const 0.5)))))
+    (if (i32.eq (local.get $baseline) (global.get $SVG_TEXT_BASELINE_HANGING))
+      (then (return (f32.mul (local.get $ascent) (f32.const 0.8)))))
+    (if (i32.eq (local.get $baseline) (global.get $SVG_TEXT_BASELINE_TEXT_TOP))
+      (then (return (local.get $ascent))))
+    (if (i32.eq (local.get $baseline) (global.get $SVG_TEXT_BASELINE_MATHEMATICAL))
+      (then (return (f32.mul (local.get $ascent) (f32.const 0.5)))))
+    (if (i32.or (i32.eq (local.get $baseline) (global.get $SVG_TEXT_BASELINE_TEXT_BOTTOM))
+          (i32.eq (local.get $baseline) (global.get $SVG_TEXT_BASELINE_IDEOGRAPHIC)))
+      (then (return (f32.neg (local.get $descent)))))
+    (f32.const 0))
 
   ;; Font stack decision 11 of design/font-fallback.md, Blink's
   ;; InlineBoxState::AccumulateUsedFonts: with line-height: normal, the
@@ -5502,9 +5691,7 @@
       (global.get $INLINE_GLYPH_MAP_ENTRY_SIZE)))
     (local.set $edgePtr (i32.add (global.get $INLINE_EDGE_MAP_BASE)
       (i32.mul (local.get $absoluteMapIndex) (global.get $INLINE_EDGE_MAP_ENTRY_SIZE))))
-    (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_BEFORE)) (f32.const 0))
-    (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_AFTER)) (f32.const 0))
-    (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_JUSTIFY)) (f32.const 0))
+    (call $edgeEntryClear (local.get $edgePtr))
     (i32.store (i32.add (local.get $mapPtr) (global.get $INLINE_GLYPH_MAP_OFFSET_ITEM_INDEX)) (local.get $itemIndex))
     (i32.store (i32.add (local.get $mapPtr) (global.get $INLINE_GLYPH_MAP_OFFSET_GLYPH_PTR)) (i32.const 0))
     (global.set $inlineGlyphMapCursor (i32.add (local.get $mapPtr) (global.get $INLINE_GLYPH_MAP_ENTRY_SIZE))))
@@ -5529,9 +5716,7 @@
         (global.get $INLINE_GLYPH_MAP_ENTRY_SIZE)))
       (local.set $edgePtr (i32.add (global.get $INLINE_EDGE_MAP_BASE)
         (i32.mul (local.get $absoluteMapIndex) (global.get $INLINE_EDGE_MAP_ENTRY_SIZE))))
-      (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_BEFORE)) (f32.const 0))
-      (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_AFTER)) (f32.const 0))
-      (f32.store (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_OFFSET_JUSTIFY)) (f32.const 0))
+      (call $edgeEntryClear (local.get $edgePtr))
       (i32.store (i32.add (local.get $mapPtr) (global.get $INLINE_GLYPH_MAP_OFFSET_ITEM_INDEX)) (local.get $itemIndex))
       (i32.store   (i32.add (local.get $mapPtr) (global.get $INLINE_GLYPH_MAP_OFFSET_GLYPH_PTR))
         (i32.add (local.get $glyphOffset) (i32.mul (local.get $g) (global.get $SHAPED_GLYPH_ENTRY_SIZE))))
@@ -6208,22 +6393,40 @@
   ;; moves them by side). The boxes add at their CLOSE items, inner boxes
   ;; before outer ones. A build and every reuse of a current stream write
   ;; the map, so a layout reads the edges of its own basis.
+  ;; Sets the edge map entry at $edgePtr to zeros, and writes only an entry
+  ;; that holds another value. Most glyphs have no inline box edge and no
+  ;; justification, so their entries stay zero from one layout to the next,
+  ;; and a page of the map that no layout wrote stays unwritten: a host that
+  ;; maps a page only at its first write (the Max OS kernel) then holds no
+  ;; memory for the zeros of the map.
+  (func $edgeEntryClear (param $edgePtr i32)
+    (if (i32.or
+          (i64.ne (i64.load (local.get $edgePtr)) (i64.const 0))
+          (i32.ne (i32.load (i32.add (local.get $edgePtr) (i32.const 8))) (i32.const 0)))
+      (then
+        (i64.store (local.get $edgePtr) (i64.const 0))
+        (i32.store (i32.add (local.get $edgePtr) (i32.const 8)) (i32.const 0)))))
+
   (func $applyInlineBoxEdges (param $nodeIndex i32)
     (local $runPtr i32) (local $mapIndexBase i32) (local $itemIndex i32) (local $itemEnd i32)
     (local $itemPtr i32) (local $openPtr i32) (local $glyphCount i32) (local $boxPtr i32)
-    (local $startEdge f32) (local $endEdge f32) (local $edgePtr i32)
+    (local $startEdge f32) (local $endEdge f32) (local $edgePtr i32) (local $edgeEnd i32)
     (local.set $runPtr (call $textRunPtrOf (local.get $nodeIndex)))
     (local.set $mapIndexBase (i32.div_u
       (i32.sub (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_ITEM_GLYPH_MAP_BASE)))
         (global.get $INLINE_GLYPH_MAP_BASE))
       (global.get $INLINE_GLYPH_MAP_ENTRY_SIZE)))
-    (memory.fill
-      (i32.add (global.get $INLINE_EDGE_MAP_BASE)
-        (i32.mul (local.get $mapIndexBase) (global.get $INLINE_EDGE_MAP_ENTRY_SIZE)))
-      (i32.const 0)
+    (local.set $edgePtr (i32.add (global.get $INLINE_EDGE_MAP_BASE)
+      (i32.mul (local.get $mapIndexBase) (global.get $INLINE_EDGE_MAP_ENTRY_SIZE))))
+    (local.set $edgeEnd (i32.add (local.get $edgePtr)
       (i32.mul
         (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_ITEM_GLYPH_MAP_COUNT)))
-        (global.get $INLINE_EDGE_MAP_ENTRY_SIZE)))
+        (global.get $INLINE_EDGE_MAP_ENTRY_SIZE))))
+    (block $cleared (loop $clear
+      (br_if $cleared (i32.ge_u (local.get $edgePtr) (local.get $edgeEnd)))
+      (call $edgeEntryClear (local.get $edgePtr))
+      (local.set $edgePtr (i32.add (local.get $edgePtr) (global.get $INLINE_EDGE_MAP_ENTRY_SIZE)))
+      (br $clear)))
     (local.set $itemIndex (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_ITEM_OFFSET))))
     (local.set $itemEnd (i32.add (local.get $itemIndex)
       (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_ITEM_COUNT)))))
@@ -8048,6 +8251,23 @@
       (call $fontMetricPx (i32.sub (i32.const 0) (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_DESCENDER)))) (local.get $scale)))
       (call $fontMetricPx (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_LINE_GAP))) (local.get $scale)))))
 
+  ;; Forgets the font-size-adjust results of engine font $index, which the
+  ;; engine frees ($fontSlotFree): its metric ratios, and each adjusted
+  ;; size whose face or primary face it was.
+  (func $fontAdjustCachesForget (param $index i32)
+    (local $entry i32) (local $font i32)
+    (if (global.get $fontAdjustMetricCache)
+      (then (memory.fill (i32.add (global.get $fontAdjustMetricCache) (i32.mul (local.get $index) (i32.const 80)))
+        (i32.const 0) (i32.const 80))))
+    (if (i32.eqz (global.get $adjustedFontSizeCache)) (then (return)))
+    (block $done (loop $fonts
+      (br_if $done (i32.ge_u (local.get $font) (global.get $FONT_TABLE_MAX_ENTRIES)))
+      (local.set $entry (i32.add (global.get $adjustedFontSizeCache) (i32.shl (local.get $font) (i32.const 5))))
+      (if (i32.or (i32.eq (local.get $font) (local.get $index)) (i32.eq (i32.load offset=12 (local.get $entry)) (local.get $index)))
+        (then (memory.fill (local.get $entry) (i32.const 0) (i32.const 32))))
+      (local.set $font (i32.add (local.get $font) (i32.const 1)))
+      (br $fonts))))
+
   ;; CSS font-size-adjust metric order: ex-height, cap-height, ch-width,
   ;; ic-width, ic-height. Advances and cap metrics use the selected optical
   ;; instance. Missing ideographic glyphs have a one-em advance.
@@ -8611,10 +8831,9 @@
     (local.set $paragraphLevel
       (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL))))
     (local.set $rightToLeftBoxes (call $bidiHasRightToLeftBox (local.get $itemOffset) (local.get $totalItems)))
-    (if (i32.and
-          (i32.ne (local.get $totalGlyphs) (i32.const 0))
-          (i32.or (local.get $rightToLeftBoxes)
-            (call $bidiContentHasLevels (local.get $mapBase) (local.get $totalGlyphs))))
+    (if (if (result i32) (i32.ne (local.get $totalGlyphs) (i32.const 0))
+          (then (i32.or (local.get $rightToLeftBoxes)
+            (call $bidiContentHasLevels (local.get $mapBase) (local.get $totalGlyphs)))) (else (i32.const 0)))
       (then
         (local.set $bidiScratch (call $hb_malloc (call $bidiLineScratchBytes (local.get $totalGlyphs))))
         ;; The allocator reports exhaustion with a null pointer.

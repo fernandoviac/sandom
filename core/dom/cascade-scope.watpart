@@ -27,15 +27,41 @@
   ;; origin, 8 scope root handle (0 for a document scope), 16 part host
   ;; handle, 24 part names pointer (space separated), 28 part names length.
   ;;
-  ;; Plan cache record (32 bytes): 0 next, 4 key, 8 key length, 12 plan id,
-  ;; 16 host-context state flags, 20 probe state flags, 24 sequence. The key
-  ;; is the media environment followed by (sheet, revision, origin, part
-  ;; flag) per entry, so a plan is shared by every element whose scopes list
-  ;; the same sheets.
+  ;; Plan cache record (40 bytes): 0 next, 4 key, 8 key length, 12 plan id,
+  ;; 16 host-context state flags, 20 probe state flags, 24 sequence, 32 1
+  ;; when the plan read the viewport size. The key is the media environment
+  ;; followed by (sheet, revision, origin, part flag) per entry, so a plan
+  ;; is shared by every element whose scopes list the same sheets. The
+  ;; environment starts with the viewport width and height (16 bytes); a
+  ;; plan whose media queries never compared them matches a key of any
+  ;; viewport size ($scopePlanKeyMatches), so a resize reuses it.
+  ;;
+  ;; The cache holds at most $scopePlanLimit plans (each lookup walks the
+  ;; list) and at most $scopePlanByteLimit heap bytes of plans
+  ;; (cascade-plan.watpart $cascadePlanBytes), less only the plan that the
+  ;; current lookup needs: one plan of a large stylesheet is megabytes, and
+  ;; each viewport of a media environment has its own. A sheet's new text
+  ;; (a new revision) or its disposal releases every plan built from it at
+  ;; once ($scopePlansDropSheet), as no key names an earlier revision again.
+  ;; The count, the bytes at the last accounting and the plans released for
+  ;; a bound are exported globals, so a host reads them also after a trap
+  ;; (src/dom-wasm/core.js wasmExportFailureState).
   (global $scopeRootHead (mut i32) (i32.const 0))
   (global $scopePlanHead (mut i32) (i32.const 0))
-  (global $scopePlanCount (mut i32) (i32.const 0))
+  (global $scopePlanCount (export "abi_cascade_plan_cache_count_value") (mut i32) (i32.const 0))
+  (global $scopePlanBytes (export "abi_cascade_plan_cache_bytes_value") (mut i32) (i32.const 0))
+  (global $scopePlanEvictions (export "abi_cascade_plan_cache_evictions_value") (mut i32) (i32.const 0))
   (global $scopePlanLimit i32 (i32.const 256))
+  ;; The sheet plan cache: the plan of each style sheet alone, the part of
+  ;; every cached plan whose entries list the sheet (cascade-plan.watpart,
+  ;; "A part"). Record (64 bytes): 0 next, 4 sheet, 8 revision, 12 origin,
+  ;; 16 plan id (0 for a sheet that cannot be a part), 20 the cached plans
+  ;; that hold it, 24 1 when its plan read the viewport size, 28 the media
+  ;; environment (36 bytes, as in a plan key). A plan that no cached plan
+  ;; holds is disposed ($scopeSheetPlanRelease); a record of a sheet that
+  ;; cannot be a part stays until the sheet changes or is disposed.
+  (global $scopeSheetPlanHead (mut i32) (i32.const 0))
+  (global $scopePlanByteLimit i32 (i32.const 0x04000000))
   (global $scopeEntries (mut i32) (i32.const 0))
   (global $scopeEntryCount (mut i32) (i32.const 0))
   (global $scopeEntryCapacity (mut i32) (i32.const 0))
@@ -372,29 +398,200 @@
     (local $index i32)
     (if (i64.eqz (i64.load offset=24 (local.get $sheet))) (then (return (i64.load offset=32 (local.get $sheet)))))
     (local.set $index (call $slotLiveIndexForHandle (i64.load offset=24 (local.get $sheet))))
-    (if (i32.or (i32.eqz (local.get $index)) (i32.eqz (call $scopeConnected (local.get $index))))
+    (if (if (result i32) (i32.eqz (local.get $index)) (then (i32.const 1)) (else (i32.eqz (call $scopeConnected (local.get $index)))))
       (then (return (i64.load offset=32 (local.get $sheet)))))
     (call $handleForIndex (call $scopeRootIndex (local.get $index))))
 
-  ;; Disposes the least recently used plan: the last record of the list.
-  (func $scopePlanDisposeOldest
+  ;; Unlinks cache record $record, which follows $previous (0 for the head),
+  ;; and disposes its plan, key and record.
+  (func $scopePlanRelease (param $previous i32) (param $record i32)
+    (if (local.get $previous)
+      (then (i32.store (local.get $previous) (i32.load (local.get $record))))
+      (else (global.set $scopePlanHead (i32.load (local.get $record)))))
+    (drop (call $cascadePlanDispose (i32.load offset=12 (local.get $record))))
+    (call $free (i32.load offset=4 (local.get $record)))
+    (call $free (local.get $record))
+    (global.set $scopePlanCount (i32.sub (global.get $scopePlanCount) (i32.const 1))))
+
+  ;; Disposes the least recently used plan, the last record of the list, and
+  ;; returns the heap bytes it held.
+  (func $scopePlanDisposeOldest (result i32)
     (local $record i32)
     (local $previous i32)
+    (local $bytes i32)
     (local.set $record (global.get $scopePlanHead))
-    (if (i32.eqz (local.get $record)) (then (return)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
     (block $last
       (loop $records
         (br_if $last (i32.eqz (i32.load (local.get $record))))
         (local.set $previous (local.get $record))
         (local.set $record (i32.load (local.get $record)))
         (br $records)))
+    (local.set $bytes (call $cascadePlanBytes (call $cascadePlanAt (i32.load offset=12 (local.get $record)))))
+    (call $scopePlanRelease (local.get $previous) (local.get $record))
+    (global.set $scopePlanEvictions (i32.add (global.get $scopePlanEvictions) (i32.const 1)))
+    (local.get $bytes))
+
+  ;; The heap bytes of every cached plan and sheet plan, also kept in
+  ;; $scopePlanBytes.
+  (func $scopePlanAccount (result i32)
+    (local $record i32)
+    (local $bytes i32)
+    (local.set $record (global.get $scopePlanHead))
+    (block $done
+      (loop $records
+        (br_if $done (i32.eqz (local.get $record)))
+        (local.set $bytes
+          (i32.add (local.get $bytes) (call $cascadePlanBytes (call $cascadePlanAt (i32.load offset=12 (local.get $record))))))
+        (local.set $record (i32.load (local.get $record)))
+        (br $records)))
+    (local.set $record (global.get $scopeSheetPlanHead))
+    (block $sheetsDone
+      (loop $sheets
+        (br_if $sheetsDone (i32.eqz (local.get $record)))
+        (if (i32.load offset=16 (local.get $record))
+          (then (local.set $bytes
+            (i32.add (local.get $bytes) (call $cascadePlanBytes (call $cascadePlanAt (i32.load offset=16 (local.get $record))))))))
+        (local.set $record (i32.load (local.get $record)))
+        (br $sheets)))
+    (global.set $scopePlanBytes (local.get $bytes))
+    (local.get $bytes))
+
+  ;; Disposes the least recently used plans until the cached plans hold
+  ;; $scopePlanByteLimit bytes at most; the most recently used plan stays.
+  (func $scopePlanBound
+    (local $bytes i32)
+    (local.set $bytes (call $scopePlanAccount))
+    (block $done
+      (loop $plans
+        (br_if $done (i32.le_u (local.get $bytes) (global.get $scopePlanByteLimit)))
+        (br_if $done (i32.le_u (global.get $scopePlanCount) (i32.const 1)))
+        (drop (call $scopePlanDisposeOldest))
+        (local.set $bytes (call $scopePlanAccount))
+        (br $plans)))
+    (global.set $scopePlanBytes (local.get $bytes)))
+
+  ;; Releases every cached plan built from $sheet: its text changed (a new
+  ;; revision, which no later key names with the old one) or it is disposed.
+  (func $scopePlansDropSheet (param $sheet i32)
+    (local $record i32)
+    (local $previous i32)
+    (local $next i32)
+    (local $dropped i32)
+    (local.set $record (global.get $scopePlanHead))
+    (block $plans
+      (loop $records
+        (br_if $plans (i32.eqz (local.get $record)))
+        (local.set $next (i32.load (local.get $record)))
+        (if (call $scopePlanKeyMentions (local.get $record) (local.get $sheet))
+          (then
+            (call $scopePlanRelease (local.get $previous) (local.get $record))
+            (local.set $dropped (i32.const 1)))
+          (else (local.set $previous (local.get $record))))
+        (local.set $record (local.get $next))
+        (br $records)))
+    ;; The plans that held the sheet's plan are gone; a plan still held
+    ;; (none should be) keeps its record, which no key matches again.
+    (local.set $previous (i32.const 0))
+    (local.set $record (global.get $scopeSheetPlanHead))
+    (block $sheets
+      (loop $sheetRecords
+        (br_if $sheets (i32.eqz (local.get $record)))
+        (local.set $next (i32.load (local.get $record)))
+        (if (i32.eq (i32.load offset=4 (local.get $record)) (local.get $sheet))
+          (then
+            (local.set $dropped (i32.const 1))
+            (if (i32.load offset=20 (local.get $record))
+              (then
+                (i32.store offset=4 (local.get $record) (i32.const 0))
+                (local.set $previous (local.get $record)))
+              (else (call $scopeSheetPlanUnlink (local.get $previous) (local.get $record)))))
+          (else (local.set $previous (local.get $record))))
+        (local.set $record (local.get $next))
+        (br $sheetRecords)))
+    (if (local.get $dropped) (then (drop (call $scopePlanAccount)))))
+
+  ;; Unlinks sheet plan record $record, which follows $previous (0 for the
+  ;; head), and disposes its plan and record.
+  (func $scopeSheetPlanUnlink (param $previous i32) (param $record i32)
     (if (local.get $previous)
-      (then (i32.store (local.get $previous) (i32.const 0)))
-      (else (global.set $scopePlanHead (i32.const 0))))
-    (drop (call $cascadePlanDispose (i32.load offset=12 (local.get $record))))
-    (call $free (i32.load offset=4 (local.get $record)))
-    (call $free (local.get $record))
-    (global.set $scopePlanCount (i32.sub (global.get $scopePlanCount) (i32.const 1))))
+      (then (i32.store (local.get $previous) (i32.load (local.get $record))))
+      (else (global.set $scopeSheetPlanHead (i32.load (local.get $record)))))
+    (if (i32.load offset=16 (local.get $record))
+      (then (drop (call $cascadePlanDispose (i32.load offset=16 (local.get $record))))))
+    (call $free (local.get $record)))
+
+  ;; The plan record of sheet plan record $record.
+  (func $scopeSheetPlanRecord (param $record i32) (result i32)
+    (call $cascadePlanAt (i32.load offset=16 (local.get $record))))
+
+  ;; A cached plan no longer holds sheet plan $record: the last one
+  ;; disposes it.
+  (func $scopeSheetPlanRelease (param $record i32)
+    (local $previous i32) (local $at i32)
+    (i32.store offset=20 (local.get $record) (i32.sub (i32.load offset=20 (local.get $record)) (i32.const 1)))
+    (if (i32.load offset=20 (local.get $record)) (then (return)))
+    (local.set $at (global.get $scopeSheetPlanHead))
+    (block $found
+      (loop $records
+        (br_if $found (i32.or (i32.eqz (local.get $at)) (i32.eq (local.get $at) (local.get $record))))
+        (local.set $previous (local.get $at))
+        (local.set $at (i32.load (local.get $at)))
+        (br $records)))
+    (if (local.get $at) (then (call $scopeSheetPlanUnlink (local.get $previous) (local.get $record)))))
+
+  ;; The sheet plan record of scope entry $entry, whose media environment
+  ;; is the first 36 bytes of $key, compiled on a miss; 0 when the sheet
+  ;; cannot be a part. Each call that returns a record takes a hold on it
+  ;; for the plan being built.
+  (func $scopeSheetPlan (param $entry i32) (param $key i32) (result i32)
+    (local $sheet i32) (local $revision i32) (local $origin i32) (local $record i32)
+    (local $planId i32) (local $plan i32) (local $saved i32)
+    (local.set $sheet (i32.load offset=0 (local.get $entry)))
+    (local.set $revision (i32.load offset=16 (local.get $sheet)))
+    (local.set $origin (i32.load offset=4 (local.get $entry)))
+    (local.set $record (global.get $scopeSheetPlanHead))
+    (block $missing
+      (loop $records
+        (br_if $missing (i32.eqz (local.get $record)))
+        (if (i32.and
+              (i32.and (i32.eq (i32.load offset=4 (local.get $record)) (local.get $sheet))
+                (i32.eq (i32.load offset=8 (local.get $record)) (local.get $revision)))
+              (i32.and (i32.eq (i32.load offset=12 (local.get $record)) (local.get $origin))
+                (if (result i32) (i32.load offset=24 (local.get $record))
+                  (then (call $stringsEqual (i32.add (local.get $record) (i32.const 28)) (i32.const 36) (local.get $key) (i32.const 36)))
+                  (else (call $stringsEqual (i32.add (local.get $record) (i32.const 44)) (i32.const 20)
+                    (i32.add (local.get $key) (i32.const 16)) (i32.const 20))))))
+          (then (br $missing)))
+        (local.set $record (i32.load (local.get $record)))
+        (br $records)))
+    (if (i32.eqz (local.get $record))
+      (then
+        (local.set $saved (global.get $conditionViewportRead))
+        (global.set $conditionViewportRead (i32.const 0))
+        (local.set $planId (call $cascadePlanCreate))
+        (local.set $plan (call $cascadePlanAt (local.get $planId)))
+        (drop (call $cascadePlanAddSheet (local.get $plan) (local.get $sheet) (local.get $origin) (i32.const 0) (i32.const 0)))
+        (if (i32.eqz (call $cascadePlanShareable (local.get $plan)))
+          (then
+            (drop (call $cascadePlanDispose (local.get $planId)))
+            (local.set $planId (i32.const 0)))
+          (else (call $cascadePlanTrim (local.get $plan))))
+        (local.set $record (call $allocate (i32.const 64)))
+        (memory.fill (local.get $record) (i32.const 0) (i32.const 64))
+        (i32.store offset=4 (local.get $record) (local.get $sheet))
+        (i32.store offset=8 (local.get $record) (local.get $revision))
+        (i32.store offset=12 (local.get $record) (local.get $origin))
+        (i32.store offset=16 (local.get $record) (local.get $planId))
+        (i32.store offset=24 (local.get $record) (global.get $conditionViewportRead))
+        (memory.copy (i32.add (local.get $record) (i32.const 28)) (local.get $key) (i32.const 36))
+        (i32.store (local.get $record) (global.get $scopeSheetPlanHead))
+        (global.set $scopeSheetPlanHead (local.get $record))
+        (global.set $conditionViewportRead (local.get $saved))))
+    (if (i32.eqz (i32.load offset=16 (local.get $record))) (then (return (i32.const 0))))
+    (if (i32.load offset=24 (local.get $record)) (then (global.set $conditionViewportRead (i32.const 1))))
+    (i32.store offset=20 (local.get $record) (i32.add (i32.load offset=20 (local.get $record)) (i32.const 1)))
+    (local.get $record))
 
   (func $scopePlanKeyMentions (param $record i32) (param $sheet i32) (result i32)
     (local $pointer i32)
@@ -413,8 +610,6 @@
   ;; from it, so a later sheet at the same address cannot hit its plans.
   (func $scopeSheetDisposed (param $sheet i32)
     (local $record i32)
-    (local $previous i32)
-    (local $next i32)
     (local $read i32)
     (local $write i32)
     (local $count i32)
@@ -448,24 +643,7 @@
         (br $records)))
     (if (i32.load offset=40 (local.get $sheet))
       (then (call $frameStyleScopeChanged (call $scopeSheetScope (local.get $sheet)))))
-    (local.set $record (global.get $scopePlanHead))
-    (local.set $previous (i32.const 0))
-    (block $plans
-      (loop $records
-        (br_if $plans (i32.eqz (local.get $record)))
-        (local.set $next (i32.load (local.get $record)))
-        (if (call $scopePlanKeyMentions (local.get $record) (local.get $sheet))
-          (then
-            (if (local.get $previous)
-              (then (i32.store (local.get $previous) (local.get $next)))
-              (else (global.set $scopePlanHead (local.get $next))))
-            (drop (call $cascadePlanDispose (i32.load offset=12 (local.get $record))))
-            (call $free (i32.load offset=4 (local.get $record)))
-            (call $free (local.get $record))
-            (global.set $scopePlanCount (i32.sub (global.get $scopePlanCount) (i32.const 1))))
-          (else (local.set $previous (local.get $record))))
-        (local.set $record (local.get $next))
-        (br $records))))
+    (call $scopePlansDropSheet (local.get $sheet)))
 
   (func $scopeSheetOwnedBy (param $handle i64) (result i32)
     (local $sheet i32)
@@ -1176,6 +1354,17 @@
         (local.set $root (call $slotContainingRootIndex (local.get $host)))
         (br $scopes))))
 
+  ;; Whether cache record $record holds the plan of key $key: the whole key
+  ;; for a plan that read the viewport size, else the key after the viewport
+  ;; width and height.
+  (func $scopePlanKeyMatches (param $record i32) (param $key i32) (param $keyLength i32) (result i32)
+    (if (i32.load offset=32 (local.get $record))
+      (then (return (call $stringsEqual (i32.load offset=4 (local.get $record)) (i32.load offset=8 (local.get $record))
+        (local.get $key) (local.get $keyLength)))))
+    (call $stringsEqual (i32.add (i32.load offset=4 (local.get $record)) (i32.const 16))
+      (i32.sub (i32.load offset=8 (local.get $record)) (i32.const 16))
+      (i32.add (local.get $key) (i32.const 16)) (i32.sub (local.get $keyLength) (i32.const 16))))
+
   ;; The cached plan record for the current entries buffer.
   (func $scopePlanForEntries (result i32)
     (local $key i32)
@@ -1189,6 +1378,8 @@
     (local $item i32)
     (local $count i32)
     (local $flags i32)
+    (local $sheetPlan i32)
+    (local $part i32)
     (local.set $keyLength (i32.add (i32.const 36) (i32.mul (global.get $scopeEntryCount) (i32.const 16))))
     (local.set $key (call $allocateTransient (local.get $keyLength)))
     (f64.store offset=0 (local.get $key) (global.get $mediaViewportWidth))
@@ -1218,7 +1409,7 @@
     (block $missing
       (loop $records
         (br_if $missing (i32.eqz (local.get $record)))
-        (if (call $stringsEqual (i32.load offset=4 (local.get $record)) (i32.load offset=8 (local.get $record)) (local.get $key) (local.get $keyLength))
+        (if (call $scopePlanKeyMatches (local.get $record) (local.get $key) (local.get $keyLength))
           (then
             (if (local.get $item)
               (then
@@ -1230,42 +1421,59 @@
         (local.set $record (i32.load (local.get $record)))
         (br $records)))
     (if (i32.ge_u (global.get $scopePlanCount) (global.get $scopePlanLimit))
-      (then (call $scopePlanDisposeOldest)))
+      (then (drop (call $scopePlanDisposeOldest))))
     (local.set $planId (call $cascadePlanCreate))
     (local.set $plan (call $cascadePlanAt (local.get $planId)))
     (local.set $index (i32.const 0))
+    (global.set $conditionViewportRead (i32.const 0))
+    ;; Each sheet that can be a part joins as one; the others compile into
+    ;; the plan, their source orders from their entry's on.
     (block $added
       (loop $entries
         (br_if $added (i32.ge_u (local.get $index) (global.get $scopeEntryCount)))
         (local.set $entry (call $scopeEntryAt (local.get $index)))
-        (drop
-          (call $cascadePlanAddSheet (local.get $plan) (i32.load offset=0 (local.get $entry))
-            (i32.load offset=4 (local.get $entry)) (local.get $index)
-            (i64.ne (i64.load offset=16 (local.get $entry)) (i64.const 0))))
+        (local.set $sheetPlan (i32.const 0))
+        (if (i64.eqz (i64.load offset=16 (local.get $entry)))
+          (then (local.set $sheetPlan (call $scopeSheetPlan (local.get $entry) (local.get $key)))))
+        (if (local.get $sheetPlan)
+          (then (call $cascadePlanAddPart (local.get $plan) (local.get $sheetPlan) (local.get $index)))
+          (else
+            (f64.store offset=48 (local.get $plan)
+              (f64.max (f64.load offset=48 (local.get $plan)) (call $cascadeEntryOrder (local.get $index))))
+            (drop
+              (call $cascadePlanAddSheet (local.get $plan) (i32.load offset=0 (local.get $entry))
+                (i32.load offset=4 (local.get $entry)) (local.get $index)
+                (i64.ne (i64.load offset=16 (local.get $entry)) (i64.const 0))))))
         (local.set $index (i32.add (local.get $index) (i32.const 1)))
         (br $entries)))
-    (local.set $record (call $allocate (i32.const 32)))
-    (memory.fill (local.get $record) (i32.const 0) (i32.const 32))
+    (f64.store offset=48 (local.get $plan)
+      (f64.max (f64.load offset=48 (local.get $plan)) (call $cascadeEntryOrder (global.get $scopeEntryCount))))
+    (call $cascadePlanTrim (local.get $plan))
+    (local.set $record (call $allocate (i32.const 40)))
+    (memory.fill (local.get $record) (i32.const 0) (i32.const 40))
+    (i32.store offset=32 (local.get $record) (global.get $conditionViewportRead))
     (i32.store offset=4 (local.get $record) (call $allocate (local.get $keyLength)))
     (memory.copy (i32.load offset=4 (local.get $record)) (local.get $key) (local.get $keyLength))
     (i32.store offset=8 (local.get $record) (local.get $keyLength))
     (i32.store offset=12 (local.get $record) (local.get $planId))
     (f64.store offset=24 (local.get $record) (f64.load offset=48 (local.get $plan)))
-    (local.set $count (i32.load offset=4 (local.get $plan)))
+    (local.set $count (call $cascadePlanVirtualCount (local.get $plan)))
     (local.set $index (i32.const 0))
     (block $scanned
       (loop $items
         (br_if $scanned (i32.ge_u (local.get $index) (local.get $count)))
-        (local.set $item (call $cascadePlanItemAt (local.get $plan) (local.get $index)))
+        (local.set $item (call $cascadePlanVirtualItem (local.get $plan) (local.get $index)))
         (local.set $flags (i32.load offset=68 (local.get $item)))
         (i32.store offset=20 (local.get $record) (i32.or (i32.load offset=20 (local.get $record)) (local.get $flags)))
         (if (i32.eq (i32.and (i32.load offset=64 (local.get $item)) (i32.const 7)) (i32.const 2))
           (then (i32.store offset=16 (local.get $record) (i32.or (i32.load offset=16 (local.get $record)) (local.get $flags)))))
         (local.set $index (i32.add (local.get $index) (i32.const 1)))
         (br $items)))
+    (call $cascadePlanLeavePart)
     (i32.store (local.get $record) (global.get $scopePlanHead))
     (global.set $scopePlanHead (local.get $record))
     (global.set $scopePlanCount (i32.add (global.get $scopePlanCount) (i32.const 1)))
+    (call $scopePlanBound)
     (local.get $record))
 
   ;; The plan collect entry table for the entries buffer: skipped (disabled,
@@ -1331,7 +1539,7 @@
     (local $node i32)
     (local $slot i32)
     (local.set $arena (i32.load offset=12 (local.get $plan)))
-    (local.set $entry (call $scopeEntryAt (i32.load offset=24 (local.get $item))))
+    (local.set $entry (call $scopeEntryAt (i32.add (i32.load offset=24 (local.get $item)) (global.get $cascadePartEntry))))
     (local.set $shape (i32.and (i32.load offset=64 (local.get $item)) (i32.const 7)))
     (if (i32.and (i32.load offset=64 (local.get $item)) (i32.const 8))
       (then
@@ -1368,7 +1576,12 @@
           (i32.ne (i32.load offset=84 (local.get $item)) (i32.const 0)))
       (then
         ;; ":host(:hover) .a": the element matches the rest first, and then
-        ;; its match reads the host's state ($scopeReadsHost).
+        ;; its match reads the host's state ($scopeReadsHost). The rest is
+        ;; a selector of the shadow tree, so only an element of that tree
+        ;; matches it (CSS Scoping 1 §3.1): not the host, whose own shadow
+        ;; root is one of its entries, nor an element slotted into the tree.
+        (if (i32.ne (call $scopeRootIndex (local.get $index)) (local.get $rootIndex))
+          (then (return (i32.const 0))))
         (if (i32.eqz (call $scopeMatches (local.get $handle) (local.get $arena)
               (i32.load offset=96 (local.get $item)) (i32.load offset=80 (local.get $item)) (i32.load offset=84 (local.get $item))))
           (then (return (i32.const 0))))
@@ -1401,6 +1614,15 @@
   ;; consult :hover or :active through :host-context(); the hover probe
   ;; checks those roots for every ancestor of their hosts.
   (func $scopeMarkHostContext (param $plan i32)
+    (local $index i32)
+    (call $scopeMarkHostContextRecord (local.get $plan))
+    (block $done (loop $parts
+      (br_if $done (i32.ge_u (local.get $index) (call $cascadePlanPartCount (local.get $plan))))
+      (call $scopeMarkHostContextRecord (call $cascadePlanEnterPart (local.get $plan) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $parts)))
+    (call $cascadePlanLeavePart))
+  (func $scopeMarkHostContextRecord (param $plan i32)
     (local $itemIndex i32)
     (local $item i32)
     (local $entry i32)
@@ -1414,7 +1636,7 @@
         (if (i32.and (i32.eq (i32.and (i32.load offset=64 (local.get $item)) (i32.const 7)) (i32.const 2))
             (i32.ne (i32.load offset=68 (local.get $item)) (i32.const 0)))
           (then
-            (local.set $entry (call $scopeEntryAt (i32.load offset=24 (local.get $item))))
+            (local.set $entry (call $scopeEntryAt (i32.add (i32.load offset=24 (local.get $item)) (global.get $cascadePartEntry))))
             (if (i64.ne (i64.load offset=8 (local.get $entry)) (i64.const 0))
               (then
                 (local.set $record (call $scopeRootRecord (i32.wrap_i64 (i64.load offset=8 (local.get $entry)))))
@@ -1489,6 +1711,35 @@
     (global.set $cascadeOfferPseudo (i32.const 0))
     (local.get $collected))
 
+  ;; Offers the matching special items of plan record $plan alone (a part
+  ;; when $cascadePartEntry says so) for element $index; 0 after an error.
+  (func $scopeOfferSpecial (param $plan i32) (param $table i32) (param $index i32) (param $handle i64) (param $pseudoKind i32) (result i32)
+    (local $itemIndex i32)
+    (local $item i32)
+    (local $entry i32)
+    (local $rootHandle i64)
+    (local.set $itemIndex (i32.load offset=72 (local.get $plan)))
+    (block $done
+      (loop $items
+        (br_if $done (i32.eqz (local.get $itemIndex)))
+        (local.set $item (call $cascadePlanItemAt (local.get $plan) (i32.sub (local.get $itemIndex) (i32.const 1))))
+        (local.set $itemIndex (i32.load offset=52 (local.get $item)))
+        (local.set $entry (i32.add (i32.load offset=24 (local.get $item)) (global.get $cascadePartEntry)))
+        (block $skip
+          (br_if $skip (i32.ne (i32.load offset=20 (local.get $item)) (local.get $pseudoKind)))
+          (br_if $skip (i32.load (i32.add (local.get $table) (i32.mul (local.get $entry) (i32.const 16)))))
+          (br_if $skip (i32.eqz (call $scopeSpecialMatches (local.get $plan) (local.get $item) (local.get $index) (local.get $handle))))
+          (br_if $skip (i32.eqz (call $cascadePlanItemContainerMatches (local.get $plan) (local.get $item) (local.get $handle) (local.get $pseudoKind))))
+          (if (global.get $errorKind) (then (return (i32.const 0))))
+          (local.set $rootHandle (i64.load offset=8 (call $scopeEntryAt (local.get $entry))))
+          (global.set $cascadeOfferContext
+            (if (result i32) (i64.eqz (local.get $rootHandle))
+              (then (i32.const 0))
+              (else (call $scopeContextDepth (i32.wrap_i64 (local.get $rootHandle))))))
+          (call $cascadePlanOfferItem (local.get $plan) (local.get $item)))
+        (br $items)))
+    (i32.const 1))
+
   (func $cascadeCollectNodeOffers (param $node i32) (param $handle i64) (param $pseudoKind i32) (result i32)
     (local $index i32)
     (local $cache i32)
@@ -1499,7 +1750,8 @@
     (local $declaration i32)
     (local $order f64)
     (local $context i32)
-    (local $rootHandle i64)
+    (local $part i32)
+    (local $collected i32)
     ;; A page box (pseudo kinds 32 to 48) cascades the declarations
     ;; the host resolved from the @page rules (scene-build.watpart).
     (if (i32.and (i32.ge_u (local.get $pseudoKind) (i32.const 32)) (i32.le_u (local.get $pseudoKind) (i32.const 48)))
@@ -1520,28 +1772,21 @@
     (local.set $table (call $scopeEntryTable))
     (call $cascadeRegistrationsSelect
       (local.get $plan) (local.get $table) (global.get $scopeEntryCount))
-    (if (i32.eqz (call $cascadePlanCollectNode (local.get $plan) (local.get $node) (local.get $handle) (local.get $pseudoKind)
+    (if (i32.eqz (call $cascadePlanCollectAll (local.get $plan) (local.get $node) (local.get $handle) (local.get $pseudoKind)
         (local.get $table) (global.get $scopeEntryCount)))
       (then (return (i32.const 0))))
-    (local.set $itemIndex (i32.load offset=72 (local.get $plan)))
-    (block $done
-      (loop $items
-        (br_if $done (i32.eqz (local.get $itemIndex)))
-        (local.set $item (call $cascadePlanItemAt (local.get $plan) (i32.sub (local.get $itemIndex) (i32.const 1))))
-        (local.set $itemIndex (i32.load offset=52 (local.get $item)))
-        (block $skip
-          (br_if $skip (i32.ne (i32.load offset=20 (local.get $item)) (local.get $pseudoKind)))
-          (br_if $skip (i32.load (i32.add (local.get $table) (i32.mul (i32.load offset=24 (local.get $item)) (i32.const 16)))))
-          (br_if $skip (i32.eqz (call $scopeSpecialMatches (local.get $plan) (local.get $item) (local.get $index) (local.get $handle))))
-          (br_if $skip (i32.eqz (call $cascadePlanItemContainerMatches (local.get $plan) (local.get $item) (local.get $handle) (local.get $pseudoKind))))
-          (if (global.get $errorKind) (then (return (i32.const 0))))
-          (local.set $rootHandle (i64.load offset=8 (call $scopeEntryAt (i32.load offset=24 (local.get $item)))))
-          (global.set $cascadeOfferContext
-            (if (result i32) (i64.eqz (local.get $rootHandle))
-              (then (i32.const 0))
-              (else (call $scopeContextDepth (i32.wrap_i64 (local.get $rootHandle))))))
-          (call $cascadePlanOfferItem (local.get $plan) (local.get $item)))
-        (br $items)))
+    (if (i32.eqz (call $scopeOfferSpecial (local.get $plan) (local.get $table) (local.get $index) (local.get $handle) (local.get $pseudoKind)))
+      (then (return (i32.const 0))))
+    (local.set $part (i32.const 0))
+    (block $partsDone
+      (loop $parts
+        (br_if $partsDone (i32.ge_u (local.get $part) (call $cascadePlanPartCount (local.get $plan))))
+        (local.set $collected (call $scopeOfferSpecial (call $cascadePlanEnterPart (local.get $plan) (local.get $part))
+          (local.get $table) (local.get $index) (local.get $handle) (local.get $pseudoKind)))
+        (call $cascadePlanLeavePart)
+        (if (i32.eqz (local.get $collected)) (then (return (i32.const 0))))
+        (local.set $part (i32.add (local.get $part) (i32.const 1)))
+        (br $parts)))
     (global.set $cascadeOfferContext (local.get $context))
     (if (global.get $errorKind) (then (return (i32.const 0))))
     (if (local.get $pseudoKind) (then (return (i32.const 1))))
@@ -1804,9 +2049,9 @@
     (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8e48) (i32.const 8))
       (then
         (local.set $table (call $htmlHintRulesTable (local.get $node) (i32.const 0)))
-        (if (i32.and (i32.ne (local.get $table) (i32.const 0))
-              (i32.eq (call $htmlHintKeywordIndex (local.get $table) (i32.const 0x036d8c98) (i32.const 5)
-                (i32.const 0x036d8ca8) (i32.const 5)) (i32.const 1)))
+        (if (if (result i32) (i32.ne (local.get $table) (i32.const 0))
+              (then (i32.eq (call $htmlHintKeywordIndex (local.get $table) (i32.const 0x036d8c98) (i32.const 5)
+                (i32.const 0x036d8ca8) (i32.const 5)) (i32.const 1))) (else (i32.const 0)))
           (then
             (call $htmlHintOffer (i32.const 0x036d8e28) (i32.const 17) (i32.const 0x036d84c0) (i32.const 3))
             (call $htmlHintOffer (i32.const 0x036d8e00) (i32.const 17) (i32.const 0x036d8dd8) (i32.const 5))))))
@@ -1824,8 +2069,8 @@
               (select (i32.const 0x036d8c88) (i32.const 0x036d8c70) (local.get $width)) (i32.const 6))))
         ;; table[rules] > (tr | row group > tr) > td/th
         (local.set $parent (call $htmlHintParentElement (local.get $node)))
-        (if (i32.and (i32.ne (local.get $parent) (i32.const 0))
-              (call $sceneTagIs (local.get $parent) (i32.const 0x036d8410) (i32.const 2)))
+        (if (if (result i32) (i32.ne (local.get $parent) (i32.const 0))
+              (then (call $sceneTagIs (local.get $parent) (i32.const 0x036d8410) (i32.const 2))) (else (i32.const 0)))
           (then
             (local.set $table (call $htmlHintRulesTable (local.get $parent) (i32.const 1)))
             (if (local.get $table)
@@ -2669,7 +2914,11 @@
         (else (i32.const 0)))))
 
   ;; SVG presentation attributes cascade below every author sheet. The
-  ;; table's first five attributes take lengths: a unitless number takes px.
+  ;; table's first six attributes take lengths: a unitless number takes px.
+  ;; An attribute whose value its property does not accept is ignored.
+  ;; An attribute's value is the whole input of its parse, so the end of
+  ;; input closes it as CSS Syntax 3 reads it ($cssCloseAtEnd):
+  ;; `fill="url(#a"` declares `url(#a)`.
   (func $cascadeOfferPresentationAttributes (param $node i32)
     (local $cursor i32)
     (local $length i32)
@@ -2691,8 +2940,9 @@
         (local.set $attribute (call $findAttribute (local.get $node) (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
         (if (local.get $attribute)
           (then
-            (local.set $valuePointer (i32.load offset=36 (local.get $attribute)))
-            (local.set $valueLength (i32.load offset=40 (local.get $attribute)))
+            (local.set $valuePointer
+              (call $cssCloseAtEnd (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+            (local.set $valueLength (global.get $cssClosedLength))
             (if (i32.lt_u (local.get $index) (i32.const 6))
               (then
                 (local.set $start (call $computedTrimStart (local.get $valuePointer) (i32.add (local.get $valuePointer) (local.get $valueLength))))
@@ -2706,13 +2956,20 @@
                     (i32.store16 (i32.add (local.get $copy) (i32.sub (local.get $end) (local.get $start))) (i32.load16_u (i32.const 0x03607ef0)))
                     (local.set $valuePointer (local.get $copy))
                     (local.set $valueLength (i32.add (i32.sub (local.get $end) (local.get $start)) (i32.const 2)))))))
-            (call $cascadeOfferCandidate
-              (i32.add (local.get $property) (i32.const 1)) (i32.load8_u (local.get $property))
-              (local.get $valuePointer) (local.get $valueLength)
-              (i32.const 0) (i32.const 1)
-              (i32.const 0) (i32.const 0) (i32.const 0)
-              (f64.const -inf) (local.get $order))
-            (local.set $order (f64.add (local.get $order) (f64.const 1)))))
+            ;; A value that its property's grammar rejects (an empty one too:
+            ;; recharts writes `fill=""`) declares nothing.
+            (local.set $start (call $computedTrimStart (local.get $valuePointer) (i32.add (local.get $valuePointer) (local.get $valueLength))))
+            (local.set $end (call $computedTrimEnd (local.get $start) (i32.add (local.get $valuePointer) (local.get $valueLength))))
+            (if (call $declarationSupported (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)
+                  (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+              (then
+                (call $cascadeOfferCandidate
+                  (i32.add (local.get $property) (i32.const 1)) (i32.load8_u (local.get $property))
+                  (local.get $valuePointer) (local.get $valueLength)
+                  (i32.const 0) (i32.const 1)
+                  (i32.const 0) (i32.const 0) (i32.const 0)
+                  (f64.const -inf) (local.get $order))
+                (local.set $order (f64.add (local.get $order) (f64.const 1)))))))
         (local.set $cursor (i32.add (i32.add (local.get $property) (i32.const 1)) (i32.load8_u (local.get $property))))
         (local.set $index (i32.add (local.get $index) (i32.const 1)))
         (br $names)))
@@ -2721,7 +2978,8 @@
   ;; The geometry presentation attributes of an SVG element, as SVG 2 §6.6
   ;; and Chrome map them to the CSS properties of the same names: x, y, rx,
   ;; ry, width and height of a rect; cx, cy and r of a circle; cx, cy, rx and
-  ;; ry of an ellipse; x, y, width and height of a use; width and height of
+  ;; ry of an ellipse; x, y, width and height of a use, a foreignObject and
+  ;; an image; width and height of
   ;; an outermost svg ($engineSvgOutermost). They cascade below every author
   ;; sheet, from order $order on; a unitless number takes px.
   ;;
@@ -2748,7 +3006,8 @@
     (if (i32.eq (local.get $tag) (i32.const 1)) (then (local.set $cursor (i32.const 0x036e5be0))))
     (if (i32.eq (local.get $tag) (i32.const 2)) (then (local.set $cursor (i32.const 0x036e5a00))))
     (if (i32.eq (local.get $tag) (i32.const 3)) (then (local.set $cursor (i32.const 0x036e5a10))))
-    (if (i32.or (i32.eq (local.get $tag) (i32.const 15)) (i32.eq (local.get $tag) (i32.const 19)))
+    (if (i32.or (i32.or (i32.eq (local.get $tag) (i32.const 15)) (i32.eq (local.get $tag) (i32.const 19)))
+          (i32.eq (local.get $tag) (i32.const 21)))
       (then (local.set $cursor (i32.const 0x036e5c00))))
     (if (i32.eqz (local.get $cursor)) (then (return)))
     (block $done (loop $names
@@ -2757,8 +3016,9 @@
       (local.set $attribute (call $findAttribute (local.get $node) (i32.add (local.get $cursor) (i32.const 1)) (local.get $length)))
       (if (local.get $attribute)
         (then
-          (local.set $valuePointer (i32.load offset=36 (local.get $attribute)))
-          (local.set $valueLength (i32.load offset=40 (local.get $attribute)))
+          (local.set $valuePointer
+            (call $cssCloseAtEnd (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
+          (local.set $valueLength (global.get $cssClosedLength))
           (local.set $start (call $computedTrimStart (local.get $valuePointer) (i32.add (local.get $valuePointer) (local.get $valueLength))))
           (local.set $end (call $computedTrimEnd (local.get $start) (i32.add (local.get $valuePointer) (local.get $valueLength))))
           (if (i32.eqz (local.get $tag))
@@ -2806,7 +3066,25 @@
   ;; Whether any item of the plan whose selector consults $state can change
   ;; its match on the element; $hostContextOnly restricts to :host-context()
   ;; items (used for the scopes below an ancestor).
+  ;; Whether a state probe item of plan record $plan or of one of its parts
+  ;; matches with the element's $state flipped.
   (func $scopeProbePlan (param $plan i32) (param $table i32) (param $handle i64) (param $state i32) (param $hostContextOnly i32) (result i32)
+    (local $index i32) (local $result i32)
+    (if (call $scopeProbeRecord (local.get $plan) (local.get $table) (local.get $handle) (local.get $state) (local.get $hostContextOnly))
+      (then (return (i32.const 1))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (block $done (loop $parts
+      (br_if $done (i32.ge_u (local.get $index) (call $cascadePlanPartCount (local.get $plan))))
+      (local.set $result (call $scopeProbeRecord (call $cascadePlanEnterPart (local.get $plan) (local.get $index))
+        (local.get $table) (local.get $handle) (local.get $state) (local.get $hostContextOnly)))
+      (call $cascadePlanLeavePart)
+      (if (local.get $result) (then (return (i32.const 1))))
+      (if (global.get $errorKind) (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $parts)))
+    (i32.const 0))
+
+  (func $scopeProbeRecord (param $plan i32) (param $table i32) (param $handle i64) (param $state i32) (param $hostContextOnly i32) (result i32)
     (local $index i32)
     (local $count i32)
     (local $item i32)
@@ -2822,7 +3100,8 @@
           (br_if $skip (i32.eqz (i32.and (i32.load offset=68 (local.get $item)) (local.get $state))))
           (if (local.get $hostContextOnly)
             (then (br_if $skip (i32.ne (i32.and (i32.load offset=64 (local.get $item)) (i32.const 7)) (i32.const 2)))))
-          (br_if $skip (i32.load (i32.add (local.get $table) (i32.mul (i32.load offset=24 (local.get $item)) (i32.const 16)))))
+          (br_if $skip (i32.load (i32.add (local.get $table)
+            (i32.mul (i32.add (i32.load offset=24 (local.get $item)) (global.get $cascadePartEntry)) (i32.const 16)))))
           ;; Item state flags are 1 hover, 2 active; the probe takes the
           ;; host state bits (2 hovered, 4 active).
           (if (call $selectorProgramProbe (local.get $handle)
@@ -2834,8 +3113,8 @@
         (br $items)))
     (i32.const 0))
 
-  (global $CASCADE_STATE_HOVER i32 (i32.const 1))
-  (global $CASCADE_STATE_ACTIVE i32 (i32.const 2))
+  (global $CASCADE_STATE_HOVER i32 (i32.const 1)) (; host ;)
+  (global $CASCADE_STATE_ACTIVE i32 (i32.const 2)) (; host ;)
   ;; Whether flipping the element's hover or active state can change
   ;; any rule's match: its own entries hold every rule that can match it or
   ;; consult it through a combinator, :has(), :host(), ::slotted(), or

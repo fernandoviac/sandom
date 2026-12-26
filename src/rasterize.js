@@ -9,23 +9,8 @@ import {
   openRasterPlan,
   rasterPlanAtlasResources,
 } from "./raster-plan.js";
-// The WebGL 2 backend (rasterize-webgl2.js) loads with the first WebGL 2
-// render context: a WebGPU or plan renderer never loads it.
-let webgl2Backend = null;
-async function createRenderContextWebgl2(options) {
-  webgl2Backend ??= await import("./rasterize-webgl2.js");
-  return await webgl2Backend.createRenderContextWebgl2(options);
-}
-// No WebGL 2 render context made shared WebGL 2 state before the backend
-// loaded, so an unloaded backend has nothing to release.
-export async function releaseSharedWebgl2State(owner) {
-  if (webgl2Backend !== null) await webgl2Backend.releaseSharedWebgl2State(owner);
-}
-// A colour-glyph cache page of a WebGL 2 render context, whose creation
-// loaded the backend.
-export function createWebgl2ColorGlyphCachePage(context, width, height) {
-  return webgl2Backend.createWebgl2ColorGlyphCachePage(context, width, height);
-}
+import { createWebgl2Device, isWebgl2Device, Webgl2ContextLostError } from "./webgl2-device.js";
+import { GpuCapabilityError, gpuDeviceCapabilities, gpuRefusalError } from "./gpu-capabilities.js";
 import { getDefaultGpu } from "./gpu-thread.js";
 // WebGPU's constants, which a server runtime without WebGPU lacks as globals.
 import { GPUTextureUsage } from "./dom/webgpu-facade.js";
@@ -47,7 +32,7 @@ import { imageUploadRepresentation } from "./image-data.js";
 import { imageConversionUniform } from "./image-conversion.js";
 import { createGpuPipelineLibrary } from "./gpu-pipeline-library.js";
 import { canvasUnpremultiplyTable } from "./canvas-unpremultiply.js";
-import { instantiateRendererCore } from "./wasm/renderer-core-binary.js";
+import { rendererHelperCore } from "./wasm/renderer-helper-core.js";
 import { createGpuBinding } from "./gpu-binding.js";
 import { createGpuSceneResources } from "./gpu-scene-binding.js";
 import { createRasterRetention, readbackResult } from "./gpu-raster-binding.js";
@@ -89,6 +74,31 @@ function workingRenderResult(pixels, width, height, renderMode, extra) {
 const READBACK_FORMAT_RGBA8_FLOAT = layoutConstant("READBACK_FORMAT_RGBA8_FLOAT");
 const READBACK_FORMAT_RGBA16_FLOAT = layoutConstant("READBACK_FORMAT_RGBA16_FLOAT");
 const READBACK_FORMAT_RGBA8 = layoutConstant("READBACK_FORMAT_RGBA8");
+// A texture that a stream creates, fills with `data` (rows of `bytesPerRow`)
+// when it is given, and hands to the caller (gpu_texture_handoff), who
+// destroys it.
+const HANDED_TEXTURE_FORMATS = ["rgba8unorm", "rgba16float", "rgba16uint", "rgba32float", "r8unorm", "r8uint"];
+function handedTexture(device, width, height, format, usage, data = null, bytesPerRow = 0) {
+  const formatIndex = HANDED_TEXTURE_FORMATS.indexOf(format);
+  if (formatIndex < 0) throw new Error(`a handed texture has format ${format}; expected one of ${HANDED_TEXTURE_FORMATS.join(", ")}`);
+  const core = rendererHelperCore();
+  const gpu = createGpuBinding(core, device, { label: "texture hand-off" });
+  try {
+    let source = 0;
+    if (data !== null) {
+      const view = gpu.input(data.byteLength);
+      new Uint8Array(core.memory.buffer, view.byteOffset, data.byteLength)
+        .set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      source = view.byteOffset;
+    }
+    const handle = core.gpu_texture_handoff(gpu.stream, width, height, formatIndex, usage, source, data?.byteLength ?? 0, bytesPerRow);
+    gpu.execute();
+    return gpu.resource(handle);
+  } finally {
+    gpu.close();
+  }
+}
+
 function readbackFormat(colorFormat, readback) {
   if (colorFormat === "rgba16float") return READBACK_FORMAT_RGBA16_FLOAT;
   return readback === "rgba8" ? READBACK_FORMAT_RGBA8 : READBACK_FORMAT_RGBA8_FLOAT;
@@ -97,9 +107,9 @@ function readbackFormat(colorFormat, readback) {
 function textureRenderResult(context) {
   return {
     backend: context.kind,
-    ...(context.kind === "webgl2" ? { gl: context.shared.gl } : { device: context.device }),
+    device: context.device,
     textureImage: {
-      texture: context.kind === "webgl2" ? context.mainTarget.texture : context.mainTexture,
+      texture: context.mainTexture,
       width: context.width, height: context.height,
       format: context.colorFormat ?? "rgba8unorm",
       colorEncoding: workingColorEncoding(context.renderMode),
@@ -125,7 +135,7 @@ function workingReadback(gpu, slot, context) {
 // produces. The texture is left intact; the caller owns its lifetime.
 export async function readbackTextureImage(device, textureImage) {
   const { texture, width, height, format } = textureImage;
-  const core = instantiateRendererCore().exports;
+  const core = rendererHelperCore();
   const gpu = createGpuBinding(core, device, { label: "texture readback" });
   try {
     const frame = core.gpu_readback_frame(gpu.stream, width, height, readbackFormat(format, "float32"));
@@ -150,13 +160,13 @@ export async function readbackTextureImage(device, textureImage) {
 // device runs submissions in order, so a later frame may render into the
 // texture before the read resolves. `format` "rgba8" reads rgba8unorm
 // textures as their uint8 samples; "float32" reads any texture as working
-// float32 samples. One binding and one core instance serve every read.
+// float32 samples. One binding of the helper core serves every read.
 export const TEXTURE_READS_IN_FLIGHT = 3;
 export function createTextureReader(device, { format = "float32" } = {}) {
   if (format !== "float32" && format !== "rgba8") {
     throw new TypeError(`createTextureReader: format must be "float32" or "rgba8", got ${JSON.stringify(format)}`);
   }
-  const core = instantiateRendererCore().exports;
+  const core = rendererHelperCore();
   const gpu = createGpuBinding(core, device, { label: "texture reader" });
   let inFlight = 0;
   let destroyed = false;
@@ -217,7 +227,7 @@ export async function copyTextureImageInto(device, textureImage, target, x, y) {
       `A ${width} x ${height} raster at (${x}, ${y}) does not fit the ${target.width} x ${target.height} target texture.`,
     );
   }
-  const core = instantiateRendererCore().exports;
+  const core = rendererHelperCore();
   const gpu = createGpuBinding(core, device, { label: "texture placement" });
   try {
     core.gpu_texture_place(gpu.stream, gpu.importResource(texture), gpu.importResource(target), width, height, x, y);
@@ -262,6 +272,11 @@ export async function createRenderContext(options) {
   renderContextRequests += 1;
   const suppliedDevice = (options.sharedStateOwner ?? defaultWebgpuStateOwner).webgpuDevice ?? null;
   const graphicsBackend = options.graphicsBackend ?? "auto";
+  // A host's WebGL 2 device (sharedStateOwner.hostWebgl2Device) selects
+  // WebGL 2 for the automatic selection.
+  if (graphicsBackend === "auto" && options.sharedStateOwner?.hostWebgl2Device !== undefined) {
+    return createRenderContextWebgl2(options);
+  }
   if (graphicsBackend === "webgpu") return createRenderContextWebgpu(options);
   if (graphicsBackend === "webgl2") return createRenderContextWebgl2(options);
   if (graphicsBackend === "plan") return createRenderContextPlan(options);
@@ -303,8 +318,8 @@ class WebgpuUnavailableError extends Error {
 }
 
 // One WebGPU adapter, device, and pipeline library per shared state owner
-// and color format — the WebGPU analogue of the WebGL 2 backend's one
-// shared GL context (rasterize-webgl2.js). Devices and pipelines are
+// and color format, as one WebGL 2 device serves each state owner
+// (sharedWebgl2Device). Devices and pipelines are
 // immutable and safe to share across render contexts; every mutable
 // per-frame resource (instance buffer, uniform pools, readback ring, render
 // target) stays per-context. The state owner is the caller's
@@ -340,9 +355,17 @@ async function createSharedWebgpuState(
   // A device that Sandom requested ends with this state, and its library
   // with it; a host's device keeps one library for each color format, which
   // every runtime on it shares (hostDeviceLibrary).
-  const library = ownsDevice
-    ? await createGpuPipelineLibrary(device, colorFormat)
-    : await hostDeviceLibrary(device, colorFormat);
+  return await createSharedGpuState(colorFormat, device, adapter, ownsDevice,
+    ownsDevice ? undefined : await hostDeviceLibrary(device, colorFormat));
+}
+
+// The shared state of `device` for `colorFormat`: its pipeline library, the
+// quad buffer and tile-clear pipeline of the library, and the unpremultiply
+// table. With `ownsLibrary`, the state destroys the library.
+async function createSharedGpuState(colorFormat, device, adapter, ownsLibrary, hostLibrary = undefined) {
+  const library = hostLibrary ?? await createGpuPipelineLibrary(device, colorFormat);
+  // A device that Sandom requested ends with its state.
+  const ownsDevice = adapter !== null;
   // fragmentContentsOpaque's unpremultiply table: r8uint, 256 values by
   // 256 alphas (src/canvas-unpremultiply.js).
   let unpremultiplyTable = null;
@@ -357,18 +380,8 @@ async function createSharedWebgpuState(
     placeholderTexture: () => library.placeholderTexture,
     unpremultiplyTable() {
       if (unpremultiplyTable === null) {
-        unpremultiplyTable = device.createTexture({
-          label: "Sandom canvas unpremultiply table",
-          size: { width: 256, height: 256 },
-          format: "r8uint",
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-        });
-        device.queue.writeTexture(
-          { texture: unpremultiplyTable },
-          canvasUnpremultiplyTable(),
-          { bytesPerRow: 256 },
-          { width: 256, height: 256 },
-        );
+        unpremultiplyTable = handedTexture(device, 256, 256, "r8uint",
+          GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST, canvasUnpremultiplyTable(), 256);
       }
       return unpremultiplyTable;
     },
@@ -376,8 +389,15 @@ async function createSharedWebgpuState(
     dispose() {
       if (disposed) return;
       disposed = true;
-      if (ownsDevice) library.destroy();
+      if (ownsLibrary) library.destroy();
       unpremultiplyTable?.destroy();
+    },
+    // After the loss of the device's context: releases the native state of
+    // the library without GL work.
+    abandon() {
+      if (disposed) return;
+      disposed = true;
+      library.abandon();
     },
   };
 }
@@ -403,9 +423,11 @@ function hostDeviceLibrary(device, colorFormat) {
     libraries.set(colorFormat, library);
     library.then(
       // The device's loss ends each library that compiled on it.
+      // A lost or destroyed device holds none of the library's objects:
+      // the library releases its native state without GPU work.
       (compiled) => device.lost.then(() => {
         if (libraries.get(colorFormat) === library) libraries.delete(colorFormat);
-        compiled.destroy();
+        compiled.abandon();
       }),
       () => {
         if (libraries.get(colorFormat) === library) libraries.delete(colorFormat);
@@ -464,11 +486,105 @@ function sharedWebgpuState(stateOwner, colorFormat) {
   return sharedPromise;
 }
 
+// The WebGL 2 device of `stateOwner`: one context for every render
+// context of the owner (src/webgl2-device.js), created on first use. A
+// failed creation does not stick to the owner.
+export function sharedWebgl2Device(stateOwner) {
+  if (stateOwner.webgl2Device === undefined) {
+    const created = createWebgl2Device();
+    stateOwner.webgl2Device = created;
+    created.catch(() => {
+      if (stateOwner.webgl2Device === created) delete stateOwner.webgl2Device;
+    });
+  }
+  return stateOwner.webgl2Device;
+}
+
+// The shared state of the WebGL 2 device of `stateOwner` for `colorFormat`.
+// The loss of the device's context ends it: the next render context on the
+// restored context creates a new one.
+function sharedWebgl2State(stateOwner, device, colorFormat) {
+  const sharedStates = stateOwner.webgl2States ??= new Map();
+  let shared = sharedStates.get(colorFormat);
+  if (shared === undefined) {
+    shared = createSharedGpuState(colorFormat, device, null, true);
+    sharedStates.set(colorFormat, shared);
+    shared.then(
+      (state) => device.lost.then((information) => {
+        if (information.reason === "destroyed") return;
+        if (sharedStates.get(colorFormat) === shared) sharedStates.delete(colorFormat);
+        state.abandon();
+      }),
+      () => {
+        if (sharedStates.get(colorFormat) === shared) sharedStates.delete(colorFormat);
+      },
+    );
+  }
+  return shared;
+}
+
+// Deliberate release of the WebGL 2 device of `stateOwner` once every
+// render context on it is destroyed.
+export async function releaseSharedWebgl2State(stateOwner = defaultWebgpuStateOwner) {
+  const device = stateOwner.webgl2Device;
+  if (device === undefined) return;
+  const states = stateOwner.webgl2States ?? new Map();
+  for (const [format, sharedPromise] of [...states]) {
+    const shared = await sharedPromise;
+    if (shared.liveContextCount > 0) return;
+    states.delete(format);
+    shared.dispose();
+  }
+  // A host's device (hostWebgl2Device) stays with its host.
+  if (stateOwner.hostWebgl2Device !== undefined) return;
+  delete stateOwner.webgl2Device;
+  (await device).destroy();
+}
+
+// The render format of a WebGL 2 device for a requested precision:
+// renderer-core chooses it from the capability record of the device
+// (gpu_stream_render_format), and refuses an rgba16float request that the
+// device cannot meet.
+const RENDER_FORMATS = ["rgba8unorm", "rgba16float"];
+function deviceRenderFormat(device, renderPrecision) {
+  const core = rendererHelperCore();
+  const gpu = createGpuBinding(core, device, { label: "render format" });
+  try {
+    const requested = renderPrecision === undefined ? 0 : RENDER_FORMATS.indexOf(validateRenderPrecision(renderPrecision)) + 1;
+    const format = core.gpu_stream_render_format(gpu.stream, requested);
+    if (format < 0) throw gpuRefusalError(core, gpu.stream, `the render precision ${renderPrecision}`);
+    return RENDER_FORMATS[format];
+  } finally {
+    gpu.close();
+  }
+}
+
+// A WebGL 2 render context: the frame path of WebGPU, executed by the
+// WebGL 2 binding of the GPU command stream (src/gpu-binding-webgl2.js).
+async function createRenderContextWebgl2(options) {
+  const renderMode = validateRenderMode(options.renderMode ?? DEFAULT_RENDER_MODE);
+  const stateOwner = options.sharedStateOwner ?? defaultWebgpuStateOwner;
+  const device = await sharedWebgl2Device(stateOwner);
+  const colorFormat = deviceRenderFormat(device, options.renderPrecision);
+  if (renderMode === "high-dynamic-range" && colorFormat === "rgba8unorm") {
+    throw new Error("createRenderContext: high-dynamic-range rendering needs rgba16float, which this WebGL 2 device cannot render");
+  }
+  // A context lost while the shared state starts: the state starts again
+  // on the restored context.
+  for (;;) {
+    await device.whenUsable();
+    try {
+      const shared = await sharedWebgl2State(stateOwner, device, colorFormat);
+      return createRenderContextGpu(options, {
+        kind: "webgl2", backendInfo: device.backendInfo, shared, renderMode, renderPrecision: colorFormat, colorFormat,
+      });
+    } catch (error) {
+      if (!(error instanceof Webgl2ContextLostError)) throw error;
+    }
+  }
+}
+
 async function createRenderContextWebgpu(options) {
-  // Native texture extents truncate fractional requests. Resolve that once
-  // here so textures, readback buffers, row strides, and metadata agree.
-  const width = Math.trunc(options.width);
-  const height = Math.trunc(options.height);
   // Rendering mode and render precision (docs/specifications/
   // color-and-image-data.md, "Rendering modes and render precisions").
   // Standard mode stores encoded sRGB components, so every existing
@@ -487,11 +603,28 @@ async function createRenderContextWebgpu(options) {
     );
   }
   const colorFormat = renderPrecision;
-  const colorTexelBytes = colorFormat === "rgba16float" ? 8 : 4;
   const stateOwner = options.sharedStateOwner ?? defaultWebgpuStateOwner;
   const shared = await sharedWebgpuState(stateOwner, colorFormat);
+  return createRenderContextGpu(options, {
+    kind: "webgpu", backendInfo: Object.freeze({ host: "webgpu", implementation: "WebGPU" }),
+    shared, renderMode, renderPrecision, colorFormat,
+  });
+}
+
+// A render context on the device of `shared`: its frames record the GPU
+// command stream, which the binding of the device executes.
+function createRenderContextGpu(options, { kind, backendInfo, shared, renderMode, renderPrecision, colorFormat }) {
+  // Native texture extents truncate fractional requests. Resolve that once
+  // here so textures, readback buffers, row strides, and metadata agree.
+  const width = Math.trunc(options.width);
+  const height = Math.trunc(options.height);
+  const colorTexelBytes = colorFormat === "rgba16float" ? 8 : 4;
   const { device } = shared;
   let contextDestroyed = false;
+  // The epoch of a WebGL 2 device: a context of a lost epoch renders
+  // nothing, and releases its resources without GPU work.
+  const epoch = device.epoch;
+  const stale = () => device.contextLost === true || device.epoch !== epoch;
 
   let gpuBinding = null;
   let sceneResources = null;
@@ -499,12 +632,8 @@ async function createRenderContextWebgpu(options) {
   // renderer that replaces this context for another size before a frame
   // (a visible region set after its viewport) allocates nothing for it.
   let mainTexture = null;
-  const mainTextureNow = () => mainTexture ??= device.createTexture({
-    size: { width, height },
-    format: colorFormat,
-    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC |
-      GPUTextureUsage.TEXTURE_BINDING,
-  });
+  const mainTextureNow = () => mainTexture ??= handedTexture(device, width, height, colorFormat,
+    GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING);
 
   let rasterRetention = null;
   // An attached frame comparison session (src/gpu-frame-comparison.js) and
@@ -555,13 +684,23 @@ async function createRenderContextWebgpu(options) {
 
   shared.liveContextCount++;
   return {
-    kind: "webgpu",
-    backendInfo: Object.freeze({
-      host: "webgpu",
-      implementation: "WebGPU",
-    }),
+    kind,
+    backendInfo,
     shared,
     device,
+    get contextLost() { return stale(); },
+    // Throws when the device's textures cannot hold this target: WebGPU
+    // makes such a texture invalid, and every frame into it drew nothing.
+    // withRenderContext asks before a frame starts.
+    requireTargetFits() {
+      const largest = gpuDeviceCapabilities(device).maxTextureSize;
+      if (Math.max(width, height) > largest) {
+        throw new GpuCapabilityError(`a render target of ${width} × ${height} px`,
+          `a side of ${Math.max(width, height)} px exceeds the device's maximum texture size ${largest}; ` +
+            "draw the frame in tiles (renderPlanInputs frame.tile) or on a device with a larger maxTextureDimension2D",
+          null);
+      }
+    },
     gpuBindingFor(core) {
       if (gpuBinding === null) {
         gpuBinding = createGpuBinding(core, device, {
@@ -585,8 +724,11 @@ async function createRenderContextWebgpu(options) {
     imageConversionUniformFor,
     width,
     height,
+    // The retention's rows have the texel size of the device's readback rows
+    // (gpu_readback_texel_bytes): binary32 rows on WebGL 2.
     rasterRetentionFor(core) {
-      return rasterRetention ??= createRasterRetention(core, width, height, colorTexelBytes);
+      return rasterRetention ??= createRasterRetention(core, width, height,
+        core.gpu_readback_texel_bytes(this.gpuBindingFor(core).stream, readbackFormat(colorFormat, "float32")));
     },
     attachComparison(session) {
       comparison = session;
@@ -619,6 +761,12 @@ async function createRenderContextWebgpu(options) {
     async destroy() {
       if (contextDestroyed) return;
       contextDestroyed = true;
+      if (stale()) {
+        gpuBinding?.abandon();
+        rasterRetention?.destroy();
+        shared.liveContextCount--;
+        return;
+      }
       try {
         if (comparisonOwner !== null) await comparisonOwner.session.release(comparisonOwner.owner);
         comparisonOwner = null;
@@ -644,16 +792,14 @@ export async function render(context, options = {}) {
       "render: options.rasterPlan with memory, positive plan handle, and exports is required",
     );
   }
-  const core = context.kind === "webgl2"
-    ? options.rasterPlan.exports
-    : context.gpuBindingFor(options.rasterPlan.exports).core;
+  const core = context.gpuBindingFor(options.rasterPlan.exports).core;
   const resources = {
     ...options,
     ...rasterPlanAtlasResources(options.rasterPlan),
     rasterPlan: openRasterPlan(options.rasterPlan, options.rasterPlan.plan),
     rasterPlanDescriptor: options.rasterPlan,
     renderMode: context.renderMode ?? "standard",
-    damageSelection: context.kind === "webgl2",
+    damageSelection: false,
   };
   const frame = context.rasterRetentionFor(core).prepare(resources);
   const readback = options.readback ?? "float32";
@@ -661,7 +807,6 @@ export async function render(context, options = {}) {
     try {
       result.dirtyRects = frame.dirtyRectangles();
       result.rasterPreparation = frame.statistics;
-      if (context.kind === "webgl2" && result.pixels && !frame.reuse) frame.storePixels(result.pixels);
       frame.commit();
       return result;
     } finally { frame.release(); }
@@ -670,20 +815,17 @@ export async function render(context, options = {}) {
     if (readback !== "float32" && readback !== "rgba8" && readback !== "none") {
       throw new Error(`render: readback must be "float32", "rgba8" or "none", got ${JSON.stringify(readback)}`);
     }
-    if (readback === "rgba8" && (context.kind !== "webgpu" || context.colorFormat !== "rgba8unorm")) {
-      throw new Error(`render: readback "rgba8" requires a WebGPU context with the rgba8unorm render precision; this is ${context.kind} ${context.colorFormat ?? ""}`.trim());
+    if (readback === "rgba8" && context.colorFormat !== "rgba8unorm") {
+      throw new Error(`render: readback "rgba8" requires the rgba8unorm render precision; this context has ${context.colorFormat}`);
     }
     if (context.contextLost) {
-      throw new Error("render: the WebGL 2 context was lost; create a new render context");
+      throw new Webgl2ContextLostError("render: the WebGL 2 context of this render context was lost; " +
+        "a persistent scene renderer renders on a new render context once the device is restored");
     }
     if (frame.reuse) {
       if (readback === "none") {
-        if (context.kind === "webgpu" && context.comparisonNeedsBaseline) await compareReusedBaseline(context, options);
+        if (context.comparisonNeedsBaseline) await compareReusedBaseline(context, options);
         return finish({ ...textureRenderResult(context), readbackByteLength: 0 });
-      }
-      if (context.kind === "webgl2") {
-        const result = finish(workingRenderResult(frame.cachedPixels(), context.width, context.height, context.renderMode, { readbackByteLength: 0 }));
-        return options.deferReadback ? { deferred: true, collect: () => Promise.resolve({ finish: () => result }) } : result;
       }
     }
     const result = await renderFrame(context, {
@@ -691,9 +833,6 @@ export async function render(context, options = {}) {
       atlasForIdentity: resources.atlasForIdentity,
       svgPathAtlas: resources.svgPathAtlas,
       rasterFrame: frame,
-      ...(context.kind === "webgl2"
-        ? { dirtyTiles: frame.dirtyTiles, damageRectangles: frame.damageRectangles() }
-        : {}),
       planReader: frame.planReader,
     });
     if (!result.deferred) return finish(result);
@@ -754,47 +893,6 @@ function requireCandidate(status) {
 
 // Interpret a native raster plan and issue backend draw calls.
 async function renderFrame(context, options = {}) {
-  // WebGL 2 cannot sample a WebGPU texture. Materialize each live canvas
-  // source through its bounded readback path before interpreting the plan.
-  if (context.kind === "webgl2") {
-    const resolvedImages = options.images ? new Map(options.images) : null;
-    if (resolvedImages) {
-      // Only the canvases this plan draws: the image map holds every image
-      // of the runtime, the canvases of other documents included.
-      const drawn = new Set(options.planReader.imageResources());
-      for (const [imageIndex, entry] of resolvedImages) {
-        if (entry?.kind !== "canvas") continue;
-        if (!drawn.has(imageIndex)) {
-          resolvedImages.delete(imageIndex);
-          continue;
-        }
-        const capture = entry.captureForRender(null);
-        let descriptor;
-        try {
-          descriptor = await capture.resolve();
-        } finally {
-          capture.release();
-        }
-        if (descriptor === null) {
-          resolvedImages.delete(imageIndex);
-          continue;
-        }
-        resolvedImages.set(imageIndex, {
-          width: descriptor.width,
-          height: descriptor.height,
-          descriptor,
-          pixels: descriptor.pixels,
-        });
-      }
-    }
-    // WebGL 2 draws and reads back in one synchronous call.
-    const result = webgl2Backend.renderWebgl2(context, {
-      ...options,
-      images: resolvedImages,
-    });
-    options.onSubmitted?.();
-    return result;
-  }
   const {
     background = { r: 0, g: 0, b: 0, a: 0 },
     atlasForIdentity,
@@ -858,58 +956,11 @@ async function renderFrame(context, options = {}) {
     gpu.execute();
     return deferReadback ? result : (await result.collect()).finish();
   }
-  sceneResources.begin();
-  // The caller's clear color bypasses plan preparation, so the plan's native
-  // color export converts this one host-authored value.
-  let clearColor = background;
-  if (renderMode === "high-dynamic-range") {
-    const rasterExports = options.rasterPlan?.exports;
-    if (rasterExports == null) {
-      throw new TypeError(
-        "renderFrame: options.rasterPlan.exports is required for HDR clear-color conversion",
-      );
-    }
-    const colorPointer = rasterExports.abi_malloc(32);
-    if (colorPointer === 0) {
-      throw new Error("raster_convert_color4 could not allocate 32 bytes");
-    }
-    try {
-      const colors = new Float32Array(
-        rasterExports.memory.buffer,
-        colorPointer,
-        8,
-      );
-      colors.set([background.r, background.g, background.b, background.a]);
-      rasterExports.raster_convert_color4(colorPointer, colorPointer + 16);
-      clearColor = {
-        r: colors[4],
-        g: colors[5],
-        b: colors[6],
-        a: colors[7],
-      };
-    } finally {
-      rasterExports.abi_free(colorPointer);
-    }
-  }
-  const commandEncoderHandle = gpuCore.gpu_encoder_create(gpuStream);
-  gpu.execute();
+  // The caller's clear color bypasses plan preparation: renderer-core
+  // converts it to the high-dynamic-range working space when the frame
+  // records (GPU_FRAME_FLAG_WORKING_CLEAR).
+  const clearColor = [background.r, background.g, background.b, background.a];
   let submitted = false;
-  const submitFrame = (readbackSlot = 0) => {
-    // The comparison reads the complete working image, after every pass.
-    if (comparison !== null) {
-      requireCandidate(comparison.candidateSpan(commandEncoderHandle, mainTexture, options.frameSequence ?? 0,
-        frame.damagePointer, frame.damageCount));
-    }
-    gpuCore.gpu_frame_submit(
-      gpuStream, commandEncoderHandle,
-      sceneResources.detachedEncoder(), sceneResources.resourceEncoder(),
-    );
-    if (comparison !== null) comparison.submit();
-    if (readbackSlot) gpuCore.gpu_readback_submit(gpuStream, readbackSlot);
-    gpu.execute();
-    submitted = true;
-    sceneResources.end(true);
-  };
   const planReader = options.planReader;
   if (planReader == null) {
     throw new TypeError("renderFrame: options.planReader is required");
@@ -918,7 +969,7 @@ async function renderFrame(context, options = {}) {
   const resolvedImages = images ? new Map(images) : null;
   const unavailableCanvasImageIndices = new Set();
   const plan = sceneResources.planPointer(planReader);
-  const sequence = sceneResources.sequence(plan, textThickening);
+  const sequence = sceneResources.prepare(plan, textThickening);
   try {
     if (resolvedImages) {
       const drawn = new Set(planReader.imageResources());
@@ -928,6 +979,8 @@ async function renderFrame(context, options = {}) {
           resolvedImages.delete(imageIndex);
           continue;
         }
+        // A canvas of another device delivers its pixels through its bounded
+        // readback.
         const capture = image.captureForRender(device);
         canvasImageLeases.push(capture);
         const resolved = await capture.resolve();
@@ -959,19 +1012,7 @@ async function renderFrame(context, options = {}) {
       ? pathAtlasTexture(svgPathAtlas)
       : placeholderTexture();
 
-    // The RGBA clear color as four f64 values.
-    const clear = gpu.input(4 * Float64Array.BYTES_PER_ELEMENT);
-    [clearColor.r, clearColor.g, clearColor.b, clearColor.a]
-      .forEach((channel, index) => clear.setFloat64(index * Float64Array.BYTES_PER_ELEMENT, channel, true));
-    const mainPassHandle = gpuCore.gpu_raster_pass(
-      gpuStream, frame.pointer, commandEncoderHandle, gpu.importResource(mainTexture),
-      gpu.importResource(tileClearPipeline), gpu.importResource(quadBuffer), clear.byteOffset,
-    );
-    gpu.execute();
-    sceneResources.beginGroups(plan, commandEncoderHandle, mainTexture, mainPassHandle,
-      quadBuffer, pathMaskAtlasTexture, device.limits.maxTextureDimension2D,
-      frame.damagePointer, frame.damageCount);
-    sceneResources.drawEntries(sequence.count, {
+    sceneResources.fetchEntries(sequence.count, {
       images, resolvedImages, unavailableImages: unavailableCanvasImageIndices,
       atlasForIdentity, imageConversionFor, imageConversionUniformFor,
       atlasTexture(atlas) {
@@ -981,18 +1022,22 @@ async function renderFrame(context, options = {}) {
         return texture;
       },
     });
-    sceneResources.finishGroups();
-
+    const recorded = sceneResources.record(frame, {
+      target: mainTexture, quad: quadBuffer, tileClear: tileClearPipeline, pathMask: pathMaskAtlasTexture,
+      readbackFormat: readback === "none" ? null : readbackFormat(colorFormat, readback),
+      workingClear: renderMode === "high-dynamic-range", clear: clearColor,
+      comparison, frameSequence: options.frameSequence ?? 0,
+    });
+    submitted = true;
+    if (comparison !== null) {
+      requireCandidate(comparison.candidateStatus(recorded.candidate));
+      comparison.track(recorded.comparisonToken);
+    }
     if (readback === "none") {
-      submitFrame();
       onSubmitted?.();
       return textureRenderResult(context);
     }
-    const slot = gpuCore.gpu_readback_copy(gpuStream, frame.pointer, commandEncoderHandle,
-      gpu.importResource(mainTexture), readbackFormat(colorFormat, readback));
-    if (!slot) throw new Error("GPU readback ring has 4 outstanding frames; finish a readback before submitting another");
-    const result = workingReadback(gpu, slot, context);
-    submitFrame(slot);
+    const result = workingReadback(gpu, recorded.slot, context);
     try { onSubmitted?.(); }
     catch (error) {
       try { await result.discard(); }

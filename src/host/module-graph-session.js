@@ -11,28 +11,25 @@
 // a script realm for evaluates in that realm instead, each module as a
 // script function.
 import { SandomHostError } from "./contract.js";
+import { loadModuleLexer } from "./module-imports.js";
 import { moduleScriptFunction } from "./module-script-function.js";
 
-// The lexer loads on the first module evaluation, so a session that never
-// evaluates a module needs no lexer in its realm. It is vendored
-// (docs/legal/es-module-lexer.md): a browser worker has no import map to
-// resolve a package name.
-let moduleLexer = null;
-async function loadModuleLexer() {
-  moduleLexer ??= import("../../vendor/es-module-lexer-1.7.0.mjs").then(async (lexer) => {
-    await lexer.init;
-    return lexer;
-  });
-  try {
-    return await moduleLexer;
-  } catch (cause) {
-    moduleLexer = null;
-    throw new SandomHostError(
-      "module-resolution-failure",
-      `The module session's es-module-lexer did not load: ${cause?.message ?? String(cause)}`,
-      { cause },
-    );
+// The lexer's parse and the script plan of a module text, by its text: a
+// process that records case after case loads the same modules in each case's
+// realm, and lexed each text two or three times per case. Up to
+// LEXED_TEXT_LIMIT texts; a full cache starts again.
+const LEXED_TEXT_LIMIT = 4096;
+const lexedByText = new Map();
+function lexedModule(lexer, text, finalURL) {
+  let lexed = lexedByText.get(text);
+  if (lexed === undefined) {
+    // A parse failure throws and is not kept.
+    const [imports, exports] = lexer.parse(text, finalURL);
+    if (lexedByText.size === LEXED_TEXT_LIMIT) lexedByText.clear();
+    lexed = { imports, exports, plan: null };
+    lexedByText.set(text, lexed);
   }
+  return lexed;
 }
 
 const JAVASCRIPT_MEDIA_TYPES = new Set([
@@ -144,8 +141,9 @@ function javascriptStringLiteral(value) {
 
 const PARSE_ONLY_PREFIX = "throw 0;";
 
-// Deno reports a module that does not compile as a TypeError, "The module's
-// source code could not be parsed: <message> at <url>:<line>:<column>". A
+// Deno reports a module that does not compile as a TypeError whose message
+// is "SyntaxError: <description>", the source line with a marker, and
+// "    at <url>:<line>:<column>". A
 // browser throws a SyntaxError at the module's final locator; this returns
 // that SyntaxError, its stack in the engine's compile-error form (locator
 // and line, the source line, a caret under the column), or null for any
@@ -154,15 +152,15 @@ const PARSE_ONLY_PREFIX = "throw 0;";
 // on its first line.
 function engineSyntaxError(cause, sourceOf, firstLineShift = 0) {
   if (!(cause instanceof Error)) return null;
-  const prefix = "The module's source code could not be parsed: ";
+  const prefix = "SyntaxError: ";
   const message = String(cause.message);
   if (!message.startsWith(prefix)) return null;
-  const located = / at (\S+):(\d+):(\d+)/.exec(message.slice(prefix.length).split("\n")[0]);
+  const located = /^\s+at (\S+):(\d+):(\d+)$/m.exec(message);
   const source = located === null ? null : sourceOf(located[1]);
   if (source === null) return null;
   const line = Number(located[2]);
   const column = Number(located[3]) - (line === 1 ? firstLineShift : 0);
-  const description = message.slice(prefix.length, prefix.length + located.index);
+  const description = message.slice(prefix.length).split("\n")[0];
   const error = new SyntaxError(description);
   const sourceLine = source.code.split(/\r\n?|\n/)[line - 1] ?? "";
   Object.defineProperty(error, "stack", {
@@ -202,15 +200,32 @@ async function parseFailure(finalURL, text, cause) {
   );
 }
 
-export function createModuleGraphSession({ requestModule, documentURL, signal }) {
+// `trackLoad(promise)` holds each load of the session, a module graph's
+// fetch and link or a dynamic import's, as the document's host work until
+// it settles, so a host that settles the page waits for it.
+// `settleLoad(promise)` gives the promise of a dynamic import that the page
+// receives: one of the page's realm, which settles in a task of the
+// document's task queue, so the page code after the import runs in the same
+// order with the document's other tasks in every run, and which never
+// settles after the document's release (docs/specifications/host-boundary.md).
+export function createModuleGraphSession({ requestModule, trackLoad, settleLoad, documentURL, signal }) {
   if (typeof requestModule !== "function") {
     throw new TypeError("createModuleGraphSession requires a requestModule function");
+  }
+  if (typeof trackLoad !== "function") {
+    throw new TypeError("createModuleGraphSession requires a trackLoad function");
+  }
+  if (typeof settleLoad !== "function") {
+    throw new TypeError("createModuleGraphSession requires a settleLoad function");
   }
   const sessionIdentifier = nextSessionIdentifier++;
   const dynamicImportKey = Symbol.for(`sandom.moduleSession.${sessionIdentifier}.import`);
   const importMaps = [];
   // Final module locator -> Promise of { objectURL, finalURL }.
   const linkedModules = new Map();
+  // Module locator -> Promise of its source (loadModuleSource): the check
+  // for an import cycle and the link read each module once.
+  const sources = new Map();
   // Linked object URL -> the final locator of the module it holds.
   const objectURLs = new Map();
   let released = false;
@@ -274,7 +289,7 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
     const lexer = await loadModuleLexer();
     let imports;
     try {
-      [imports] = lexer.parse(text, finalURL);
+      ({ imports } = lexedModule(lexer, text, finalURL));
     } catch (cause) {
       throw await parseFailure(finalURL, text, cause);
     }
@@ -333,7 +348,9 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
   // source }, or null for a dependency: an entry is demanded by its authored
   // reference, so the host sees a root-relative reference as authored, and
   // its supplied source needs no demand.
-  const loadModuleSource = async (moduleURL, entry, signalForDemand) => {
+  const loadModuleSource = (moduleURL, entry, signalForDemand) =>
+    memoize(sources, moduleURL, () => fetchModuleSource(moduleURL, entry, signalForDemand));
+  const fetchModuleSource = async (moduleURL, entry, signalForDemand) => {
     let finalURL = moduleURL;
     let bytes = entry?.source ?? null;
     let mediaType = null;
@@ -402,10 +419,113 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
     }
   };
 
+  // Fetches the module graph of `moduleURL` before it links, as a browser
+  // fetches the descendants of a module script (HTML, "fetch the descendants
+  // of and link a module script"): each module's static imports are
+  // requested at once as soon as the module arrives, so the requests of a
+  // graph go out level by level and not one after another. It waits until
+  // every request settles, so a module that fails does not hide the requests
+  // of the others, and then throws the failure of the first failed module in
+  // source order. The sources stay memoized for the linking that follows.
+  const fetchGraph = async (moduleURL, entry, signalForDemand) => {
+    // module URL → promise of { imports: [module URL] } or { failure }; the
+    // promise never rejects. A module's outcome settles once the module
+    // arrived and its imports are requested, without waiting for them, so a
+    // cycle does not wait on itself.
+    const outcomes = new Map();
+    const visit = (url, request) => {
+      let outcome = outcomes.get(url);
+      if (outcome !== undefined) return outcome;
+      outcome = (async () => {
+        try {
+          const { finalURL, text, json } = await loadModuleSource(url, request, signalForDemand);
+          if (json !== undefined) return { imports: [] };
+          const lexer = await loadModuleLexer();
+          let imports;
+          try {
+            ({ imports } = lexedModule(lexer, text, finalURL));
+          } catch (cause) {
+            return { failure: await parseFailure(finalURL, text, cause) };
+          }
+          const urls = imports
+            .filter((record) => record.d === -1 && record.n !== undefined)
+            .map((record) => resolveSpecifier(record.n, finalURL));
+          for (const dependencyURL of urls) visit(dependencyURL, null);
+          return { imports: urls };
+        } catch (failure) {
+          return { failure };
+        }
+      })();
+      outcomes.set(url, outcome);
+      return outcome;
+    };
+    visit(moduleURL, entry);
+    // Each settled outcome has requested its imports: the graph is fetched
+    // when the outcomes settle and none was added.
+    for (let count = -1; count !== outcomes.size;) {
+      count = outcomes.size;
+      await Promise.all(outcomes.values());
+    }
+    const seen = new Set();
+    const firstFailure = async (url) => {
+      if (seen.has(url)) return null;
+      seen.add(url);
+      const outcome = await outcomes.get(url);
+      if (outcome.failure !== undefined) return outcome.failure;
+      for (const dependencyURL of outcome.imports) {
+        const failure = await firstFailure(dependencyURL);
+        if (failure !== null) return failure;
+      }
+      return null;
+    };
+    const failure = await firstFailure(moduleURL);
+    if (failure !== null) throw failure;
+  };
+
+  // Whether the static imports below `moduleURL` form a cycle.
+  const graphHasCycle = async (moduleURL, entry, signalForDemand, ancestors = [], done = new Set()) => {
+    if (ancestors.includes(moduleURL)) return true;
+    if (done.has(moduleURL)) return false;
+    const { finalURL, text, json } = await loadModuleSource(moduleURL, entry, signalForDemand);
+    if (json !== undefined) return false;
+    const lexer = await loadModuleLexer();
+    let imports;
+    try {
+      ({ imports } = lexedModule(lexer, text, finalURL));
+    } catch (cause) {
+      throw await parseFailure(finalURL, text, cause);
+    }
+    for (const record of imports) {
+      if (record.d !== -1 || record.n === undefined) continue;
+      if (await graphHasCycle(resolveSpecifier(record.n, finalURL), null, signalForDemand, [...ancestors, moduleURL], done)) return true;
+    }
+    done.add(moduleURL);
+    return false;
+  };
+
+  // The caller's own realm as a script realm: a module graph with an import
+  // cycle evaluates there through the script-realm linker, since a graph of
+  // object URLs cannot name a module before its object URL exists.
+  const callerRealm = Object.freeze({
+    evaluateScript({ source, url }) {
+      try {
+        return { type: "normal", value: (0, eval)(`${source}\n//# sourceURL=${url}`) };
+      } catch (error) {
+        return { type: "throw", value: error };
+      }
+    },
+  });
+
   const importLinked = async (moduleURL, entry, signalForDemand, options) => {
     requireOpen(moduleURL);
-    await loadModuleLexer();
-    const linked = await linkModule(moduleURL, entry, [], signalForDemand);
+    await trackLoad(fetchGraph(moduleURL, entry, signalForDemand));
+    if (options?.with?.type === undefined && await trackLoad(graphHasCycle(moduleURL, entry, signalForDemand))) {
+      return await importInRealm(callerRealm, moduleURL, entry, signalForDemand);
+    }
+    const linked = await trackLoad((async () => {
+      await loadModuleLexer();
+      return await linkModule(moduleURL, entry, [], signalForDemand);
+    })());
     try {
       return await (options === undefined ? import(linked.objectURL) : import(linked.objectURL, options));
     } catch (thrown) {
@@ -425,137 +545,249 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
   // run in a realm of their own (a classic-script session's), which the
   // runtime's module loader does not evaluate in. Each module evaluates
   // there as a script function (src/host/module-script-function.js), once
-  // in each realm. A record is { finalURL, namespace, exportNames,
-  // dependencies, run }.
+  // in each realm, in the phases of ECMA-262 §16.2.1.5: the graph loads,
+  // then links (each import resolves through ResolveExport, also through
+  // `export *` and import cycles), then each module is instantiated (its
+  // export getters exist and its function declarations are initialized),
+  // then the graph evaluates in post-order (InnerModuleEvaluation). A
+  // module of a cycle reads the bindings of the others as they are when
+  // its code reads them, as in a browser.
+  //
+  // A record is { finalURL, requests: [{ specifier, dependency, bindings,
+  // reexports, star }], localExports: Map exported → true, getters,
+  // dependencies, instantiate, run, linked, instantiated, evaluation }.
   const realmModules = new WeakMap();
-
-  const namespaceOf = (exportNames, getter) => {
-    const namespace = Object.create(null);
-    for (const name of [...exportNames].sort()) {
-      Object.defineProperty(namespace, name, { enumerable: true, get: getter(name) });
-    }
-    Object.defineProperty(namespace, Symbol.toStringTag, { value: "Module" });
-    return Object.preventExtensions(namespace);
-  };
+  // The records whose load is in progress in each realm, by final locator:
+  // a module of a cycle takes the record of the module above it as it is.
+  const loadingInRealm = new WeakMap();
+  // The namespace object of each record (GetModuleNamespace).
+  const namespaces = new WeakMap();
 
   const missingExport = (specifier, name) =>
     new SyntaxError(`The requested module '${specifier}' does not provide an export named '${name}'`);
+  const ambiguousExport = (specifier, name) =>
+    new SyntaxError(`The requested module '${specifier}' contains conflicting star exports for name '${name}'`);
 
-  const instantiateInRealm = (realm, moduleURL, entry, ancestors, signalForDemand) => {
-    if (ancestors.includes(moduleURL)) return Promise.reject(cycleFailure(moduleURL, ancestors));
-    if (!realmModules.has(realm)) realmModules.set(realm, new Map());
+  // ResolveExport: { record, name } of the local binding that `name` of
+  // `record` is, { namespaceOf } for an `export * as`, null without one,
+  // or "ambiguous" for a name that two star exports give differently.
+  const resolveExport = (record, name, resolveSet = []) => {
+    if (resolveSet.some((entry) => entry.record === record && entry.name === name)) return null;
+    resolveSet.push({ record, name });
+    if (record.localExports.has(name)) return { record, name };
+    for (const request of record.requests) {
+      for (const [exported, imported] of request.reexports ?? []) {
+        if (exported !== name) continue;
+        return imported === "*" ? { namespaceOf: request.dependency } : resolveExport(request.dependency, imported, resolveSet);
+      }
+    }
+    if (name === "default") return null;
+    let resolution = null;
+    for (const request of record.requests) {
+      if (!request.star) continue;
+      const found = resolveExport(request.dependency, name, resolveSet);
+      if (found === "ambiguous") return "ambiguous";
+      if (found === null) continue;
+      if (resolution === null) {
+        resolution = found;
+        continue;
+      }
+      const same = found.namespaceOf !== undefined
+        ? resolution.namespaceOf === found.namespaceOf
+        : resolution.record === found.record && resolution.name === found.name;
+      if (!same) return "ambiguous";
+    }
+    return resolution;
+  };
+
+  // GetExportedNames.
+  const exportedNames = (record, exportStarSet = new Set()) => {
+    if (exportStarSet.has(record)) return [];
+    exportStarSet.add(record);
+    const names = [...record.localExports.keys()];
+    for (const request of record.requests) {
+      for (const [exported] of request.reexports ?? []) names.push(exported);
+    }
+    for (const request of record.requests) {
+      if (!request.star) continue;
+      for (const name of exportedNames(request.dependency, exportStarSet)) {
+        if (name !== "default" && !names.includes(name)) names.push(name);
+      }
+    }
+    return names;
+  };
+
+  // The getter of a resolved binding: the module's own binding, read when
+  // the code reads it, or a namespace object.
+  const bindingGetter = (resolution) =>
+    resolution.namespaceOf !== undefined
+      ? () => namespaceOf(resolution.namespaceOf)
+      : () => {
+        const { record, name } = resolution;
+        if (record.getters === null) throw new ReferenceError(`Cannot access '${name}' of ${record.finalURL} before its module is instantiated`);
+        return record.getters[name]();
+      };
+
+  const namespaceOf = (record) => {
+    let namespace = namespaces.get(record);
+    if (namespace !== undefined) return namespace;
+    namespace = Object.create(null);
+    for (const name of exportedNames(record).sort()) {
+      const resolution = resolveExport(record, name);
+      if (resolution === null || resolution === "ambiguous") continue;
+      Object.defineProperty(namespace, name, { enumerable: true, get: bindingGetter(resolution) });
+    }
+    Object.defineProperty(namespace, Symbol.toStringTag, { value: "Module" });
+    Object.preventExtensions(namespace);
+    namespaces.set(record, namespace);
+    return namespace;
+  };
+
+  // Loads `moduleURL` and the modules it imports, statically.
+  const loadInRealm = (realm, moduleURL, entry, ancestors, signalForDemand) => {
+    if (!realmModules.has(realm)) {
+      realmModules.set(realm, new Map());
+      loadingInRealm.set(realm, new Map());
+    }
+    const loading = loadingInRealm.get(realm);
+    if (ancestors.includes(moduleURL)) {
+      const inProgress = loading.get(moduleURL);
+      if (inProgress === undefined) return Promise.reject(cycleFailure(moduleURL, ancestors));
+      return Promise.resolve(inProgress);
+    }
     return memoize(realmModules.get(realm), moduleURL, async () => {
       const { finalURL, text, json } = await loadModuleSource(moduleURL, entry, signalForDemand);
+      const record = {
+        finalURL,
+        requests: [],
+        localExports: new Map(),
+        getters: null,
+        dependencies: [],
+        imports: Object.create(null),
+        instantiate: null,
+        run: null,
+        linked: false,
+        instantiated: false,
+        evaluation: null,
+      };
       if (json !== undefined) {
-        return {
-          finalURL,
-          namespace: namespaceOf(["default"], () => () => json),
-          exportNames: new Set(["default"]),
-          dependencies: [],
-          run: () => undefined,
+        record.localExports.set("default", true);
+        record.instantiate = () => {
+          record.getters = { default: () => json };
         };
+        record.run = () => undefined;
+        return record;
       }
       const lexer = await loadModuleLexer();
       let plan;
       try {
-        const [imports, exports] = lexer.parse(text, finalURL);
-        plan = moduleScriptFunction(text, imports, exports);
+        const lexed = lexedModule(lexer, text, finalURL);
+        lexed.plan ??= moduleScriptFunction(text, lexed.imports, lexed.exports);
+        plan = lexed.plan;
       } catch (cause) {
         throw await parseFailure(finalURL, text, cause);
       }
-      const linkFailure = (cause) =>
-        new SandomHostError("module-evaluation-failure", `Module ${finalURL} does not link: ${cause.message}`, { cause });
-
-      const dependencies = [];
-      const imports = Object.create(null);
-      const exportNames = new Set(plan.localExports.map(([exported]) => exported));
-      const exportedFrom = new Map();
-      const starNames = new Map();
-      for (const request of plan.requests) {
-        const dependency = await instantiateInRealm(
-          realm,
-          resolveSpecifier(request.specifier, finalURL),
-          null,
-          [...ancestors, finalURL],
-          signalForDemand,
-        );
-        dependencies.push(dependency);
-        const binding = (name) => {
-          if (name === "*") return () => dependency.namespace;
-          if (!dependency.exportNames.has(name)) throw linkFailure(missingExport(request.specifier, name));
-          return () => dependency.namespace[name];
-        };
-        for (const [local, imported] of request.bindings ?? []) {
-          Object.defineProperty(imports, local, { enumerable: true, get: binding(imported) });
-        }
-        for (const [exported, imported] of request.reexports ?? []) {
-          exportNames.add(exported);
-          exportedFrom.set(exported, binding(imported));
-        }
-        if (request.star) {
-          for (const name of dependency.exportNames) {
-            if (name === "default") continue;
-            const previous = starNames.get(name);
-            starNames.set(name, previous === undefined || previous === dependency ? dependency : null);
-          }
-        }
-      }
-      // An `export *` name that a module exports itself, or that two
-      // dependencies give, is not exported through the star.
-      for (const [name, dependency] of starNames) {
-        if (exportNames.has(name) || dependency === null) continue;
-        exportNames.add(name);
-        exportedFrom.set(name, () => dependency.namespace[name]);
-      }
-
-      let getters = null;
-      const namespace = namespaceOf(exportNames, (name) => exportedFrom.get(name) ?? (() => getters[name]()));
-      const completion = realm.evaluateScript({
-        source: plan.source,
-        url: finalURL,
-        line: 1,
-        column: -plan.columnShift,
-      });
+      for (const [exported] of plan.localExports) record.localExports.set(exported, true);
+      const completion = realm.evaluateScript({ source: plan.source, url: finalURL, line: 1, column: -plan.columnShift });
       if (completion.type === "throw") throw await parseFailure(finalURL, text, completion.value);
       const moduleFunction = completion.value;
-      const record = {
-        finalURL,
-        namespace,
-        exportNames,
-        dependencies,
-        run: () =>
-          moduleFunction(Object.freeze({
-            imports,
-            exports(moduleGetters) {
-              getters = moduleGetters;
-            },
-            meta: {
-              url: finalURL,
-              resolve: (specifier) => resolveSpecifier(String(specifier), finalURL),
-            },
-            import: (specifier) =>
-              importInRealm(realm, resolveSpecifier(String(specifier), finalURL), null, signalForDemand).catch((error) => {
-                throw error?.code === "module-evaluation-failure" ? error.cause : error;
-              }),
-          }))(),
-        evaluation: null,
+      loading.set(finalURL, record);
+      try {
+        for (const request of plan.requests) {
+          const dependency = await loadInRealm(realm, resolveSpecifier(request.specifier, finalURL), null, [...ancestors, finalURL], signalForDemand);
+          record.requests.push({ ...request, dependency });
+          record.dependencies.push(dependency);
+        }
+      } finally {
+        loading.delete(finalURL);
+      }
+      // The module's body: its first step gives its export getters, with
+      // its function declarations initialized; its second step runs it.
+      let body = null;
+      record.instantiate = () => {
+        body = moduleFunction(Object.freeze({
+          imports: record.imports,
+          exports(moduleGetters) {
+            record.getters = moduleGetters;
+          },
+          meta: {
+            url: finalURL,
+            resolve: (specifier) => resolveSpecifier(String(specifier), finalURL),
+          },
+          import: (specifier) =>
+            settleLoad(importInRealm(realm, resolveSpecifier(String(specifier), finalURL), null, signalForDemand).catch((error) => {
+              throw error?.code === "module-evaluation-failure" ? error.cause : error;
+            })),
+        }))();
+        body.next();
       };
+      record.run = () => body.next();
       return record;
     });
   };
 
+  // Links each record of the graph below `record` that is not linked yet:
+  // each import binding resolves, or the link fails as in a browser.
+  const linkInRealm = (record, seen = new Set()) => {
+    if (record.linked || seen.has(record)) return;
+    seen.add(record);
+    for (const dependency of record.dependencies) linkInRealm(dependency, seen);
+    for (const request of record.requests) {
+      for (const [local, imported] of request.bindings ?? []) {
+        let get;
+        if (imported === "*") {
+          get = () => namespaceOf(request.dependency);
+        } else {
+          const resolution = resolveExport(request.dependency, imported);
+          if (resolution === null || resolution === "ambiguous") {
+            const cause = resolution === null ? missingExport(request.specifier, imported) : ambiguousExport(request.specifier, imported);
+            throw new SandomHostError("module-evaluation-failure", `Module ${record.finalURL} does not link: ${cause.message}`, { cause });
+          }
+          get = bindingGetter(resolution);
+        }
+        Object.defineProperty(record.imports, local, { enumerable: true, get });
+      }
+      for (const [exported, imported] of request.reexports ?? []) {
+        if (imported === "*") continue;
+        const resolution = resolveExport(request.dependency, imported);
+        if (resolution === null || resolution === "ambiguous") {
+          const cause = resolution === null ? missingExport(request.specifier, imported) : ambiguousExport(request.specifier, imported);
+          throw new SandomHostError("module-evaluation-failure", `Module ${record.finalURL} does not link: its export ${exported}: ${cause.message}`, { cause });
+        }
+      }
+    }
+    record.linked = true;
+  };
+
+  // Instantiates each record of the graph that is not instantiated yet, so
+  // a module of a cycle that evaluates first finds the others' function
+  // declarations.
+  const instantiateGraph = (record) => {
+    if (record.instantiated) return;
+    record.instantiated = true;
+    record.instantiate();
+    for (const dependency of record.dependencies) instantiateGraph(dependency);
+  };
+
   // Evaluates a record after its dependencies, in the order the module
-  // imports them.
-  const evaluateInRealm = (record) =>
-    record.evaluation ??= (async () => {
-      for (const dependency of record.dependencies) await evaluateInRealm(dependency);
+  // imports them. A dependency that evaluates above it in the same walk
+  // (`evaluating`) is a module of its cycle: it runs after this one.
+  const evaluateInRealm = (record, evaluating = new Set()) => {
+    if (evaluating.has(record)) return undefined;
+    return record.evaluation ??= (async () => {
+      const inner = new Set(evaluating).add(record);
+      for (const dependency of record.dependencies) await evaluateInRealm(dependency, inner);
       await record.run();
     })();
+  };
 
   const importInRealm = async (realm, moduleURL, entry, signalForDemand) => {
     requireOpen(moduleURL);
-    const record = await instantiateInRealm(realm, moduleURL, entry, [], signalForDemand);
+    await trackLoad(fetchGraph(moduleURL, entry, signalForDemand));
+    const record = await trackLoad(loadInRealm(realm, moduleURL, entry, [], signalForDemand));
+    linkInRealm(record);
     try {
+      instantiateGraph(record);
       await evaluateInRealm(record);
     } catch (cause) {
       throw new SandomHostError(
@@ -564,13 +796,13 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
         { cause },
       );
     }
-    return record.namespace;
+    return namespaceOf(record);
   };
 
   // A dynamic import keeps its options, so `with: { type: "json" }` reaches
   // the engine with the JSON module's object URL.
   globalThis[dynamicImportKey] = (parentURL, specifier, options) =>
-    importLinked(resolveSpecifier(String(specifier), parentURL), null, signal, options);
+    settleLoad(importLinked(resolveSpecifier(String(specifier), parentURL), null, signal, options));
   globalThis[Symbol.for(`sandom.moduleSession.${sessionIdentifier}.resolve`)] = resolveSpecifier;
 
   return Object.freeze({
@@ -617,6 +849,7 @@ export function createModuleGraphSession({ requestModule, documentURL, signal })
       for (const objectURL of objectURLs.keys()) URL.revokeObjectURL(objectURL);
       objectURLs.clear();
       linkedModules.clear();
+      sources.clear();
     },
   });
 }

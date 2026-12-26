@@ -6,13 +6,16 @@ import { writeBidiData } from "./generate-bidi-data.js";
 import { writeLineBreakData } from "./generate-line-break-data.js";
 import { writeHanKerningData } from "./generate-han-kerning-data.js";
 import { writeJustificationData } from "./generate-justification-data.js";
+import { writeUnicodePropertiesData } from "./generate-unicode-properties-data.js";
 import { writeHtmlEntities } from "./generate-html-entities.js";
+import { writeLatticeTables } from "./generate-lattice-tables.js";
 import { writeDateLocales } from "./generate-date-locales.js";
 import { writeUserAgentStylesheet } from "./generate-user-agent-stylesheet.js";
 import { writeCounterStyles } from "./generate-counter-styles.js";
 import { writeSceneUnicode } from "./generate-scene-unicode.js";
 import { composeRendererCore } from "./compose-renderer-core.js";
 import { applyExplicitStack } from "./explicit-stack.js";
+import { assertGuardedCallsBranch } from "./guarded-calls.js";
 import { assembleWat } from "./wat-assembler/assemble.js";
 import { layoutRows as readLayoutRows, layoutSection, substituteNamedOffsets } from "./layout-section.js";
 
@@ -83,10 +86,10 @@ const EXPLICIT_STACK = Object.freeze({
 async function readFontMetricsComponents() {
   const fontMetricsPackageURL = new URL("../package.json", FONT_METRICS_MANIFEST_URL);
   const fontMetricsPackage = JSON.parse(await Deno.readTextFile(fontMetricsPackageURL));
-  if (fontMetricsPackage.version !== "0.2.0") {
+  if (fontMetricsPackage.version !== "0.2.1") {
     throw new Error(
-      `Renderer core requires @sandom/font-metrics 0.2.0; found ${fontMetricsPackage.version} at ${fontMetricsPackageURL}. ` +
-      "Update the sandom-font-metrics sibling to main commit a791703 before rebuilding.",
+      `Renderer core requires @sandom/font-metrics 0.2.1; found ${fontMetricsPackage.version} at ${fontMetricsPackageURL}. ` +
+      "Update the sandom-font-metrics sibling to main commit f31d435 before rebuilding.",
     );
   }
   const manifest = JSON.parse(await Deno.readTextFile(FONT_METRICS_MANIFEST_URL));
@@ -197,41 +200,14 @@ async function sha256(text) {
   );
 }
 
-// The engine's Unicode data files (engine.manifest.json `unicodeData`):
-// each file is one passive data segment of the engine, byte for byte, and
-// a global with its byte length. The engine parses the file in WAT on its
-// first lookup; the build does not read the file's contents.
-async function readUnicodeDataRecords(engineManifest, engineManifestURL) {
-  const entries = engineManifest.unicodeData ?? [];
-  if (!Array.isArray(entries)) throw new Error("engine.manifest.json unicodeData must be an array");
-  const records = [];
-  for (const entry of entries) {
-    if (
-      !/^[a-z][A-Za-z0-9]*$/.test(entry?.segment ?? "") ||
-      !/^\.\.\/data\/unicode\/[0-9.]+\/[A-Za-z0-9-]+\.txt$/.test(entry?.file ?? "")
-    ) {
-      throw new Error(`Invalid engine Unicode data entry: ${JSON.stringify(entry)}`);
-    }
-    const bytes = await Deno.readFile(new URL(entry.file, engineManifestURL));
-    let literal = "";
-    for (const byte of bytes) {
-      literal += byte >= 0x20 && byte < 0x7F && byte !== 0x22 && byte !== 0x5C
-        ? String.fromCharCode(byte)
-        : `\\${byte.toString(16).padStart(2, "0")}`;
-    }
-    records.push({
-      component: `unicode data ${entry.file}`,
-      text: `  (data $${entry.segment} "${literal}")\n` +
-        `  (global $${entry.segment}Length i32 (i32.const ${bytes.length}))\n`,
-    });
-  }
-  return records;
-}
-
 // Every `(data (i32.const A) "…")` occupies [A, A + bytes); two segments
 // that overlap silently clobber each other at instantiation. The
 // allocator's free lists and heap (memory.watpart) are written at run time,
-// so a segment inside them is overwritten as silently.
+// so a segment inside them is overwritten as silently, and so is a segment
+// inside a fixed runtime buffer. A fixed runtime buffer declares its region
+// as a pair of globals: `(global $NAME_BUFFER i32 (i32.const A))` and
+// `(global $NAME_CAPACITY i32 (i32.const BYTES))`. A `_BUFFER` global
+// without a capacity is a record field offset, not a region.
 function assertDataSegmentsDisjoint(source) {
   const segments = [];
   const pattern =
@@ -256,6 +232,12 @@ function assertDataSegmentsDisjoint(source) {
     { name: "allocator free lists", start: freeListBase, end: freeListBase + constant("freeListClassCount") * 4 },
     { name: "allocator heap", start: constant("heapBase"), end: constant("heapLimit") },
   ];
+  const bufferPattern = /\(global \$([A-Z0-9_]+)_BUFFER i32 \(i32\.const (0x[0-9a-fA-F]+|\d+)\)\)/g;
+  for (const [, stem, start] of source.matchAll(bufferPattern)) {
+    const capacity = new RegExp(`\\(global \\$${stem}_CAPACITY i32 \\(i32\\.const (0x[0-9a-fA-F]+|\\d+)\\)\\)`).exec(source);
+    if (capacity === null) continue;
+    reserved.push({ name: `runtime buffer $${stem}_BUFFER`, start: Number(start), end: Number(start) + Number(capacity[1]) });
+  }
   for (const segment of segments) {
     for (const region of reserved) {
       if (segment.start < region.end && region.start < segment.end) {
@@ -411,6 +393,7 @@ export async function buildRendererCore({ check = false, extension: extensionURL
   const interfaces = await writeDomInterfaces({ check: checkSandom });
   await writeSceneUnicode(checkSandom);
   await writeHtmlEntities(checkSandom);
+  await writeLatticeTables(checkSandom);
   await writeDateLocales(checkSandom);
   await writeUserAgentStylesheet(checkSandom);
   await writeCounterStyles(checkSandom);
@@ -418,6 +401,7 @@ export async function buildRendererCore({ check = false, extension: extensionURL
   await writeLineBreakData(checkSandom);
   await writeHanKerningData(checkSandom);
   await writeJustificationData(checkSandom);
+  await writeUnicodePropertiesData(checkSandom);
 
   const componentRecords = await readComponents(manifest.components);
   const engineManifestURL = new URL(rendererManifest.engine, RENDERER_DIRECTORY);
@@ -446,7 +430,6 @@ export async function buildRendererCore({ check = false, extension: extensionURL
       text: await Deno.readTextFile(new URL(component, engineManifestURL)),
     });
   }
-  engineRecords.push(...await readUnicodeDataRecords(engineManifest, engineManifestURL));
   const rendererRecords = [];
   const rendererNames = new Set();
   for (const component of rendererManifest.components) {
@@ -468,9 +451,10 @@ export async function buildRendererCore({ check = false, extension: extensionURL
     rendererRecords.push(record);
   }
   // Every component of renderer-core: the engine, the renderer and the DOM
-  // core, so that a host reads each code and record constant by name. The
-  // DOM core's engine-names.watpart names engine rows and defines none.
-  const layoutRows = readLayoutRows([
+  // core; the section carries those with the host marker, which a host
+  // reads by name. The DOM core's engine-names.watpart names engine rows
+  // and defines none.
+  const { rows: layoutRows, hostRows } = readLayoutRows([
     ...engineRecords,
     ...rendererRecords,
     ...componentRecords,
@@ -522,12 +506,13 @@ export async function buildRendererCore({ check = false, extension: extensionURL
   })\n`;
   const aggregateDigest = await sha256(aggregate);
   assertDataSegmentsDisjoint(aggregate);
+  assertGuardedCallsBranch(aggregate, extension === null ? "the renderer core" : extension.manifest.module);
   // The assembled text of renderer-core.wasm; an extension build keeps
   // none.
   if (extension === null) await updateGeneratedFile(WAT_URL, aggregate, check);
 
   const assembled = await assembleWat(aggregate, extension === null ? "the renderer core" : extension.manifest.module);
-  const section = layoutSection(layoutRows);
+  const section = layoutSection(hostRows);
   const bytes = new Uint8Array(assembled.length + section.length);
   bytes.set(assembled);
   bytes.set(section, assembled.length);

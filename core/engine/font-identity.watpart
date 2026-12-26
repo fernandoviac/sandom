@@ -182,7 +182,8 @@
       (local.get $weight) (local.get $width) (local.get $slant)
       (call $fontBytesHash (local.get $bytes) (local.get $length))))
 
-  ;; Outline fonts are scoped instances: any registered font of the same face supplies its face.
+  ;; Outline fonts are scoped instances: any registered font of the same
+  ;; face supplies its face, and gains a reference.
   (func $registerFontForOutlineHashed
     (param $bytes i32) (param $length i32) (param $faceIndex i32) (param $hash i32) (result i32)
     (local $index i32) (local $entry i32)
@@ -190,16 +191,163 @@
       (br_if $missing (i32.ge_u (local.get $index) (global.get $fontTableCount)))
       (local.set $entry (i32.add (global.get $FONT_TABLE_BASE) (i32.mul (local.get $index) (global.get $FONT_TABLE_ENTRY_SIZE))))
       (if (i32.and
-          (i32.and (i32.eq (i32.load offset=28 (local.get $entry)) (local.get $length))
-            (i32.eq (i32.load offset=32 (local.get $entry)) (local.get $hash)))
+          (i32.and (i32.ne (i32.load offset=44 (local.get $entry)) (i32.const 0))
+            (i32.and (i32.eq (i32.load offset=28 (local.get $entry)) (local.get $length))
+              (i32.eq (i32.load offset=32 (local.get $entry)) (local.get $hash))))
           (i32.eq (i32.load offset=36 (local.get $entry)) (local.get $faceIndex)))
         (then (if (call $fontBytesEqual (i32.load offset=24 (local.get $entry)) (local.get $bytes) (local.get $length))
           (then
-            (if (i32.ne (local.get $bytes) (i32.load offset=24 (local.get $entry))) (then (call $hb_free (local.get $bytes))))
+            (if (i32.ne (local.get $bytes) (i32.load offset=24 (local.get $entry))) (then (call $fontFileRelease (local.get $bytes))))
+            (call $fontReference (local.get $index))
             (return (local.get $index))))))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $find)))
     (call $registerFontHashed (local.get $bytes) (local.get $length) (local.get $faceIndex)
       (i32.const 0) (f32.const 0) (f32.const 0) (local.get $hash)))
+
+  ;; ---- Font file holders ----
+  ;; A font file can have holders outside the engine: a catalog face keeps
+  ;; its bytes, and the engine borrows them as an entry's file instead of a
+  ;; copy. The engine as a whole is one holder of each file that it keeps.
+  ;; A file with two or more holders has a record (address, holder count)
+  ;; here; a file without a record has one holder, which frees it.
+  (global $fontFileHolders (mut i32) (i32.const 0))
+  (global $fontFileHolderCount (mut i32) (i32.const 0))
+  (global $fontFileHolderCapacity (mut i32) (i32.const 0))
+
+  ;; The record of file $bytes, or 0.
+  (func $fontFileHolderRecord (param $bytes i32) (result i32)
+    (local $index i32) (local $record i32)
+    (block $missing (loop $records
+      (br_if $missing (i32.ge_u (local.get $index) (global.get $fontFileHolderCount)))
+      (local.set $record (i32.add (global.get $fontFileHolders) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.eq (i32.load (local.get $record)) (local.get $bytes)) (then (return (local.get $record))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    (i32.const 0))
+
+  ;; Adds a holder to file $bytes, whose current holders keep it.
+  (func $fontFileHold (param $bytes i32)
+    (local $record i32) (local $grown i32)
+    (local.set $record (call $fontFileHolderRecord (local.get $bytes)))
+    (if (local.get $record)
+      (then
+        (i32.store offset=4 (local.get $record) (i32.add (i32.load offset=4 (local.get $record)) (i32.const 1)))
+        (return)))
+    (if (i32.eq (global.get $fontFileHolderCount) (global.get $fontFileHolderCapacity))
+      (then
+        (global.set $fontFileHolderCapacity
+          (select (i32.const 8) (i32.shl (global.get $fontFileHolderCapacity) (i32.const 1))
+            (i32.eqz (global.get $fontFileHolderCapacity))))
+        (local.set $grown (call $hb_malloc (i32.shl (global.get $fontFileHolderCapacity) (i32.const 3))))
+        (if (i32.eqz (local.get $grown)) (then (unreachable)))
+        (memory.copy (local.get $grown) (global.get $fontFileHolders) (i32.shl (global.get $fontFileHolderCount) (i32.const 3)))
+        (call $hb_free (global.get $fontFileHolders))
+        (global.set $fontFileHolders (local.get $grown))))
+    (local.set $record (i32.add (global.get $fontFileHolders) (i32.shl (global.get $fontFileHolderCount) (i32.const 3))))
+    (i32.store (local.get $record) (local.get $bytes))
+    (i32.store offset=4 (local.get $record) (i32.const 2))
+    (global.set $fontFileHolderCount (i32.add (global.get $fontFileHolderCount) (i32.const 1))))
+
+  ;; Drops one holder of file $bytes; the last holder frees it.
+  (func $fontFileRelease (param $bytes i32)
+    (local $record i32) (local $last i32)
+    (local.set $record (call $fontFileHolderRecord (local.get $bytes)))
+    (if (i32.eqz (local.get $record)) (then (call $hb_free (local.get $bytes)) (return)))
+    (if (i32.gt_u (i32.load offset=4 (local.get $record)) (i32.const 2))
+      (then
+        (i32.store offset=4 (local.get $record) (i32.sub (i32.load offset=4 (local.get $record)) (i32.const 1)))
+        (return)))
+    ;; One holder remains: the record goes.
+    (global.set $fontFileHolderCount (i32.sub (global.get $fontFileHolderCount) (i32.const 1)))
+    (local.set $last (i32.add (global.get $fontFileHolders) (i32.shl (global.get $fontFileHolderCount) (i32.const 3))))
+    (i64.store (local.get $record) (i64.load (local.get $last))))
+
+  ;; ---- Font lifetimes ----
+  ;; Each registration of an instance holds a reference to its FONT_TABLE
+  ;; entry; font_release (core/dom/font-instance-input.watpart) drops one,
+  ;; and the last frees the slot ($fontSlotFree) for the next new instance.
+
+  ;; Whether $index names a live entry.
+  (func $fontSlotLive (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (global.get $fontTableCount)) (then (return (i32.const 0))))
+    (i32.ne (i32.load offset=44 (call $fontTableEntry (local.get $index))) (i32.const 0)))
+
+  ;; Adds a reference to live entry $index.
+  (func $fontReference (param $index i32)
+    (local $entry i32)
+    (local.set $entry (call $fontTableEntry (local.get $index)))
+    (if (i32.eq (i32.load offset=44 (local.get $entry)) (i32.const -1)) (then (unreachable)))
+    (i32.store offset=44 (local.get $entry) (i32.add (i32.load offset=44 (local.get $entry)) (i32.const 1))))
+
+  ;; The slot of a new instance: the first free slot, else the next new
+  ;; one, or -1 when the table is full.
+  (func $fontFreeSlot (result i32)
+    (local $index i32)
+    (block $none (loop $slots
+      (br_if $none (i32.ge_u (local.get $index) (global.get $fontTableCount)))
+      (if (i32.eqz (i32.load offset=44 (call $fontTableEntry (local.get $index)))) (then (return (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $slots)))
+    (if (i32.ge_u (global.get $fontTableCount) (global.get $FONT_TABLE_MAX_ENTRIES)) (then (return (i32.const -1))))
+    (global.get $fontTableCount))
+
+  ;; The generation of slot $index: the count of times the slot was freed.
+  ;; A cache keyed by a font index holds it with the index.
+  (func $fontSlotGeneration (export "font_slot_generation") (param $index i32) (result i32)
+    (if (i32.ge_u (local.get $index) (global.get $FONT_TABLE_MAX_ENTRIES)) (then (unreachable)))
+    (if (i32.eqz (global.get $fontSlotGenerations)) (then (return (i32.const 0))))
+    (i32.load (i32.add (global.get $fontSlotGenerations) (i32.shl (local.get $index) (i32.const 2)))))
+
+  ;; The live entries of the font table.
+  (func (export "font_live_count") (result i32) (global.get $fontLiveCount))
+
+  ;; Drops a reference of live entry $index; the last one frees the slot.
+  ;; Returns 1 when it freed the slot, 0 while references remain. A free or
+  ;; unknown index traps: its holder released it already.
+  (func $fontRelease (param $index i32) (result i32)
+    (local $entry i32) (local $references i32)
+    (if (i32.eqz (call $fontSlotLive (local.get $index))) (then (unreachable)))
+    (local.set $entry (call $fontTableEntry (local.get $index)))
+    (local.set $references (i32.sub (i32.load offset=44 (local.get $entry)) (i32.const 1)))
+    (i32.store offset=44 (local.get $entry) (local.get $references))
+    (if (local.get $references) (then (return (i32.const 0))))
+    (call $fontSlotFree (local.get $index))
+    (i32.const 1))
+
+  ;; Frees slot $index: the caches keyed by the font or its hb_font forget
+  ;; it, its hb_font goes, and its file goes unless another live entry
+  ;; shares the file. The entry, its variation and decoration entries are
+  ;; zero and its generation grows.
+  (func $fontSlotFree (param $index i32)
+    (local $entry i32) (local $font i32) (local $bytes i32) (local $other i32) (local $shared i32) (local $generation i32)
+    (local.set $entry (call $fontTableEntry (local.get $index)))
+    (local.set $font (i32.load (local.get $entry)))
+    (local.set $bytes (i32.load offset=24 (local.get $entry)))
+    (call $colorGlyphForgetFont (local.get $index) (local.get $font))
+    (call $fontAdjustCachesForget (local.get $index))
+    (call $hb_font_destroy (local.get $font))
+    (block $scanned (loop $others
+      (br_if $scanned (i32.ge_u (local.get $other) (global.get $fontTableCount)))
+      (if (i32.and (i32.ne (local.get $other) (local.get $index))
+            (i32.and (call $fontSlotLive (local.get $other))
+              (i32.eq (i32.load offset=24 (call $fontTableEntry (local.get $other))) (local.get $bytes))))
+        (then (local.set $shared (i32.const 1)) (br $scanned)))
+      (local.set $other (i32.add (local.get $other) (i32.const 1)))
+      (br $others)))
+    (if (i32.eqz (local.get $shared)) (then (call $fontFileRelease (local.get $bytes))))
+    (memory.fill (local.get $entry) (i32.const 0) (global.get $FONT_TABLE_ENTRY_SIZE))
+    (memory.fill (i32.add (global.get $FONT_VARIATION_TABLE_BASE) (i32.mul (local.get $index) (global.get $FONT_VARIATION_TABLE_ENTRY_SIZE)))
+      (i32.const 0) (global.get $FONT_VARIATION_TABLE_ENTRY_SIZE))
+    (memory.fill (i32.add (global.get $FONT_DECORATION_TABLE_BASE) (i32.mul (local.get $index) (global.get $FONT_DECORATION_TABLE_ENTRY_SIZE)))
+      (i32.const 0) (global.get $FONT_DECORATION_TABLE_ENTRY_SIZE))
+    (if (i32.eqz (global.get $fontSlotGenerations))
+      (then
+        (global.set $fontSlotGenerations (call $hb_malloc (i32.shl (global.get $FONT_TABLE_MAX_ENTRIES) (i32.const 2))))
+        (if (i32.eqz (global.get $fontSlotGenerations)) (then (unreachable)))
+        (memory.fill (global.get $fontSlotGenerations) (i32.const 0) (i32.shl (global.get $FONT_TABLE_MAX_ENTRIES) (i32.const 2)))))
+    (local.set $generation (i32.add (global.get $fontSlotGenerations) (i32.shl (local.get $index) (i32.const 2))))
+    (i32.store (local.get $generation) (i32.add (i32.load (local.get $generation)) (i32.const 1)))
+    (global.set $fontLiveCount (i32.sub (global.get $fontLiveCount) (i32.const 1))))
 
   (func $registerFontForOutline (export "register_font_for_outline")
     (param $bytes i32) (param $length i32) (param $faceIndex i32) (result i32)

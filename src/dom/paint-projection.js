@@ -56,6 +56,7 @@ const GROUP_KIND_NAMES = new Map([
   [paint("GROUP_MASK_LAYER"), "mask-layer"],
   [paint("GROUP_BLEND_LAYER"), "blend-layer"],
   [paint("GROUP_BACKGROUND"), "background"],
+  [paint("GROUP_PATTERN"), "pattern"],
 ]);
 const BLEND_NAMES = new Map(Object.entries(BLEND_MODE_NAMES).map(([name, value]) => [value, name]));
 
@@ -320,6 +321,25 @@ function paintFacade(core, handle) {
         });
       },
     },
+    // The own paint extent of each scene row of `sceneRows`
+    // (paint_node_extents): the rectangle of the draws of that row alone,
+    // without its descendants, or null for a row that draws none, in one
+    // pass over the record. Throws when an operation's ink is unknown to
+    // the record.
+    nodeExtents: {
+      value(sceneRows) {
+        const rows = Uint32Array.from(sceneRows);
+        core.statusRaw("paint_node_extents", handle, ...core.byteInput(new Uint8Array(rows.buffer)));
+        const view = core.output("paint_node_extents");
+        return Object.freeze(Array.from(rows, (_, index) => {
+          const at = index * 40;
+          if (view.getFloat64(at + 32, true) === 0) return null;
+          const left = view.getFloat64(at, true);
+          const top = view.getFloat64(at + 8, true);
+          return Object.freeze({ x: left, y: top, width: view.getFloat64(at + 16, true) - left, height: view.getFloat64(at + 24, true) - top });
+        }));
+      },
+    },
     handle: { value: handle },
     // Frees the record; a later read throws.
     release: {
@@ -408,13 +428,13 @@ export function capturePaintRecord(core, {
 }
 
 // The paint record of the subtrees of the scene rows `sceneRows` in
-// `record`: the operations of their nodes and the compositing groups of
-// those nodes or around them, each keeping its index in the frame. The core
-// builds it.
-export function selectPaintRecord(record, sceneRows) {
+// `record`, or with `subtrees: false` of those rows alone: the operations
+// of their nodes and the compositing groups of those nodes or around them,
+// each keeping its index in the frame. The core builds it.
+export function selectPaintRecord(record, sceneRows, { subtrees = true } = {}) {
   const { core, handle } = projectionHandle(record, KIND_PAINT, "selectPaintRecord");
   const rows = Uint32Array.from(sceneRows);
-  return paintFacade(core, core.statusRaw("paint_select", handle, ...core.byteInput(new Uint8Array(rows.buffer))));
+  return paintFacade(core, core.statusRaw("paint_select", handle, ...core.byteInput(new Uint8Array(rows.buffer)), subtrees ? 1 : 0));
 }
 
 export { KIND_PAINT };

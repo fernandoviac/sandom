@@ -4,6 +4,7 @@
  * glyph-atlas.watpart. atlas-driver.js transports generator input and output.
  */
 import { createAtlasDriver } from "./wasm/atlas-driver.js";
+import { sharedDomCore } from "./dom-wasm/core.js";
 import { hostNow } from "./host-clock.js";
 import { createShapingRuntime } from "./shaping.js";
 import * as GlyphPolicy from "./wasm/glyph-policy-atlas-interface.js";
@@ -129,6 +130,7 @@ export function flushNativeAtlasEffects(memory) {
 
 export function createAtlasRuntime({
   engine,
+  core,
   msdfgenBytes,
   createGlyphOutlineSource = null,
   createGlyphOutlineSourceSync = null,
@@ -177,7 +179,7 @@ export function createAtlasRuntime({
     if (wasmModule) return wasmModule;
 
     const wasmBinary = msdfgenBytes ?? packagedMsdfgenBytes();
-    const Module = await (initializing ??= createAtlasDriver({ engine, msdfgenBytes: wasmBinary }));
+    const Module = await (initializing ??= createAtlasDriver({ engine, core, msdfgenBytes: wasmBinary }));
     const infoFloats = Module.exports.atlas_entry_info_floats();
     if (infoFloats !== GlyphPolicy.RESIDENCY_INFORMATION_COUNT) {
       throw new Error(
@@ -228,6 +230,22 @@ export function createAtlasRuntime({
       this._webGpuTextures = new Map();
       this._destroyRequested = false;
       this._disposed = false;
+    }
+
+    // The atlas's entries, the permille of its area that they fill, and
+    // its size in texels (atlas_entry_count, atlas_occupancy_permille,
+    // atlas_revision_width and _height); null before the atlas has a
+    // handle, which its first entry gives it.
+    summary() {
+      if (!this.id) return null;
+      const native = wasmModule.exports;
+      const revision = native.atlas_revision(this.id);
+      return Object.freeze({
+        entries: native.atlas_entry_count(this.id),
+        occupancyPermille: native.atlas_occupancy_permille(this.id),
+        width: native.atlas_revision_width(this.id, revision),
+        height: native.atlas_revision_height(this.id, revision),
+      });
     }
 
     _adoptNativeHandle(handle) {
@@ -415,6 +433,19 @@ export function createAtlasRuntime({
           binding.execute();
         });
         this._webGpuTextures.set(device, state);
+        // A lost or destroyed device holds none of the atlas's textures: the
+        // state releases its native part without GPU work on the device.
+        device.lost?.then(() => {
+          if (this._webGpuTextures.get(device) !== state) return;
+          this._webGpuTextures.delete(device);
+          // Retired textures return to the state, which records nothing.
+          retirementRecipients.set(consumer, (texture) => native.gpu_atlas_retire(handle, texture));
+          native.gpu_atlas_close(handle);
+          flushRetirements();
+          retirementRecipients.delete(consumer);
+          native.gpu_atlas_destroy(handle);
+          state.binding.abandon();
+        });
       }
       return state;
     }
@@ -1482,7 +1513,12 @@ export function createAtlasRuntime({
   });
 }
 
-export const defaultAtlasRuntime = createAtlasRuntime();
+// The default atlas runtime works on the engine of the shared DOM core, as
+// the default scene renderer runtime does (scene-renderer.js), which takes
+// this atlas runtime for its own: the realm's documents, its canvases and
+// the GPU compositor keep their atlases in one memory, and a memory has one
+// atlas host (atlasHostsByMemory).
+export const defaultAtlasRuntime = createAtlasRuntime({ core: sharedDomCore });
 
 export const initializeAtlasRuntime = (...arguments_) =>
   defaultAtlasRuntime.initializeAtlasRuntime(...arguments_);

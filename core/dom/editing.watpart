@@ -149,10 +149,10 @@
       (local.set $at (i32.add (local.get $at) (i32.const 1)))
       (br $bytes)))
     (local.set $sibling (call $editPreviousSibling (local.get $index)))
-    (if (i32.or (i32.eqz (local.get $sibling)) (i32.or (call $editIsBlock (local.get $sibling)) (call $editIsBr (local.get $sibling))))
+    (if (if (result i32) (i32.eqz (local.get $sibling)) (then (i32.const 1)) (else (i32.or (call $editIsBlock (local.get $sibling)) (call $editIsBr (local.get $sibling)))))
       (then (return (i32.const 0))))
     (local.set $sibling (call $editNextSibling (local.get $index)))
-    (i32.and (i32.ne (local.get $sibling) (i32.const 0)) (i32.eqz (call $editIsBlock (local.get $sibling)))))
+    (if (result i32) (i32.ne (local.get $sibling) (i32.const 0)) (then (i32.eqz (call $editIsBlock (local.get $sibling)))) (else (i32.const 0))))
 
   ;; Whether node $index is a visible leaf of editable content: a Text node
   ;; that renders, or an element that a caret stands beside without
@@ -220,7 +220,7 @@
     (i32.const 0))
   ;; Whether leaf $leaf is in block $block of $host.
   (func $editLeafIn (param $leaf i32) (param $block i32) (param $host i32) (result i32)
-    (i32.and (i32.ne (local.get $leaf) (i32.const 0)) (i32.eq (call $editBlockOf (local.get $leaf) (local.get $host)) (local.get $block))))
+    (if (result i32) (i32.ne (local.get $leaf) (i32.const 0)) (then (i32.eq (call $editBlockOf (local.get $leaf) (local.get $host)) (local.get $block))) (else (i32.const 0))))
   ;; Whether the children [$from, $to) of $parent hold content: a visible
   ;; leaf other than one line break (a br alone only holds an empty line
   ;; open).
@@ -477,7 +477,7 @@
   (func $editStartOf (param $host i32) (param $element i32) (result i32 i32)
     (local $leaf i32)
     (local.set $leaf (call $editLeafAfter (local.get $host) (local.get $element) (i32.const 0)))
-    (if (i32.and (i32.ne (local.get $leaf) (i32.const 0)) (call $liveInclusiveAncestor (local.get $element) (local.get $leaf)))
+    (if (if (result i32) (i32.ne (local.get $leaf) (i32.const 0)) (then (call $liveInclusiveAncestor (local.get $element) (local.get $leaf))) (else (i32.const 0)))
       (then
         (if (call $editIsText (local.get $leaf)) (then (return (local.get $leaf) (i32.const 0))))
         (return (call $editParent (local.get $leaf)) (call $selectionChildIndex (local.get $leaf)))))
@@ -689,7 +689,7 @@
     (if (i32.eqz (i32.and (call $editIsText (local.get $container)) (i32.lt_u (local.get $offset) (call $editLength (local.get $container)))))
       (then (local.set $after (call $editLeafAfter (local.get $host) (local.get $container) (local.get $offset)))))
     (if (i32.eqz (call $editLeafIn (local.get $after) (local.get $block) (local.get $host))) (then (local.set $after (i32.const 0))))
-    (if (i32.and (i32.eqz (local.get $after)) (i32.or (i32.eqz (local.get $before)) (call $editIsBr (local.get $before))))
+    (if (i32.and (i32.eqz (local.get $after)) (if (result i32) (i32.eqz (local.get $before)) (then (i32.const 1)) (else (call $editIsBr (local.get $before)))))
       (then
         (if (call $rangeCharacterData (local.get $container))
           (then (drop (call $editInsertBefore (call $editParent (local.get $container)) (call $editCreateBreak (local.get $host))
@@ -1043,7 +1043,7 @@
     (call $editRebalanceAt (local.get $host) (local.get $parent) (local.get $index))
     (call $editRebalanceAt (local.get $host) (local.get $parent) (i32.add (local.get $index) (i32.const 1)))
     (local.set $next (call $editNextSibling (local.get $break)))
-    (if (i32.and (i32.ne (local.get $next) (i32.const 0)) (call $editIsText (local.get $next)))
+    (if (if (result i32) (i32.ne (local.get $next) (i32.const 0)) (then (call $editIsText (local.get $next))) (else (i32.const 0)))
       (then (return (local.get $next) (i32.const 0))))
     (local.get $parent) (i32.add (local.get $index) (i32.const 1)))
   ;; An empty list item leaves its list, as Enter in it does in Chrome: a
@@ -1495,7 +1495,52 @@
       (local.set $common (call $editParent (local.get $common)))
       (br $up)))
     (i32.const 0))
-  (func (export "editing_command_enabled") (param $document i64) (param $target i64) (param $command i32) (param $now f64) (result i32)
+  ;; The queryCommand* members of Document and execCommand's check, by the
+  ;; command's name (the JavaScript DOM and the dom swarm module): the code
+  ;; of the name, then the query of the code. A name that is no command is
+  ;; unsupported, disabled, neither state nor indeterminate, and of value "".
+  (func $editQueryCode (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (return (i32.const 0))))
+    (call $editCommandCode (local.get $pointer) (local.get $length)))
+  (func (export "editing_query_supported") (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (i32.ne (call $editQueryCode (local.get $pointer) (local.get $length)) (i32.const 0)))
+  ;; queryCommandEnabled: for the focused element, else the active element,
+  ;; else the document element.
+  (func (export "editing_query_enabled") (param $document i64) (param $pointer i32) (param $length i32) (param $now f64)
+    (result i32)
+    (local $code i32) (local $target i64) (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireDocument (local.get $document)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $code (call $editQueryCode (local.get $pointer) (local.get $length)))
+    (if (i32.eqz (local.get $code)) (then (return (i32.const 0))))
+    (local.set $target (call $inputFocusGet (local.get $document) (global.get $INPUT_FOCUS_FOCUSED)))
+    (if (i64.eqz (local.get $target)) (then (local.set $target (call $inputActiveElement (local.get $document)))))
+    (if (i64.eqz (local.get $target))
+      (then (local.set $target (call $handleForIndex (call $titleDocumentElement (local.get $node))))))
+    (if (i64.eqz (local.get $target)) (then (return (i32.const 0))))
+    (call $editingCommandEnabled (local.get $document) (local.get $target) (local.get $code) (local.get $now)))
+  (func (export "editing_query_state") (param $document i64) (param $pointer i32) (param $length i32) (result i32)
+    (local $code i32)
+    (call $beginOperation)
+    (local.set $code (call $editQueryCode (local.get $pointer) (local.get $length)))
+    (if (i32.eqz (local.get $code)) (then (return (i32.const 0))))
+    (call $editingCommandState (local.get $document) (local.get $code)))
+  (func (export "editing_query_indeterm") (param $document i64) (param $pointer i32) (param $length i32) (result i32)
+    (local $code i32)
+    (call $beginOperation)
+    (local.set $code (call $editQueryCode (local.get $pointer) (local.get $length)))
+    (if (i32.eqz (local.get $code)) (then (return (i32.const 0))))
+    (call $editingCommandIndeterm (local.get $document) (local.get $code)))
+  (func (export "editing_query_value") (param $document i64) (param $pointer i32) (param $length i32) (result i32)
+    (local $code i32)
+    (call $beginOperation)
+    (local.set $code (call $editQueryCode (local.get $pointer) (local.get $length)))
+    (if (i32.eqz (local.get $code)) (then (return (i32.const 0))))
+    (call $editingCommandValue (local.get $document) (local.get $code)))
+
+  (func $editingCommandEnabled (export "editing_command_enabled") (param $document i64) (param $target i64) (param $command i32) (param $now f64) (result i32)
     (call $beginOperation)
     (call $inputActivationClockSet (local.get $document) (local.get $now))
     (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i32.const 0))))

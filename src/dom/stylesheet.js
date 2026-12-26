@@ -23,9 +23,10 @@ import {
 import { decodeWebFont } from "../web-font.js";
 import { animationListDefinitions } from "../dom-wasm/animation.js";
 import { containingShadowRoot } from "./shadow.js";
-import { withLiveGeometry } from "./live-geometry.js";
+import { startRequestedFaceLoads, withLiveGeometry } from "./live-geometry.js";
 import { scheduleFocusFixup } from "./input-activation.js";
 import { layoutConstant } from "../wasm/layout-table.js";
+import { documentScripts } from "./scripts.js";
 
 const COMPUTED_RESOLVE_TRANSIENT = layoutConstant("COMPUTED_RESOLVE_TRANSIENT");
 // The view key of keywordComputedValue's transient resolutions: no
@@ -36,7 +37,6 @@ const LINK_SHEET_ACTION_ERROR = layoutConstant("LINK_SHEET_ACTION_ERROR");
 const LINK_SHEET_ACTION_LOAD = layoutConstant("LINK_SHEET_ACTION_LOAD");
 const LINK_SHEET_FAILED = layoutConstant("LINK_SHEET_FAILED");
 const FONT_FACE_ACTION_NONE = layoutConstant("FONT_FACE_ACTION_NONE");
-const FONT_FACE_ACTION_DECLARE = layoutConstant("FONT_FACE_ACTION_DECLARE");
 const FONT_FACE_ACTION_RELEASE = layoutConstant("FONT_FACE_ACTION_RELEASE");
 const FONT_FACE_UNLOADED = layoutConstant("FONT_FACE_UNLOADED");
 const FONT_FACE_PENDING = layoutConstant("FONT_FACE_PENDING");
@@ -245,8 +245,44 @@ export class ComputedStyleDeclaration extends SDStyleDeclaration {
     }
     return core.string("computed_value_text", this._coreView, ...core.input(name), 0n);
   }
+  // Every property of the declaration and its value, as getPropertyValue()
+  // reads each one in item() order (computedStyleEntries). The style
+  // resolves once for all of them, and the values that need geometry read
+  // one live geometry, where each getPropertyValue() resolves the style
+  // and reads the geometry anew.
+  _entries() {
+    const names = this._propertyNames();
+    const core = this._domCore;
+    const values = new Array(names.length);
+    const geometric = [];
+    let updatesLayout = false;
+    for (let index = 0; index < names.length; index++) {
+      const name = names[index];
+      if (core.status("computed_value_updates_layout", this._coreView, ...core.input(name))) updatesLayout = true;
+      if (core.status("computed_value_needs_geometry", this._coreView, ...core.input(name))) geometric.push(index);
+      else values[index] = core.string("computed_value_text", this._coreView, ...core.input(name), 0n);
+    }
+    if (updatesLayout) scheduleFocusFixup(this._element);
+    if (geometric.length > 0) {
+      withLiveGeometry(this._element, undefined, ({ handle }) => {
+        for (const index of geometric) values[index] = core.string("computed_value_text", this._coreView, ...core.input(names[index]), handle);
+      });
+    }
+    return Object.freeze(names.map((name, index) => Object.freeze([name, values[index]])));
+  }
 }
 installComputedStyleBindings({}, ComputedStyleDeclaration.prototype);
+
+// The properties of a computed style declaration (getComputedStyle()) and
+// their values, [[name, value]] in item() order: what a loop of item() and
+// getPropertyValue() over the declaration reads, at the cost of one style
+// resolution and one live geometry for an inspector that reads them all.
+export function computedStyleEntries(declaration) {
+  if (!(declaration instanceof ComputedStyleDeclaration)) {
+    throw new TypeError("computedStyleEntries takes a declaration that getComputedStyle() returned");
+  }
+  return declaration._entries();
+}
 
 const rulesByHandle = new WeakMap();
 const ruleFinalizer = new FinalizationRegistry(({ coreReference, handle, sheet }) => {
@@ -361,9 +397,12 @@ function childRules(rule) {
   const core = rule._domCore;
   const handle = rule._coreRuleHandle;
   rule._childRules ??= liveCollection([], "CSSRuleList");
-  const count = core.status("css_rule_child_count", handle);
-  rule._childRules.splice(0, rule._childRules.length, ...Array.from({ length: count }, (_, index) =>
-    ruleObject(rule.parentStyleSheet, core.status("css_rule_child_at", handle, index), core)));
+  const count = core.status("css_rule_rules", handle);
+  const view = count === 0 ? null : core.output("css_rule_rules");
+  // The handles first: the rule objects read the core.
+  const handles = Array.from({ length: count }, (_, index) => view.getBigUint64(index * 8, true));
+  const sheet = rule.parentStyleSheet;
+  rule._childRules.splice(0, rule._childRules.length, ...handles.map((child) => ruleObject(sheet, child, core)));
   return rule._childRules;
 }
 
@@ -453,8 +492,10 @@ export class CSSLayerBlockRule extends CSSGroupingRule {
 
 export class CSSLayerStatementRule extends CSSRule {
   get nameList() {
-    const prelude = this._domCore.string("css_rule_prelude", this._coreRuleHandle) ?? "";
-    return Object.freeze(prelude.split(",").map((name) => name.trim()).filter((name) => name !== ""));
+    const core = this._domCore;
+    const count = core.status("css_layer_statement_names", this._coreRuleHandle);
+    const names = count === 0 ? [] : core.outputString("css_layer_statement_names").split(" ").slice(0, count);
+    return Object.freeze(names);
   }
 }
 
@@ -464,6 +505,11 @@ export class CSSKeyframesRule extends CSSRule {
     return childRules(this);
   }
 }
+
+// The rule interfaces by their css_rule_interface codes.
+const RULE_INTERFACES = Object.freeze([CSSRule, CSSStyleRule, CSSNestedDeclarations, CSSMediaRule, CSSSupportsRule,
+  CSSContainerRule, CSSFontFaceRule, CSSFontFeatureValuesRule, CSSCounterStyleRule, CSSKeyframeRule, CSSKeyframesRule,
+  CSSLayerBlockRule, CSSLayerStatementRule]);
 
 const ruleBindingRuntime = {
   CSSRule,
@@ -500,11 +546,9 @@ const ruleBindingRuntime = {
   // array (CSS Conditional 5 §4.1).
   containerConditions(rule) {
     const core = rule._domCore;
-    const count = core.status("css_container_rule_condition_count", rule._coreRuleHandle);
-    return Object.freeze(Array.from({ length: count }, (_, index) => ({
-      name: core.string("css_container_rule_part", rule._coreRuleHandle, 1, index) ?? "",
-      query: core.string("css_container_rule_part", rule._coreRuleHandle, 2, index) ?? "",
-    })));
+    const count = core.status("css_container_rule_conditions", rule._coreRuleHandle);
+    const parts = count === 0 ? [] : core.outputString("css_container_rule_conditions").split("\0");
+    return Object.freeze(Array.from({ length: count }, (_, index) => ({ name: parts[index * 2], query: parts[index * 2 + 1] })));
   },
 };
 installCSSRuleBindings(ruleBindingRuntime, CSSRule.prototype);
@@ -529,41 +573,10 @@ for (const [name, Interface] of Object.entries({
 function ruleObject(sheet, handle, core = sheet?._domCore ?? sharedDomCore) {
   const existing = coreHandleCache(rulesByHandle, core).get(handle)?.deref();
   if (existing) return existing;
-  // css_rule_kind answers the CSSOM CSSRule type constant.
-  switch (core.status("css_rule_kind", handle)) {
-    case CSSRule.STYLE_RULE:
-      return new CSSStyleRule(sheet, handle, core);
-    case CSSRule.MEDIA_RULE:
-      return new CSSMediaRule(sheet, handle, core);
-    case CSSRule.FONT_FACE_RULE:
-      return new CSSFontFaceRule(sheet, handle, core);
-    case CSSRule.KEYFRAMES_RULE:
-      return new CSSKeyframesRule(sheet, handle, core);
-    case CSSRule.KEYFRAME_RULE:
-      return new CSSKeyframeRule(sheet, handle, core);
-    case CSSRule.SUPPORTS_RULE:
-      return new CSSSupportsRule(sheet, handle, core);
-    case CSSRule.FONT_FEATURE_VALUES_RULE:
-      return new CSSFontFeatureValuesRule(sheet, handle, core);
-    case CSSRule.COUNTER_STYLE_RULE:
-      return new CSSCounterStyleRule(sheet, handle, core);
-    // A nested declarations rule (core kind 23) has no CSSRule type
-    // constant (CSS Nesting 1 §5.3).
-    case 23:
-      return new CSSNestedDeclarations(sheet, handle, core);
-    default:
-      // @container and @layer have no CSSRule type constant (CSS
-      // Conditional 5 §4.1, CSS Cascade 5 §7); a @layer statement ends in ";".
-      switch ((core.string("css_rule_name", handle) ?? "").toLowerCase()) {
-        case "container":
-          return new CSSContainerRule(sheet, handle, core);
-        case "layer":
-          return (core.string("css_rule_text", handle) ?? "").endsWith(";")
-            ? new CSSLayerStatementRule(sheet, handle, core)
-            : new CSSLayerBlockRule(sheet, handle, core);
-      }
-      return new CSSRule(sheet, handle, core);
-  }
+  // The rule's interface (css_rule_interface).
+  const Interface = RULE_INTERFACES[core.status("css_rule_interface", handle)];
+  if (Interface === undefined) throw new Error(`css_rule_interface refused rule ${handle}`);
+  return new Interface(sheet, handle, core);
 }
 
 // A core sheet outlives its wrapper only until the wrapper is collected.
@@ -758,12 +771,27 @@ class CSSStyleSheetRuntime {
   }
   _insertRuleTransport(source, position) {
     this._requireModifiable("insertRule");
-    const result = this._domCore.status(
+    const core = this._domCore;
+    const snapshotCurrent = this._snapshotValue !== null &&
+      this._snapshotRevision === core.stylesheetRevision(this._coreSheetHandle);
+    const result = core.status(
       "stylesheet_insert_rule",
       this._coreSheetHandle,
-      ...this._domCore.input(source),
+      ...core.input(source),
       position,
     );
+    // The other rules keep their objects: a current snapshot takes the
+    // inserted rule alone, and the diagnostics wait for a read
+    // (_getDiagnostics). A sheet built rule by rule (StyleX) rebuilt its
+    // whole rule list on each rule.
+    if (snapshotCurrent) {
+      const rules = this._snapshotValue.rules.slice();
+      const handle = core.status("css_sheet_rule_at", this._coreSheetHandle, result);
+      rules.splice(result, 0, handle);
+      this._snapshotValue = { rules: Object.freeze(rules), diagnostics: null };
+      this._snapshotRevision = core.stylesheetRevision(this._coreSheetHandle);
+      this._cssRules.splice(result, 0, ruleObject(this, handle));
+    }
     this._changed();
     return result;
   }
@@ -777,6 +805,7 @@ class CSSStyleSheetRuntime {
     this._changed();
   }
   _getDiagnostics() {
+    if (this._snapshot.diagnostics === null) this._snapshotRevision = null;
     return this._snapshot.diagnostics;
   }
 }
@@ -798,15 +827,14 @@ function cascadeFor(system, element, pseudoElement) {
   // the element and the pseudo-element's cascade over it
   // (computed_style_element_resolve).
   if (pseudoElement) system.cascadedFor(element, null);
-  const resolve = () => core.computedDeclarations(
-    core.status("computed_style_element_resolve", element._coreHandle, ...core.input(pseudoElement ?? "")));
+  const resolve = () => core.status("computed_style_element_resolve", element._coreHandle, ...core.input(pseudoElement ?? ""));
   // Font families are host state: the core lists the font-family values it
   // met without an answer, the registry keys them, and the element resolves
   // again with the answers in place. A math script size reads the MATH
   // table of the face, so a record also waits on the renderer font binding
   // of its document, which a layout makes; a read before any layout makes
   // it here.
-  let result = resolve();
+  resolve();
   let context = core.computedContext();
   let fontsBound = false;
   while (context.pending) {
@@ -824,13 +852,13 @@ function cascadeFor(system, element, pseudoElement) {
           "unanswered font-family value and its faces are bound: a record it inherits from is stale",
       );
     }
-    result = resolve();
+    resolve();
     context = core.computedContext();
   }
   // A font-family value no family matches inherits; the inherited family is
   // the fallback the failed resource diagnostic reports.
-  for (const [property, value] of result) {
-    if (property === "fontFamily") system.recordInheritedFontFamily(value, context.fontFamily);
+  if (core.status("computed_declaration_font_family") === 1) {
+    system.recordInheritedFontFamily(core.outputString("computed_declaration_font_family"), context.fontFamily);
   }
 }
 
@@ -858,6 +886,19 @@ function wrapSheet(core, handle) {
   return wrapElementSheet(owner, handle);
 }
 
+// The fields of cascade_inspect_field and cascade_plan_item_field, and the
+// selector text of cascade_plan_item_text (core/dom/cascade-inspect.watpart,
+// cascade-plan.watpart).
+const CASCADE_INSPECT_IMPORTANT = 0;
+const CASCADE_INSPECT_ORIGIN = 1;
+const CASCADE_INSPECT_SPECIFICITY_A = 2;
+const CASCADE_INSPECT_SPECIFICITY_B = 3;
+const CASCADE_INSPECT_SPECIFICITY_C = 4;
+const CASCADE_INSPECT_WON = 6;
+const CASCADE_INSPECT_RANK = 7;
+const CASCADE_ITEM_ENTRY = 0;
+const CASCADE_ITEM_MATCH_SELECTOR = 0;
+
 export function createDocumentStyleSystem(document, environment = {}) {
   const core = document._domCore;
   // The core installs its user-agent sheet in every document it creates.
@@ -868,6 +909,17 @@ export function createDocumentStyleSystem(document, environment = {}) {
   });
   let userAgentSheet = wrapUserAgentSheet();
   let quirksSheet = null;
+  // The wrapper of active sheet $handle of $origin (0 user agent, 1
+  // author): every document wraps the core's user-agent sheets itself, its
+  // user-agent sheet and, in quirks mode, the quirks sheet.
+  function wrapActiveSheet(handle, origin) {
+    if (origin !== 0) return wrapSheet(core, handle);
+    if (handle === userAgentSheet._coreSheetHandle) return userAgentSheet;
+    if (quirksSheet?._coreSheetHandle !== handle) {
+      quirksSheet = new CSSStyleSheet({ baseURL: "sandom:user-agent-quirks", document, coreHandle: handle });
+    }
+    return quirksSheet;
+  }
   const ownedSheets = new Set();
   const adopted = [];
   const linkedResources = new Map();
@@ -914,6 +966,7 @@ export function createDocumentStyleSystem(document, environment = {}) {
       document._renderSurface?._broadcastMutation("font", document);
     }
     fontFaceSet?._settleFaces();
+    fontFaceSet?._update();
   }
 
   function releaseFontResource(resource) {
@@ -1095,15 +1148,19 @@ export function createDocumentStyleSystem(document, environment = {}) {
       this.reconcileResources();
       this.reconcileFonts();
     },
+    // The element's sheet (element_sheet): a style element's, or the
+    // sheet of a link's loaded sheet.
     sheetForElement(element) {
-      if (!element || !["style", "link"].includes(element.localName)) {
-        return null;
-      }
-      if (element.localName === "link") {
-        return linkedResources.get(element)?.sheet ?? null;
-      }
-      const handle = element._domCore.elementStylesheet(element._coreHandle);
+      if (!element) return null;
+      const handle = element._domCore.status("element_sheet", element._coreHandle);
       if (!handle) return null;
+      if (element.localName === "link") {
+        const sheet = linkedResources.get(element)?.sheet;
+        if (sheet?._coreSheetHandle !== handle) {
+          throw new Error(`The core gives link ${element._coreHandle} sheet ${handle}, which its load did not make`);
+        }
+        return sheet;
+      }
       return wrapElementSheet(element, handle);
     },
     // The loads of the document's linked sheets (link-sheets.watpart): the
@@ -1136,9 +1193,12 @@ export function createDocumentStyleSystem(document, environment = {}) {
         const controller = new AbortController();
         const resource = { controller, sheet: null, error: null, pending: null };
         linkedResources.set(element, resource);
-        resource.pending = resolveSheetSource(document, href, baseURL, controller.signal).then(
+        resource.pending = documentScripts(document).trackHostWork(resolveSheetSource(document, href, baseURL, controller.signal).then(
           ({ source, finalURL, opaque }) => {
             if (core.status("link_sheet_settle", element._coreHandle, generation, 1) === 0) return;
+            // A document with no linked sheet loading may stop being
+            // pending on the environment for its fonts.
+            queueMicrotask(() => fontFaceSet?._update());
             const sheet = new CSSStyleSheet({
               baseURL: finalURL,
               ownerNode: element,
@@ -1151,16 +1211,18 @@ export function createDocumentStyleSystem(document, environment = {}) {
             ownedSheets.add(sheet);
             sheet._syncOwnerConnection();
             resource.sheet = sheet;
+            core.status("link_sheet_attach", element._coreHandle, sheet._coreSheetHandle);
             this.invalidate();
             dispatchResourceEvent(element, "load");
           },
           (error) => {
             if (core.status("link_sheet_settle", element._coreHandle, generation, 0) === 0) return;
+            queueMicrotask(() => fontFaceSet?._update());
             resource.error = error;
             this.invalidate();
             dispatchResourceEvent(element, "error");
           },
-        );
+        ));
       }
     },
     // The faces of the active @font-face rules (font-face-rules.watpart):
@@ -1225,6 +1287,8 @@ export function createDocumentStyleSystem(document, environment = {}) {
           // registers, or rejects with the cause of a failed load.
           const load = () => {
             core.status("font_face_pending", rule, generation);
+            // The set switches to loading (font-face-set.js).
+            fontFaceSet?._update();
             const pending = Promise.resolve(document._resolveResource({
               requestedURL,
               authoredURL,
@@ -1285,6 +1349,11 @@ export function createDocumentStyleSystem(document, environment = {}) {
               fontPending.delete(pending);
             });
             fontPending.add(pending);
+            // Page code continues after the load: FontFace.load() and
+            // document.fonts.ready settle with it. The load is host work of
+            // the document, so a host that settles the page on a virtual
+            // clock waits for it.
+            documentScripts(document).trackHostWork(pending);
             pending.then(() => this.invalidate());
             return pending.then(() => {
               const state = current() ? core.status("font_face_state", rule) : FONT_FACE_UNLOADED;
@@ -1294,42 +1363,56 @@ export function createDocumentStyleSystem(document, environment = {}) {
               }
             });
           };
-          // A face with a valid unicode-range descriptor stays unloaded
-          // until a shaped text needs a scalar of its range
-          // (design/text-rendering.md, "unicode-range faces", item 3).
-          const unicodeRange = (action & FONT_FACE_ACTION_DECLARE) !== 0
-            ? core.fontUnicodeRanges(declarations.get("unicode-range"))
-            : null;
+          // The face stays unloaded until a shaped text needs a scalar of
+          // its range (U+0-10FFFF without a valid unicode-range), or the
+          // page asks for it (design/text-rendering.md, "unicode-range
+          // faces", item 3). A failed load stays with the resource
+          // (resourceDiagnostics).
+          const unicodeRange = core.fontFaceUnicodeRanges(rule);
           fontResources.set(rule, resource);
           publishFontResource(resource, 0);
-          if (unicodeRange === null) {
-            // The resource records a failed load (resourceDiagnostics).
-            const loading = load();
-            loading.catch(() => {});
-            resource.load = () => loading;
-          } else {
-            let loading = null;
-            // FontFace.load() starts a declared face before text needs it.
-            resource.load = () => loading ??= load();
-            resource.familyKey = ensureFontRegistry().declareRuntimeFont(family, {
-              weight,
-              stretch,
-              style,
-              unicodeRange,
-              owner: resource,
-              load: resource.load,
-              document,
-            });
-          }
+          let loading = null;
+          resource.load = () => loading ??= load();
+          resource.familyKey = ensureFontRegistry().declareRuntimeFont(family, {
+            weight,
+            stretch,
+            style,
+            unicodeRange,
+            owner: resource,
+            load: resource.load,
+            document,
+          });
         }
       }
       for (const rule of core.outputRuleHandles("font_face_prune", core.status("font_face_prune", document._coreHandle, 0))) {
         releaseRule(rule);
       }
     },
+    // Whether the document released its fonts: its FontFaceSet changes no
+    // more.
+    get fontsReleased() {
+      return fontsReleased;
+    },
+    // Lays the document out as a synchronous geometry read does
+    // (live-geometry.js): the layout starts the loads of the web fonts that
+    // its text needs (scene-renderer.js, startRangeFaceLoads).
+    // A layout whose text has no loaded face yet (a document whose only
+    // faces are web fonts) fails; the faces that its publication requested
+    // start to load all the same.
+    layOutDocument() {
+      const root = document.documentElement;
+      if (root === null) return;
+      try {
+        withLiveGeometry(root, {}, () => {});
+      } catch (error) {
+        startRequestedFaceLoads(document);
+        throw error;
+      }
+    },
     releaseFonts() {
       if (fontsReleased) return;
       fontsReleased = true;
+      fontFaceSet?._release();
       unsubscribeFontRegistry?.();
       unsubscribeFontRegistry = null;
       selectedFontRegistry?.unbindDocument(document);
@@ -1430,16 +1513,28 @@ export function createDocumentStyleSystem(document, environment = {}) {
       this.reconcile();
       await Promise.all([...linkedResources.values()].map((resource) => resource.pending));
     },
-    // The linked style sheets and the declared fonts that are loading now,
+    // The linked style sheets, then the fonts of the document's text,
     // settled. A script that runs after parsing, deferred or a module,
     // waits for them: Sandom has no fallback face to lay text out with
     // while a web font loads, so such a script could read the layout of
-    // text that has none. A failed load unblocks it as a loaded one does.
+    // text that has none. The fonts are document.fonts.ready: the faces
+    // that a layout of the document needs, loaded or failed.
     async sheetsAndFontsSettled() {
       await this.linkedSheetsSettled();
-      // A linked sheet that just loaded may declare fonts.
-      this.reconcile();
-      await Promise.all([...fontPending]);
+      await fontFaceSet.ready;
+    },
+    // The font registry of the document, whose catalog holds its faces.
+    get fontRegistry() {
+      return ensureFontRegistry();
+    },
+    // The resource of the @font-face face with catalog face ID `faceID`
+    // (font_face_set_matching_faces), as its rule.
+    fontRuleOfFace(faceID) {
+      const owner = ensureFontRegistry().runtimeFaceOwner(faceID);
+      for (const [rule, resource] of fontResources) {
+        if (resource === owner) return rule;
+      }
+      return null;
     },
     // Brings the document's linked sheet loads up to date: a script that
     // the parser inserts waits for the sheets that are loading
@@ -1469,21 +1564,13 @@ export function createDocumentStyleSystem(document, environment = {}) {
           `${stylesheetErrors.length} stylesheet resource(s) failed`,
         );
       }
-      // A linked sheet that just loaded may declare fonts.
-      this.reconcile();
-      await Promise.all([...fontPending]);
+      // The fonts of the document's text: the faces that a layout of the
+      // document needs, loaded or failed (document.fonts.ready).
+      await fontFaceSet.ready;
     },
     activeSheets(scopeRoot = document) {
-      // Every document wraps the core's user-agent sheets itself: its
-      // user-agent sheet and, in quirks mode, the quirks sheet.
-      return core.activeStylesheets(scopeRoot._coreHandle).map(({ handle, origin }) => {
-        if (origin !== 0) return { sheet: wrapSheet(core, handle), origin };
-        if (handle === userAgentSheet._coreSheetHandle) return { sheet: userAgentSheet, origin };
-        if (quirksSheet?._coreSheetHandle !== handle) {
-          quirksSheet = new CSSStyleSheet({ baseURL: "sandom:user-agent-quirks", document, coreHandle: handle });
-        }
-        return { sheet: quirksSheet, origin };
-      });
+      return core.activeStylesheets(scopeRoot._coreHandle)
+        .map(({ handle, origin }) => ({ sheet: wrapActiveSheet(handle, origin), origin }));
     },
     cascadedFor(element, pseudoElement = null) {
       ensureFontRegistry();
@@ -1634,6 +1721,52 @@ export function createDocumentStyleSystem(document, environment = {}) {
         core.status("computed_view_release", handle);
       }
     },
+    // The declarations of the element's cascade, for a debugging reader
+    // (inspectCascade in dom.js): a cascade of its own, collected and
+    // finished as computing the style does, whose candidates the core's
+    // cascade_inspect readers read. The element's stored record stays.
+    inspectCascade(element, pseudoElement = null) {
+      if (!element || element.nodeType !== 1) {
+        throw new TypeError(`inspectCascade requires an Element; got ${String(element)}`);
+      }
+      const core = element._domCore;
+      this.cascadedFor(element, null);
+      core.cascadeBegin();
+      core.cascadeElementCollect(element._coreHandle, pseudoElement ?? "");
+      core.status("cascade_finish");
+      const plan = core.status("cascade_inspect_plan");
+      const count = core.status("cascade_inspect_count");
+      const declarations = [];
+      for (let index = 0; index < count; index++) {
+        core.status("cascade_inspect_select", index);
+        const item = plan === 0 ? 0 : core.status("cascade_inspect_item", plan);
+        const origin = core.status("cascade_inspect_field", CASCADE_INSPECT_ORIGIN);
+        let rule = null;
+        if (item !== 0) {
+          const entry = core.status("cascade_plan_item_field", plan, item - 1, CASCADE_ITEM_ENTRY);
+          rule = {
+            selector: core.string("cascade_plan_item_text", plan, item - 1, CASCADE_ITEM_MATCH_SELECTOR),
+            sheet: wrapActiveSheet(core.status("cascade_inspect_entry_sheet", entry), origin),
+          };
+        }
+        declarations.push({
+          // The cascade keys a longhand by its IDL name (marginTop); a
+          // reader gets the name that CSS text uses (margin-top).
+          property: idlPropertyToCSSName(core.string("cascade_inspect_text", 0)),
+          value: core.string("cascade_inspect_text", 1),
+          shorthand: core.string("cascade_inspect_text", 2) || null,
+          important: core.status("cascade_inspect_field", CASCADE_INSPECT_IMPORTANT) === 1,
+          origin: origin === 0 ? "user-agent" : "author",
+          specificity: [CASCADE_INSPECT_SPECIFICITY_A, CASCADE_INSPECT_SPECIFICITY_B, CASCADE_INSPECT_SPECIFICITY_C]
+            .map((field) => core.status("cascade_inspect_field", field)),
+          won: core.status("cascade_inspect_field", CASCADE_INSPECT_WON) === 1,
+          rank: core.status("cascade_inspect_field", CASCADE_INSPECT_RANK),
+          rule,
+        });
+      }
+      // The highest precedence first, as the cascade orders them.
+      return declarations.sort((left, right) => right.rank - left.rank).map(({ rank: _rank, ...declaration }) => declaration);
+    },
     computedStyle(element, pseudoElement = null) {
       if (!element || element.nodeType !== 1) {
         throw new TypeError("getComputedStyle requires an Element");
@@ -1656,32 +1789,48 @@ export function createDocumentStyleSystem(document, environment = {}) {
         core.status("computed_view_release", handle);
         return cached;
       }
+      // The surface facts of the last refresh (RenderSurface._readFacts):
+      // a read under the same facts finds the view as that refresh left it
+      // (a Storybook addon reads three properties of each element's view
+      // on each mutation).
+      let refreshedFacts = null;
+      let refreshedSurface = null;
       const refresh = () => {
+        const surface = element._renderSurface;
+        if (surface && surface === refreshedSurface && refreshedFacts !== null && !surface._shutdown) {
+          const facts = surface._readFacts();
+          if (facts.every((value, index) => Object.is(value, refreshedFacts[index]))) return;
+        }
+        refreshedFacts = null;
         // A read updates the style: its style change event starts the CSS
         // animations and transitions of the change, whose effects the read
         // includes. Resolve directly into the native field store; no
         // scene-field decode or JavaScript computed serialization is
         // involved in readback.
-        const surface = element._renderSurface;
         surface?._applyStyleChange();
         // An animation of an element that no frame has rendered has no
         // computed sample until a layout writes the element's row: the
         // synchronous layout declares its provisional track and samples it.
         // It resolves other elements, so it runs before this element's
         // resolution, which the capture below takes.
-        if (surface?._hasUnrenderedEffects()) withLiveGeometry(surface._root, {}, () => {});
+        surface?._layOutUnrenderedEffects(() => withLiveGeometry(surface._root, {}, () => {}));
         const styleSystem = element.ownerDocument?._styleSystem ?? this;
         styleSystem.cascadedFor(element, pseudoElement);
         // A value can depend on a query container's size, which only a
         // layout gives: a synchronous layout settles the sizes (it
         // restyles what they change), then the element resolves again.
         if (core.status("element_query_container_dependent", element._coreHandle, pseudoElement ? 1 : 0) === 1) {
-          withLiveGeometry(element, {}, () => {});
+          if (surface) surface._layOutForRead(() => withLiveGeometry(element, {}, () => {}));
+          else withLiveGeometry(element, {}, () => {});
           styleSystem.cascadedFor(element, pseudoElement);
         }
         const registry = element.ownerDocument?._sandomFontRegistry ?? defaultFontRegistry;
         core.status("computed_view_capture", handle, registry.fontCatalogHandle,
           surface?._computedSamples ?? 0);
+        if (surface && !surface._shutdown) {
+          refreshedFacts = surface._readFacts();
+          refreshedSurface = surface;
+        }
       };
       const declaration = new ComputedStyleDeclaration(element, handle, refresh);
       views.set(handle, new WeakRef(declaration));

@@ -59,16 +59,18 @@ const partSuffix = (part) => {
     : `:${PART_NAMES.get(kind) ?? ""}`;
 };
 const EMPTY_BYTES = new Uint8Array(0);
-export function buildAccessibilitySnapshot({ root, presentedFrame, identify, documentRevision, interactionRevision, presentationRevision, accessibilityRevision }) {
-  if (!presentedFrame || typeof identify !== "function") {
-    throw new TypeError("Accessibility snapshots require a presented frame and identifier function");
-  }
-  const core = presentedFrame.geometryCore;
+// The host's states of the elements of geometry `geometryHandle` (the
+// values, types, booleans, tab indices and selections that
+// geometry_accessibility_build reads), copied into transient core memory:
+// { pointer, count }. The Lattice writer (lattice.js) gives the same states
+// to its accessibility tree. `root` is the root of the tree; its document
+// names the focused element.
+export function accessibilityStates(core, geometryHandle, root) {
   // Read every potentially user-defined property before allocating transient
   // input: getters can reenter the DOM core and rotate its transient arena.
   const elements = [];
-  for (let index = 0, count = core.status("geometry_count", presentedFrame.geometryHandle); index < count; index++) {
-    const handle = core.status("geometry_node", presentedFrame.geometryHandle, index);
+  for (let index = 0, count = core.status("geometry_count", geometryHandle); index < count; index++) {
+    const handle = core.status("geometry_node", geometryHandle, index);
     if (handle === 0n) continue;
     const element = core.wrapperFor(handle);
     if (element?.nodeType === 1) elements.push(element);
@@ -109,7 +111,16 @@ export function buildAccessibilitySnapshot({ root, presentedFrame, identify, doc
     view.setUint32(offset + ACCESSIBILITY.STATE_SELECTION_END, state.end, true);
     view.setUint32(offset + ACCESSIBILITY.STATE_SELECTION_DIRECTION, state.direction, true);
   });
-  const handle = core.status("geometry_accessibility_build", presentedFrame.geometryHandle, root._coreHandle, pointer, states.length);
+  return { pointer, count: states.length };
+}
+
+export function buildAccessibilitySnapshot({ root, presentedFrame, identify, documentRevision, interactionRevision, presentationRevision, accessibilityRevision }) {
+  if (!presentedFrame || typeof identify !== "function") {
+    throw new TypeError("Accessibility snapshots require a presented frame and identifier function");
+  }
+  const core = presentedFrame.geometryCore;
+  const { pointer, count: stateCount } = accessibilityStates(core, presentedFrame.geometryHandle, root);
+  const handle = core.status("geometry_accessibility_build", presentedFrame.geometryHandle, root._coreHandle, pointer, stateCount);
   try {
     const count = core.status("geometry_accessibility_export", handle);
     const records = count === 0 ? null : core.output("geometry_accessibility_export");

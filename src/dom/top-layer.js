@@ -27,9 +27,14 @@ const CLOSED_BY = new Map([
 function runTopLayerOperation(element, operation, returnValue = undefined, source = null) {
   const core = element._domCore;
   const present = returnValue !== undefined;
-  const [pointer, length] = present ? core.input(String(returnValue)) : [0, 0];
-  withCustomElementReactions(() => executeActivationRun(core, core.status("input_run_top_layer_begin", element._coreHandle,
-    operation, source === null ? 0n : source._coreHandle, pointer, length, present ? 1 : 0)), core);
+  const returnText = present ? String(returnValue) : "";
+  // The input is staged inside the reactions' scope: the scope's start
+  // would release it.
+  withCustomElementReactions(() => {
+    const [pointer, length] = present ? core.input(returnText) : [0, 0];
+    executeActivationRun(core, core.status("input_run_top_layer_begin", element._coreHandle,
+      operation, source === null ? 0n : source._coreHandle, pointer, length, present ? 1 : 0));
+  }, core);
 }
 
 // The Web IDL conversion of a dictionary argument: undefined and null are

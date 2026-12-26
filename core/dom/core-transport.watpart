@@ -1,12 +1,12 @@
   ;; Owner-specific pointer directories. Every field offset, flag and pool
   ;; identity is generated from dom-interfaces.json.
   ;; EngineFrameInput flags and EngineFrameResolution flags.
-  (global $ENGINE_FRAME_INPUT_DIRECT i32 (i32.const 1))
-  (global $ENGINE_RESOLUTION_FONT i32 (i32.const 1))
-  (global $ENGINE_RESOLUTION_IMAGE i32 (i32.const 2))
-  (global $ENGINE_RESOLUTION_LAYERS i32 (i32.const 16))
-  (global $ENGINE_RESOLUTION_HOST_OWNED i32 (i32.const 32))
-  (global $ENGINE_RESOLUTION_FLAGS i32 (i32.const 51))
+  (global $ENGINE_FRAME_INPUT_DIRECT i32 (i32.const 1)) (; host ;)
+  (global $ENGINE_RESOLUTION_FONT i32 (i32.const 1)) (; host ;)
+  (global $ENGINE_RESOLUTION_IMAGE i32 (i32.const 2)) (; host ;)
+  (global $ENGINE_RESOLUTION_LAYERS i32 (i32.const 16)) (; host ;)
+  (global $ENGINE_RESOLUTION_HOST_OWNED i32 (i32.const 32)) (; host ;)
+  (global $ENGINE_RESOLUTION_FLAGS i32 (i32.const 51)) (; host ;)
   (global $engineCaptureReady (mut i32) (i32.const 0))
   (global $engineCaptureKind (mut i32) (i32.const 0))
   (global $engineCaptureHandle (mut i64) (i64.const 0))
@@ -248,12 +248,54 @@
     (i32.store offset=120 (local.get $publication) (local.get $record))
     (i32.const 1))
 
+  ;; The bytes of a publication record. A direct publication that borrows
+  ;; the rows of a DOM publication names it at @160; a DOM publication
+  ;; names its current borrower at @164.
+  (global $PUBLICATION_SIZE i32 (i32.const 168))
+
+  ;; The publication whose row table and rows (@32, @36, used @8 and
+  ;; capacity @12) $publication reads: its owner when it borrows them.
+  (func $publicationRowsOwner (param $publication i32) (result i32)
+    (local $owner i32)
+    (local.set $owner (i32.load offset=160 (local.get $publication)))
+    (select (local.get $owner) (local.get $publication) (local.get $owner)))
+
+  ;; Gives the borrower of $owner's rows the owner's current row table,
+  ;; rows, used bytes and capacity. Every change of the owner's row storage
+  ;; calls it.
+  (func $publicationRowsShare (param $owner i32)
+    (local $borrower i32)
+    (local.set $borrower (i32.load offset=164 (local.get $owner)))
+    (if (i32.eqz (local.get $borrower)) (then (return)))
+    (i32.store offset=8 (local.get $borrower) (i32.load offset=8 (local.get $owner)))
+    (i32.store offset=12 (local.get $borrower) (i32.load offset=12 (local.get $owner)))
+    (i32.store offset=32 (local.get $borrower) (i32.load offset=32 (local.get $owner)))
+    (i32.store offset=36 (local.get $borrower) (i32.load offset=36 (local.get $owner))))
+
+  ;; Direct publication $borrower takes the rows of DOM publication $owner
+  ;; as its own: the direct publish writes each row's scene fields into
+  ;; the owner's row, so one frame's rows exist once. The borrower holds a
+  ;; reference to the owner until it is freed.
+  (func $publicationRowsBorrow (param $borrower i32) (param $owner i32)
+    (i32.store offset=160 (local.get $borrower) (local.get $owner))
+    (i32.store offset=164 (local.get $owner) (local.get $borrower))
+    (i32.store offset=100 (local.get $owner) (i32.add (i32.load offset=100 (local.get $owner)) (i32.const 1)))
+    (call $publicationRowsShare (local.get $owner)))
+
   (func $publicationFree (param $publication i32)
-    (local $sources i32) (local $count i32) (local $index i32) (local $source i32)
+    (local $sources i32) (local $count i32) (local $index i32) (local $source i32) (local $owner i32)
     (if (i32.gt_u (i32.load offset=100 (local.get $publication)) (i32.const 1))
       (then
         (i32.store offset=100 (local.get $publication) (i32.sub (i32.load offset=100 (local.get $publication)) (i32.const 1)))
         (return)))
+    ;; Borrowed rows stay the owner's.
+    (local.set $owner (i32.load offset=160 (local.get $publication)))
+    (if (local.get $owner)
+      (then
+        (if (i32.eq (i32.load offset=164 (local.get $owner)) (local.get $publication))
+          (then (i32.store offset=164 (local.get $owner) (i32.const 0))))
+        (i32.store offset=32 (local.get $publication) (i32.const 0))
+        (i32.store offset=36 (local.get $publication) (i32.const 0))))
     (local.set $sources (i32.load offset=104 (local.get $publication)))
     (local.set $count (i32.load offset=108 (local.get $publication)))
     (block $done (loop $sources
@@ -289,7 +331,8 @@
       (call $free (local.get $sources))
       (call $free (i32.load offset=128 (local.get $publication)))
       (call $free (i32.load offset=136 (local.get $publication)))))
-    (call $free (local.get $publication)))
+    (call $free (local.get $publication))
+    (if (local.get $owner) (then (call $publicationFree (local.get $owner)))))
 
   ;; The element a row's lowering reads: the box's own element for an
   ;; element or contents root, else the context element (0 when detached).
@@ -484,6 +527,7 @@
     (memory.copy (i32.add (local.get $rows) (local.get $used)) (global.get $engineRecord) (local.get $length))
     (i32.store (i32.add (i32.load offset=32 (local.get $publication)) (i32.mul (local.get $index) (i32.const 4))) (local.get $used))
     (i32.store offset=8 (local.get $publication) (i32.add (local.get $used) (local.get $length)))
+    (call $publicationRowsShare (local.get $publication))
     (i32.const 1))
 
   ;; Gives row $index of $publication (of $count rows, whose row table holds
@@ -523,6 +567,7 @@
       (local.set $row (i32.add (local.get $row) (i32.const 1)))
       (br $starts)))
     (i32.store offset=8 (local.get $publication) (i32.add (local.get $used) (local.get $delta)))
+    (call $publicationRowsShare (local.get $publication))
     (i32.const 1))
 
   ;; Written for every row: a reused record carries the span its element
@@ -585,6 +630,8 @@
       (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_POSITION_STICKY)) (i32.const 1)) (then (return (i32.const 1))))
     (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LANGUAGE))
       (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LANGUAGE)) (i32.const 1)) (then (return (i32.const 1))))
+    (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LANGUAGE_HIGH))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LANGUAGE_HIGH)) (i32.const 1)) (then (return (i32.const 1))))
     (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LINE_BREAK))
       (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_LINE_BREAK)) (i32.const 1)) (then (return (i32.const 1))))
     (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FONT_STACK))
@@ -637,10 +684,11 @@
     ;; field-sizing (0x3DA) and the calc-size() sizes (0x3DB).
     (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FIELD_SIZING_CONTENT))
       (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_FIELD_SIZING_CONTENT)) (i32.const 2)) (then (return (i32.const 1))))
-    ;; accent-color and -webkit-text-fill-color (0x3E0 .. 0x3E8), and the
-    ;; line style and first-line link (0x3E9 .. 0x3EF).
+    ;; accent-color and -webkit-text-fill-color (0x3E0 .. 0x3E8), the line
+    ;; style and first-line link (0x3E9 .. 0x3EF), and -webkit-text-stroke
+    ;; (0x3F0 .. 0x3F8).
     (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ACCENT_COLOR))
-      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ACCENT_COLOR)) (i32.const 16)) (then (return (i32.const 1))))
+      (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ACCENT_COLOR)) (i32.const 25)) (then (return (i32.const 1))))
     ;; Size containment (0x32E).
     (if (call $bytesDiffer (i32.add (local.get $destination) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SIZE_CONTAINMENT))
       (i32.add (local.get $source) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SIZE_CONTAINMENT)) (i32.const 1)) (then (return (i32.const 1))))
@@ -846,8 +894,8 @@
   ;; counts and offsets are not paint fields: grid layout reads them.
   ;; A text row's paint fields (TEXT_PAINT_FIELDS_SIZE bytes from
   ;; LAYOUT_NODE_OFFSET_TEXT_DECORATION_COLORS: the decoration details, the
-  ;; SVG paint order, text-decoration-skip-ink and the emphasis mark) are
-  ;; paint fields.
+  ;; SVG paint order, text-decoration-skip-ink and the emphasis mark) and
+  ;; its -webkit-text-stroke are paint fields.
   ;;
   ;; Whether a row that differs ($frameRowDiffers) from its predecessor
   ;; differs only in paint fields (EngineFrameFact flag 8). Every other
@@ -901,6 +949,8 @@
       (global.get $ENGINE_LAYOUT_NODE_OFFSET_PAINT_GEN) (i32.const 4)))
     (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
       (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_DECORATION_COLORS) (global.get $ENGINE_TEXT_PAINT_FIELDS_SIZE)))
+    (local.set $from (call $frameRowPaintField (local.get $destination) (local.get $source) (local.get $from)
+      (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_STROKE_WIDTH) (i32.const 9)))
     (if (i32.eq (local.get $from) (i32.const -1)) (then (return (i32.const 0))))
     (i32.eqz (call $frameRowRangeDiffers (local.get $destination) (local.get $source)
       (local.get $from) (global.get $ENGINE_LAYOUT_NODE_SIZE))))
@@ -1038,9 +1088,9 @@
             (i32.or (i32.ne (i32.load offset=72 (local.get $previous)) (global.get $fontTableGeneration))
                     (i32.ne (i32.load offset=76 (local.get $previous)) (global.get $fontFaceGeneration)))))
       (then (local.set $previous (i32.const 0))))
-    (local.set $publication (call $tryAllocate (i32.const 160)))
+    (local.set $publication (call $tryAllocate (global.get $PUBLICATION_SIZE)))
     (if (i32.eqz (local.get $publication))
-      (then (call $coreTransportAllocationError (i32.const 160)) (return (i32.const 0))))
+      (then (call $coreTransportAllocationError (global.get $PUBLICATION_SIZE)) (return (i32.const 0))))
     (local.set $table (call $tryAllocate (i32.mul (i32.add (local.get $count) (i32.const 1)) (i32.const 4))))
     (local.set $rows (call $tryAllocate (i32.mul (local.get $count) (i32.const 1024))))
     (local.set $identities (call $tryAllocate (i32.mul (local.get $count) (i32.const 24))))
@@ -1059,7 +1109,7 @@
         (call $coreTransportAllocationError (i32.mul (local.get $count) (i32.const 1088)))
         (return (i32.const 0))))
     (memory.fill (local.get $predecessors) (i32.const 0) (i32.mul (local.get $count) (i32.const 4)))
-    (memory.fill (local.get $publication) (i32.const 0) (i32.const 160))
+    (memory.fill (local.get $publication) (i32.const 0) (global.get $PUBLICATION_SIZE))
     (call $publicationScrollRecord (local.get $publication) (local.get $owner) (local.get $scroll))
     (i32.store offset=100 (local.get $publication) (i32.const 1))
     (i32.store offset=4 (local.get $publication) (local.get $count))
@@ -1441,19 +1491,19 @@
   ;; contents and has generated boxes, which hang on no element box to be
   ;; found by ($publicationContentsGenerated), 7 a record changed its scene
   ;; structure. -1 with the actual ABI error.
-  (global $ENGINE_RESTYLE_DONE i32 (i32.const 0))
-  (global $ENGINE_RESTYLE_REFUSED_BUILD i32 (i32.const 1))
-  (global $ENGINE_RESTYLE_REFUSED_LIST i32 (i32.const 2))
-  (global $ENGINE_RESTYLE_REFUSED_GENERATION i32 (i32.const 3))
-  (global $ENGINE_RESTYLE_REFUSED_OVERFLOW i32 (i32.const 4))
-  (global $ENGINE_RESTYLE_REFUSED_ROOT i32 (i32.const 5))
-  (global $ENGINE_RESTYLE_REFUSED_CONTENTS i32 (i32.const 6))
-  (global $ENGINE_RESTYLE_REFUSED_STRUCTURE i32 (i32.const 7))
+  (global $ENGINE_RESTYLE_DONE i32 (i32.const 0)) (; host ;)
+  (global $ENGINE_RESTYLE_REFUSED_BUILD i32 (i32.const 1)) (; host ;)
+  (global $ENGINE_RESTYLE_REFUSED_LIST i32 (i32.const 2)) (; host ;)
+  (global $ENGINE_RESTYLE_REFUSED_GENERATION i32 (i32.const 3)) (; host ;)
+  (global $ENGINE_RESTYLE_REFUSED_OVERFLOW i32 (i32.const 4)) (; host ;)
+  (global $ENGINE_RESTYLE_REFUSED_ROOT i32 (i32.const 5)) (; host ;)
+  (global $ENGINE_RESTYLE_REFUSED_CONTENTS i32 (i32.const 6)) (; host ;)
+  (global $ENGINE_RESTYLE_REFUSED_STRUCTURE i32 (i32.const 7)) (; host ;)
   ;; The refusals of frame_restyle_retained before the restyle: a mutation
   ;; since the last frame other than a state change that only restyles,
   ;; or another viewport size or scale than the retained scene's.
-  (global $ENGINE_RESTYLE_REFUSED_MUTATION i32 (i32.const 8))
-  (global $ENGINE_RESTYLE_REFUSED_VIEWPORT i32 (i32.const 9))
+  (global $ENGINE_RESTYLE_REFUSED_MUTATION i32 (i32.const 8)) (; host ;)
+  (global $ENGINE_RESTYLE_REFUSED_VIEWPORT i32 (i32.const 9)) (; host ;)
 
   ;; Frame mode 4: restyles the retained publication $handle in place when
   ;; nothing but a restyle-only state changed ($notRestyleOnly 0) and the
@@ -1683,6 +1733,7 @@
     (i32.store offset=36 (local.get $publication) (local.get $grown))
     (i32.store offset=8 (local.get $publication) (local.get $output))
     (i32.store offset=12 (local.get $publication) (local.get $total))
+    (call $publicationRowsShare (local.get $publication))
     (i32.store offset=60 (local.get $publication) (local.get $restyledCount))
     (i32.store offset=68 (local.get $publication) (local.get $restyledCount))
     (i32.store offset=52 (local.get $publication) (i32.sub (local.get $count) (local.get $restyledCount)))
@@ -1896,8 +1947,8 @@
     (global.set $outputPointer (i32.const 0)) (global.set $outputLength (i32.const 0))
     (i32.const 0))
   ;; engine_record_frame outcomes besides 0 with the error.
-  (global $ENGINE_FRAME_RECORDED i32 (i32.const 1))
-  (global $ENGINE_FRAME_DECLINED i32 (i32.const 2))
+  (global $ENGINE_FRAME_RECORDED i32 (i32.const 1)) (; host ;)
+  (global $ENGINE_FRAME_DECLINED i32 (i32.const 2)) (; host ;)
   ;; A patch the row's spans cannot hold: nothing written, no error; the
   ;; host publishes a full frame instead.
   (func $frameDecline (result i32)

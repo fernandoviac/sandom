@@ -31,6 +31,8 @@ const TEXT_STATE = Object.freeze(Object.fromEntries([
 ].map((name) => [name, canvasCoreConstant(`TEXT_STATE_${name}`)])));
 
 const CANVAS_TEXT_MEASURE_ALIGN_FACTOR = layoutConstant("CANVAS_TEXT_MEASURE_ALIGN_FACTOR");
+const CANVAS_TEXT_MEASURE_EM_HEIGHT_ASCENT = layoutConstant("CANVAS_TEXT_MEASURE_EM_HEIGHT_ASCENT");
+const CANVAS_TEXT_MEASURE_EM_HEIGHT_DESCENT = layoutConstant("CANVAS_TEXT_MEASURE_EM_HEIGHT_DESCENT");
 const CANVAS_TEXT_MEASURE_BASELINE_Y = layoutConstant("CANVAS_TEXT_MEASURE_BASELINE_Y");
 
 const TEXT_METRICS_CONSTRUCTION = Symbol("TextMetrics construction");
@@ -180,7 +182,6 @@ export function layoutCanvasText(canvas, style, text) {
       width: style.viewport.width,
       height: style.viewport.height,
       nodes: serialized.nodes,
-      generatedBoxRows: serialized.generatedBoxRows,
       imageSources: serialized.imageSources,
     }, nodes.map((node) => serialized.indexOf.get(node)), {
       size: style.size,
@@ -218,7 +219,8 @@ export class TextMetrics {
     delete this.prototype.constructor;
     for (const name of [
       "width", "actualBoundingBoxLeft", "actualBoundingBoxRight", "fontBoundingBoxAscent", "fontBoundingBoxDescent",
-      "actualBoundingBoxAscent", "actualBoundingBoxDescent", "hangingBaseline", "alphabeticBaseline", "ideographicBaseline",
+      "actualBoundingBoxAscent", "actualBoundingBoxDescent", "emHeightAscent", "emHeightDescent", "hangingBaseline",
+      "alphabeticBaseline", "ideographicBaseline",
     ]) {
       Object.defineProperty(this.prototype, name, {
         configurable: true,
@@ -236,16 +238,19 @@ export class TextMetrics {
 }
 
 // TextMetrics::Update for `layout` and the context `style`
-// (canvas_text_measure).
+// (canvas_text_measure): its first ten values, then the em heights after
+// the align factor and the baseline.
 const METRIC_NAMES = Object.freeze([
   "width", "actualBoundingBoxLeft", "actualBoundingBoxRight", "fontBoundingBoxAscent", "fontBoundingBoxDescent",
   "actualBoundingBoxAscent", "actualBoundingBoxDescent", "hangingBaseline", "alphabeticBaseline", "ideographicBaseline",
 ]);
 export function measureCanvasText(layout, style) {
   const values = layout.measure(style.textAlign, style.textBaseline, style.direction);
-  return new TextMetrics(TEXT_METRICS_CONSTRUCTION, Object.freeze(Object.fromEntries(
-    METRIC_NAMES.map((name, index) => [name, values[index]]),
-  )));
+  return new TextMetrics(TEXT_METRICS_CONSTRUCTION, Object.freeze({
+    ...Object.fromEntries(METRIC_NAMES.map((name, index) => [name, values[index]])),
+    emHeightAscent: values[CANVAS_TEXT_MEASURE_EM_HEIGHT_ASCENT / 8],
+    emHeightDescent: values[CANVAS_TEXT_MEASURE_EM_HEIGHT_DESCENT / 8],
+  }));
 }
 
 // The glyph run of `layout` for fillText() and strokeText(): every glyph's

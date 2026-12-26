@@ -6,14 +6,14 @@
   ;; outputs): next0, owner:i64@8, document:i64@16, family token, identity
   ;; token, face index, italic, weight:f64, stretch:f64, slant:f64,
   ;; sequence64.
-  (global $FONT_REGISTRATION_SIZE i32 (i32.const 80))
-  (global $FONT_REGISTRATION_FAMILY i32 (i32.const 24))
-  (global $FONT_REGISTRATION_IDENTITY i32 (i32.const 28))
-  (global $FONT_REGISTRATION_FACE_INDEX i32 (i32.const 32))
-  (global $FONT_REGISTRATION_ITALIC i32 (i32.const 36))
-  (global $FONT_REGISTRATION_WEIGHT i32 (i32.const 40))
-  (global $FONT_REGISTRATION_STRETCH i32 (i32.const 48))
-  (global $FONT_REGISTRATION_SLANT i32 (i32.const 56))
+  (global $FONT_REGISTRATION_SIZE i32 (i32.const 80)) (; host ;)
+  (global $FONT_REGISTRATION_FAMILY i32 (i32.const 24)) (; host ;)
+  (global $FONT_REGISTRATION_IDENTITY i32 (i32.const 28)) (; host ;)
+  (global $FONT_REGISTRATION_FACE_INDEX i32 (i32.const 32)) (; host ;)
+  (global $FONT_REGISTRATION_ITALIC i32 (i32.const 36)) (; host ;)
+  (global $FONT_REGISTRATION_WEIGHT i32 (i32.const 40)) (; host ;)
+  (global $FONT_REGISTRATION_STRETCH i32 (i32.const 48)) (; host ;)
+  (global $FONT_REGISTRATION_SLANT i32 (i32.const 56)) (; host ;)
   (func $fontRegistrationTable (param $index i32) (result i32)
     (i32.add (global.get $renderer_engine_FONT_TABLE_BASE)
       (i32.mul (local.get $index) (global.get $renderer_engine_FONT_TABLE_ENTRY_SIZE))))
@@ -60,7 +60,7 @@
     (local $catalog i32)
     (local.set $catalog (call $fontRequireCatalog (local.get $catalogHandle)))
     (if (i32.eqz (local.get $catalog)) (then (return (i32.const 0))))
-    (if (i32.ge_u (local.get $index) (global.get $renderer_engine_fontTableCount))
+    (if (i32.eqz (call $renderer_engine_fontSlotLive (local.get $index)))
       (then (call $resourceError) (return (i32.const 0))))
     (local.get $catalog))
 
@@ -116,38 +116,113 @@
       (local.set $registration (i32.load (local.get $registration))) (br $registrations)))
     (local.get $shared))
 
-  (func (export "font_registration_read") (param $catalogHandle i64) (param $index i32) (param $document i64) (result i32)
+  ;; $families addresses $familyCount u32 family tokens: the families of
+  ;; the font-family value of the text that drew with the font, in authored
+  ;; order (none for a reader without a text).
+  (func (export "font_registration_read") (param $catalogHandle i64) (param $index i32) (param $document i64)
+    (param $families i32) (param $familiesLength i32) (result i32)
     (call $beginOperation)
-    (call $fontRegistrationRead (local.get $catalogHandle) (local.get $index) (local.get $document)))
+    (if (i32.eqz (call $validByteRange (local.get $families) (local.get $familiesLength)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (call $fontRegistrationRead (local.get $catalogHandle) (local.get $index) (local.get $document)
+      (local.get $families) (i32.shr_u (local.get $familiesLength) (i32.const 2))))
+
+  ;; The rank of registration $registration among the $count family tokens
+  ;; at $families: the place of its family, or $count for a family that is
+  ;; not among them.
+  (func $fontRegistrationRank (param $registration i32) (param $families i32) (param $count i32) (result i32)
+    (local $rank i32)
+    (block $found (loop $tokens
+      (br_if $found (i32.ge_u (local.get $rank) (local.get $count)))
+      (br_if $found (i32.eq (i32.load (i32.add (local.get $families) (i32.shl (local.get $rank) (i32.const 2))))
+        (i32.load offset=$FONT_REGISTRATION_FAMILY (local.get $registration))))
+      (local.set $rank (i32.add (local.get $rank) (i32.const 1)))
+      (br $tokens)))
+    (local.get $rank))
+
+  ;; Whether registration $candidate of rank $rank precedes registration
+  ;; $selected of rank $selectedRank for $document: the lower rank, then
+  ;; the registration of $document before a shared one, then the earlier
+  ;; registration.
+  (func $fontRegistrationPrecedes (param $candidate i32) (param $rank i32) (param $selected i32) (param $selectedRank i32)
+    (param $document i64) (result i32)
+    (local $own i32) (local $selectedOwn i32)
+    (if (i32.eqz (local.get $selected)) (then (return (i32.const 1))))
+    (if (i32.ne (local.get $rank) (local.get $selectedRank)) (then (return (i32.lt_u (local.get $rank) (local.get $selectedRank)))))
+    (local.set $own (i64.eq (i64.load offset=16 (local.get $candidate)) (local.get $document)))
+    (local.set $selectedOwn (i64.eq (i64.load offset=16 (local.get $selected)) (local.get $document)))
+    (if (i32.ne (local.get $own) (local.get $selectedOwn)) (then (return (local.get $own))))
+    (i32.lt_u (i32.load offset=64 (local.get $candidate)) (i32.load offset=64 (local.get $selected))))
+
+  ;; The registration of $entry that $document sees whose family is among
+  ;; the $count tokens at $families, by $fontRegistrationPrecedes; 0 when
+  ;; none is. The rank of the result is in $fontRegistrationRankFound.
+  (global $fontRegistrationRankFound (mut i32) (i32.const 0))
+  (func $fontRegistrationOfFamilies (param $entry i32) (param $document i64) (param $families i32) (param $count i32) (result i32)
+    (local $registration i32) (local $rank i32) (local $selected i32) (local $selectedRank i32)
+    (local.set $registration (i32.load offset=8 (local.get $entry)))
+    (block $done (loop $registrations
+      (br_if $done (i32.eqz (local.get $registration)))
+      (if (i32.or (i64.eq (i64.load offset=16 (local.get $registration)) (local.get $document))
+            (i64.eqz (i64.load offset=16 (local.get $registration))))
+        (then
+          (local.set $rank (call $fontRegistrationRank (local.get $registration) (local.get $families) (local.get $count)))
+          (if (i32.and (i32.lt_u (local.get $rank) (local.get $count))
+                (call $fontRegistrationPrecedes (local.get $registration) (local.get $rank)
+                  (local.get $selected) (local.get $selectedRank) (local.get $document)))
+            (then (local.set $selected (local.get $registration)) (local.set $selectedRank (local.get $rank))))))
+      (local.set $registration (i32.load (local.get $registration))) (br $registrations)))
+    (global.set $fontRegistrationRankFound (local.get $selectedRank))
+    (local.get $selected))
 
   ;; The registration record of engine font $index that $document sees, as
-  ;; the output and the result; 0 with the error.
-  (func $fontRegistrationRead (param $catalogHandle i64) (param $index i32) (param $document i64) (result i32)
+  ;; the output and the result; 0 with the error. Two families can share an
+  ;; engine font (the same file at the same coordinates): a registration of
+  ;; a family among the $count family tokens at $families (the families of
+  ;; the text that drew with the font) comes first, the family earliest
+  ;; among them, so the text names the family that it resolved.
+  (func $fontRegistrationRead (param $catalogHandle i64) (param $index i32) (param $document i64)
+    (param $families i32) (param $count i32) (result i32)
     (local $catalog i32) (local $entry i32) (local $base i32) (local $visible i32) (local $candidate i32) (local $selected i32)
-    (local $table i32) (local $other i32) (local $out i32) (local $own i32) (local $selectedOwn i32)
+    (local $table i32) (local $other i32) (local $out i32) (local $selectedRank i32)
+    ;; The pass: 0 for the families of the text, 1 for any registration.
+    (local $pass i32)
     (local.set $catalog (call $fontRegistrationRequire (local.get $catalogHandle) (local.get $index)))
     (if (i32.eqz (local.get $catalog)) (then (return (i32.const 0))))
     (local.set $entry (call $fontRegistrationEntry (local.get $catalog) (local.get $index)))
     (local.set $base (i32.add (local.get $entry) (i32.const 16)))
-    (local.set $visible (call $fontRegistrationVisible (local.get $entry) (local.get $document)))
+    (local.set $visible (call $fontRegistrationOfFamilies (local.get $entry) (local.get $document) (local.get $families) (local.get $count)))
     (if (local.get $visible) (then (call $setStringOutput (local.get $visible) (global.get $FONT_REGISTRATION_SIZE)) (return (local.get $visible))))
     (local.set $table (call $fontRegistrationTable (local.get $index)))
-    (local.set $candidate (i32.load offset=40 (local.get $catalog)))
-    (block $done (loop $entries
-      (br_if $done (i32.eqz (local.get $candidate)))
-      (local.set $other (call $fontRegistrationTable (i32.load offset=4 (local.get $candidate))))
-      (if (i32.and (i32.eq (i32.load offset=24 (local.get $table)) (i32.load offset=24 (local.get $other)))
-            (i32.eq (i32.load offset=32 (local.get $base)) (i32.load offset=36 (local.get $other))))
+    ;; Pass 0: a registration of a family of the text on an engine font of
+    ;; the same file. Pass 1, when none: the instance's own registration,
+    ;; then any registration of the file.
+    (block $chosen (loop $passes
+      (if (local.get $pass)
         (then
-          (local.set $visible (call $fontRegistrationVisible (local.get $candidate) (local.get $document)))
-          (if (local.get $visible) (then
-            (local.set $own (i64.eq (i64.load offset=16 (local.get $visible)) (local.get $document)))
-            (if (if (result i32) (i32.eqz (local.get $selected)) (then (i32.const 1))
-                  (else (i32.or (i32.gt_u (local.get $own) (local.get $selectedOwn))
-                    (i32.and (i32.eq (local.get $own) (local.get $selectedOwn))
-                      (i32.lt_u (i32.load offset=64 (local.get $visible)) (i32.load offset=64 (local.get $selected)))))))
-              (then (local.set $selected (local.get $visible)) (local.set $selectedOwn (local.get $own))))))))
-      (local.set $candidate (i32.load (local.get $candidate))) (br $entries)))
+          (local.set $visible (call $fontRegistrationVisible (local.get $entry) (local.get $document)))
+          (if (local.get $visible) (then (call $setStringOutput (local.get $visible) (global.get $FONT_REGISTRATION_SIZE)) (return (local.get $visible))))))
+      (local.set $candidate (i32.load offset=40 (local.get $catalog)))
+      (block $done (loop $entries
+        (br_if $done (i32.eqz (local.get $candidate)))
+        (local.set $other (call $fontRegistrationTable (i32.load offset=4 (local.get $candidate))))
+        (if (i32.and (i32.eq (i32.load offset=24 (local.get $table)) (i32.load offset=24 (local.get $other)))
+              (i32.eq (i32.load offset=32 (local.get $base)) (i32.load offset=36 (local.get $other))))
+          (then
+            (local.set $visible (if (result i32) (local.get $pass)
+              (then (call $fontRegistrationVisible (local.get $candidate) (local.get $document)))
+              (else (call $fontRegistrationOfFamilies (local.get $candidate) (local.get $document) (local.get $families) (local.get $count)))))
+            (if (local.get $visible) (then
+              (if (call $fontRegistrationPrecedes (local.get $visible)
+                    (select (i32.const 0) (global.get $fontRegistrationRankFound) (local.get $pass))
+                    (local.get $selected) (local.get $selectedRank) (local.get $document))
+                (then
+                  (local.set $selected (local.get $visible))
+                  (local.set $selectedRank (select (i32.const 0) (global.get $fontRegistrationRankFound) (local.get $pass)))))))))
+        (local.set $candidate (i32.load (local.get $candidate))) (br $entries)))
+      (br_if $chosen (i32.or (local.get $selected) (local.get $pass)))
+      (local.set $pass (i32.const 1))
+      (br $passes)))
     (if (i32.eqz (local.get $selected)) (then (call $setStringOutput (local.get $base) (global.get $FONT_REGISTRATION_SIZE)) (return (local.get $base))))
     (local.set $out (call $allocateTransient (global.get $FONT_REGISTRATION_SIZE)))
     (memory.copy (local.get $out) (local.get $base) (global.get $FONT_REGISTRATION_SIZE))

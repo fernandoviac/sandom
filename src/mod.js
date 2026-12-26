@@ -49,6 +49,9 @@ export {
   projectOntoRectangle,
 } from "./dom/projected-surface.js";
 export { bindWorkerInput } from "./dom/worker-input.js";
+// The time of live documents: hold, release and step its kinds.
+export { createTimeControl, TIME_KINDS } from "./dom/time-control.js";
+export { timeWorkOf } from "./dom/time-work.js";
 export { createGpuCompositor } from "./gpu-compositor.js";
 export { createGpuThread, closeDefaultGpuThread } from "./gpu-thread.js";
 export {

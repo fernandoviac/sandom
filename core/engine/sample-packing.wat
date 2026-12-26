@@ -14,7 +14,7 @@
   (data (i32.const 1280) "color row stride must be an unsigned-32-bit byte count")
   (data (i32.const 1344) "color byte packing size rejected")
 
-  (global $MESSAGE i32 (i32.const 2048))
+  (global $MESSAGE i32 (i32.const 2048)) (; host ;)
   (global $packedLength (mut f64) (f64.const 0))
 
   (func (export "message_address") (result i32) (global.get $MESSAGE))

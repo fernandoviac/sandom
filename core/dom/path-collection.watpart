@@ -26,8 +26,12 @@
 
   ;; The engine's path request walk (glyph_request_collect_paths): a new
   ;; epoch, the walk over the frame's commands, then the collection. 0 with
-  ;; the error when the walk fails.
+  ;; the error when the walk fails. The walk starts from the commands as the
+  ;; engine emitted them: a frame that reuses retained commands without an
+  ;; emission finds those that a frame without device coverage rewrote
+  ;; (path-non-scaling.watpart).
   (func $renderer_engine_svgPathCollectFrame (param $commands i32) (param $bytes i32) (param $deviceScale f64) (result i32)
+    (call $renderer_engine_svgPathNonScalingRestore)
     (global.set $svgPathEpoch (i32.add (global.get $svgPathEpoch) (i32.const 1)))
     (if (i32.eqz (call $renderer_engine_svgPathNoteCommands (local.get $commands) (local.get $bytes) (local.get $deviceScale)))
       (then (return (i32.const 0))))
@@ -82,7 +86,7 @@
   (func $svgPathCollect
     (local $index i32) (local $at i32) (local $end i32) (local $publication i32) (local $count i32)
     (local $slot i32) (local $snapshot i32) (local $sidecar i32) (local $record i32) (local $entry i32)
-    (local $released i32) (local $contours i32) (local $other i32) (local $shared i32)
+    (local $released i32)
     ;; Layout nodes: the engine's buffer, every publication's rows, and
     ;; retained paint's node snapshots. A field of another kind of node
     ;; (an image index) only keeps an entry longer.
@@ -107,7 +111,11 @@
     (if (global.get $renderer_engine_retainedRows) (then
       (local.set $index (i32.const 0))
       (block $retainedDone (loop $retained
-        (br_if $retainedDone (i32.ge_u (local.get $index) (global.get $renderer_engine_retainedCapacity)))
+        ;; The rows of the last painted frame: the capacity past them holds
+        ;; no node.
+        (br_if $retainedDone (i32.ge_u (local.get $index)
+          (select (global.get $renderer_engine_retainedCapacity) (global.get $renderer_engine_lastPaintedNodeCount)
+            (i32.lt_u (global.get $renderer_engine_retainedCapacity) (global.get $renderer_engine_lastPaintedNodeCount)))))
         (call $svgPathMarkNode (call $renderer_engine_retainedRow (local.get $index)))
         (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $retained)))))
     ;; Geometry snapshots (continuations of kind 12) and box snapshots.
@@ -158,47 +166,15 @@
     (call $svgPathMarkUsed (global.get $directSvgStroke))
     ;; Device records: a record no recent frame drew is released; a live
     ;; one keeps its base entry.
-    (local.set $index (i32.const 0))
-    (block $devicesDone (loop $devices
-      (br_if $devicesDone (i32.ge_u (local.get $index) (global.get $svgPathDeviceCount)))
-      (local.set $record (i32.add (global.get $svgPathDeviceRecords) (i32.mul (local.get $index) (global.get $SVG_PATH_DEVICE_RECORD_SIZE))))
-      (if (i32.ge_s (i32.load (local.get $record)) (i32.const 0)) (then
-        (if (call $svgPathReleaseDue (i32.load offset=48 (local.get $record)))
-          (then
-            (i32.store (local.get $record) (i32.const -1))
-            (call $free (i32.load offset=56 (local.get $record)))
-            (i32.store offset=56 (local.get $record) (i32.const 0))
-            (i32.store offset=60 (local.get $record) (i32.const 0))
-            (i32.store offset=52 (local.get $record) (i32.and (i32.add (i32.load offset=52 (local.get $record)) (i32.const 1)) (i32.const 0x7fff)))
-            (call $svgPathDeviceFreeListPush (local.get $index)))
-          (else (call $svgPathMarkUsed (i32.load (local.get $record)))))))
-      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $devices)))
-    ;; Entries: release the unpinned ones past their age. Their hit
-    ;; contours are shared by the fill and stroke entries of one path
-    ;; text: a vector goes when no entry that stays shares it.
+    (call $svgPathDeviceCollect)
+    ;; Entries: release the unpinned ones past their age.
     (local.set $index (i32.const 0))
     (block $entriesDone (loop $entries
       (br_if $entriesDone (i32.ge_u (local.get $index) (global.get $svgPathEntryCount)))
       (local.set $entry (call $svgPathEntry (local.get $index)))
       (if (i32.and (i32.eqz (i32.load offset=96 (local.get $entry)))
             (call $svgPathReleaseDue (i32.load offset=92 (local.get $entry)))) (then
-        (local.set $contours (i32.load offset=80 (local.get $entry)))
-        (if (local.get $contours) (then
-          (local.set $shared (i32.const 0))
-          (local.set $other (i32.const 0))
-          (block $searched (loop $search
-            (br_if $searched (i32.ge_u (local.get $other) (global.get $svgPathEntryCount)))
-            (if (i32.and (i32.ne (local.get $other) (local.get $index))
-                  (i32.eq (i32.load offset=80 (call $svgPathEntry (local.get $other))) (local.get $contours)))
-              (then (local.set $shared (i32.const 1)) (br $searched)))
-            (local.set $other (i32.add (local.get $other) (i32.const 1))) (br $search)))
-          (if (i32.eqz (local.get $shared)) (then (call $svgHitVectorRelease (local.get $contours))))))
-        (call $svgHitVectorRelease (i32.load offset=84 (local.get $entry)))
-        (call $free (i32.load (local.get $entry)))
-        (call $free (i32.load offset=32 (local.get $entry)))
-        (memory.fill (local.get $entry) (i32.const 0) (i32.const 92))
-        (i32.store offset=96 (local.get $entry) (global.get $SVG_PATH_ENTRY_FREE))
-        (i32.store offset=100 (local.get $entry) (i32.and (i32.add (i32.load offset=100 (local.get $entry)) (i32.const 1)) (i32.const 0x7fff)))
+        (call $svgPathEntryRelease (local.get $index))
         (call $svgPathFreeListPush (local.get $index))
         (local.set $released (i32.const 1))))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $entries)))
@@ -211,6 +187,55 @@
         (if (i32.eqz (i32.and (i32.load offset=96 (call $svgPathEntry (local.get $index))) (global.get $SVG_PATH_ENTRY_FREE)))
           (then (call $svgPathIndexInsert (local.get $index))))
         (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $reindex))))))
+
+  ;; Releases the device records that no epoch of the last
+  ;; SVG_PATH_RELEASE_AGE stamped; a live record keeps its base entry.
+  (func $svgPathDeviceCollect
+    (local $index i32) (local $record i32)
+    (block $devicesDone (loop $devices
+      (br_if $devicesDone (i32.ge_u (local.get $index) (global.get $svgPathDeviceCount)))
+      (local.set $record (call $svgPathDeviceRecord (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (local.get $index))))
+      (if (i32.ge_s (i32.load (local.get $record)) (i32.const 0)) (then
+        (if (call $svgPathReleaseDue (i32.load offset=48 (local.get $record)))
+          (then (call $svgPathDeviceRelease (local.get $index)))
+          (else (call $svgPathMarkUsed (i32.load (local.get $record)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $devices))))
+
+  ;; Releases device record $index (from 0): its tiles, and its index,
+  ;; which takes a new generation and waits on the device free list.
+  (func $svgPathDeviceRelease (param $index i32)
+    (local $record i32)
+    (local.set $record (call $svgPathDeviceRecord (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (local.get $index))))
+    (i32.store (local.get $record) (i32.const -1))
+    (call $free (i32.load offset=56 (local.get $record)))
+    (i32.store offset=56 (local.get $record) (i32.const 0))
+    (i32.store offset=60 (local.get $record) (i32.const 0))
+    (i32.store offset=52 (local.get $record) (i32.and (i32.add (i32.load offset=52 (local.get $record)) (i32.const 1)) (i32.const 0x7fff)))
+    (call $svgPathDeviceFreeListPush (local.get $index)))
+
+  ;; Releases path entry $index: its path text, its dashes, its stroke
+  ;; cells, and its hit contours, which the fill and stroke entries of one
+  ;; path text share: a vector goes when no other entry shares it. The
+  ;; entry becomes free and its index takes a new generation; the caller
+  ;; puts the index on the free list or writes a new entry at it.
+  (func $svgPathEntryRelease (param $index i32)
+    (local $entry i32) (local $contours i32) (local $other i32)
+    (local.set $entry (call $svgPathEntry (local.get $index)))
+    (local.set $contours (i32.load offset=80 (local.get $entry)))
+    (if (local.get $contours) (then
+      (block $searched (loop $search
+        (if (i32.ge_u (local.get $other) (global.get $svgPathEntryCount)) (then
+          (call $svgHitVectorRelease (local.get $contours))
+          (br $searched)))
+        (br_if $searched (i32.and (i32.ne (local.get $other) (local.get $index))
+          (i32.eq (i32.load offset=80 (call $svgPathEntry (local.get $other))) (local.get $contours))))
+        (local.set $other (i32.add (local.get $other) (i32.const 1))) (br $search)))))
+    (call $svgHitVectorRelease (i32.load offset=84 (local.get $entry)))
+    (call $free (i32.load (local.get $entry)))
+    (call $free (i32.load offset=32 (local.get $entry)))
+    (memory.fill (local.get $entry) (i32.const 0) (i32.const 92))
+    (i32.store offset=96 (local.get $entry) (global.get $SVG_PATH_ENTRY_FREE))
+    (i32.store offset=100 (local.get $entry) (i32.and (i32.add (i32.load offset=100 (local.get $entry)) (i32.const 1)) (i32.const 0x7fff))))
 
   ;; Puts released device record $index on the device free list.
   (func $svgPathDeviceFreeListPush (param $index i32)

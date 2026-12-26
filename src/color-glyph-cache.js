@@ -1,6 +1,6 @@
 // Native color-glyph layouts, publication and render jobs. The host retains
 // opaque contexts and textures and executes each requested page job.
-import { createRenderContext, createWebgl2ColorGlyphCachePage, render } from './rasterize.js';
+import { createRenderContext, render } from './rasterize.js';
 import { rasterPlanFailure, releaseRasterPlan } from './raster-plan.js';
 import { createGpuBinding } from './gpu-binding.js';
 import { layoutConstant } from './wasm/layout-table.js';
@@ -46,12 +46,14 @@ export function createColorGlyphCache({ engine, graphicsStateOwner, pathAtlas,
       const state = states.get(handle);
       if (!state) throw new Error(`Native color glyph state ${handle} has no graphics binding`);
       if (state.scratch) await state.scratch.destroy();
-      for (const page of state.pages.values()) page.gpu?.destroy();
       native.gpu_color_state_destroy(handle);
-      if (state.binding) {
-        state.binding.execute();
-        state.binding.close();
+      // The binding of a lost WebGL 2 context releases its native state only.
+      if (state.binding.closed) {
+        states.delete(handle);
+        continue;
       }
+      state.binding.execute();
+      state.binding.close();
       states.delete(handle);
     }
     native.gpu_color_collect(cache, Number(all));
@@ -64,12 +66,17 @@ export function createColorGlyphCache({ engine, graphicsStateOwner, pathAtlas,
       identities.set(context.shared, identity);
     }
     const handle = native.gpu_color_state(cache, identity,
-      Number(context.renderMode === 'high-dynamic-range'), frame.handle,
-      Number(context.kind === 'webgl2'), Number(context.colorFormat === 'rgba16float'));
+      Number(context.renderMode === 'high-dynamic-range'), frame.handle, Number(context.colorFormat === 'rgba16float'));
     let state = states.get(handle);
     if (!state) {
-      state = { scratch: null, pages: new Map(), binding: context.kind === 'webgl2' ? null : createGpuBinding(native, context.device, { label: 'color glyph cache' }) };
+      state = { scratch: null, pages: new Map(), binding: createGpuBinding(native, context.device, { label: 'color glyph cache' }) };
       states.set(handle, state);
+      // The loss of a WebGL 2 context ends the binding; the restored context
+      // gets a new shared state, and with it a new colour glyph state.
+      const binding = state.binding;
+      if (typeof context.device.whenUsable === 'function') {
+        context.device.lost.then((information) => { if (information.reason !== 'destroyed') binding.abandon(); });
+      }
     }
     await retire();
     let pagePointer;
@@ -106,29 +113,12 @@ export function createColorGlyphCache({ engine, graphicsStateOwner, pathAtlas,
         });
       } finally { releaseRasterPlan({ exports: native, plan }); }
       let page = state.pages.get(pageNumber);
-      if (state.binding) {
-        state.binding.beginFrame();
-        const texture = native.gpu_color_copy(handle, state.binding.stream, state.binding.importResource(state.scratch.mainTexture));
-        state.binding.execute();
-        if (flags & COLOR.DEVICE_NEW_PAGE) {
-          page = { image: { kind: 'color-glyph-cache-page', width, height, texture: state.binding.resource(texture) } };
-          state.pages.set(pageNumber, page);
-        }
-      } else {
-        native.gpu_color_copy(handle, 0, 0);
-        if (flags & COLOR.DEVICE_NEW_PAGE) {
-          const gpu = createWebgl2ColorGlyphCachePage(context, width, height);
-          page = { gpu, image: { kind: 'color-glyph-cache-page', width, height, texture: gpu.texture } };
-          state.pages.set(pageNumber, page);
-        }
-        const rectangles = unsigned(handle + COLOR.DEVICE_RECTANGLES);
-        const count = unsigned(handle + COLOR.DEVICE_RECTANGLE_COUNT);
-        const view = new DataView(engine.memory.buffer);
-        page.gpu.copyFrom(state.scratch, Array.from({ length: count }, (_, index) => {
-          const row = rectangles + index * COLOR.RECTANGLE_SIZE;
-          return { x: view.getUint32(row + COLOR.RECTANGLE_X, true), y: view.getUint32(row + COLOR.RECTANGLE_Y, true),
-            width: view.getUint32(row + COLOR.RECTANGLE_WIDTH, true), height: view.getUint32(row + COLOR.RECTANGLE_HEIGHT, true) };
-        }));
+      state.binding.beginFrame();
+      const texture = native.gpu_color_copy(handle, state.binding.stream, state.binding.importResource(state.scratch.mainTexture));
+      state.binding.execute();
+      if (flags & COLOR.DEVICE_NEW_PAGE) {
+        page = { image: { kind: 'color-glyph-cache-page', width, height, texture: state.binding.resource(texture) } };
+        state.pages.set(pageNumber, page);
       }
       native.gpu_color_commit(handle);
     }

@@ -162,7 +162,8 @@
       (br $rows)))
     (if (local.get $arrayRoot)
       (then (global.set $directScenePublishCount (i32.add (global.get $directScenePublishCount) (i32.const 1)))))
-    (call $engineDirectPublishInput (local.get $input) (local.get $length) (local.get $patch) (i32.const 0)))
+    (call $engineDirectPublishInput (local.get $input) (local.get $length) (local.get $patch) (i32.const 0)
+      (select (call $publicationFind (local.get $handle)) (i32.const 0) (i32.eq (local.get $patch) (i32.const -1)))))
 
   ;; Whether $handle is a live DOM publication and $rowRevision the
   ;; revision of its restated rows: the one scene of it
@@ -387,15 +388,20 @@
     (i32.store offset=28 (local.get $value) (local.get $keyLength)))
 
   (func (export "engine_direct_publish") (param $input i32) (param $length i32) (param $patch i32) (result i32)
-    (call $engineDirectPublishInput (local.get $input) (local.get $length) (local.get $patch) (i32.const 0)))
+    (call $engineDirectPublishInput (local.get $input) (local.get $length) (local.get $patch) (i32.const 0) (i32.const 0)))
 
   ;; One authored batch creates an owned source publication. Resource responses
   ;; and frame relocation consume it without submitting authored values again.
   (func (export "engine_authored_prepare") (param $input i32) (param $length i32) (result i32)
     (global.set $directInputPublishCount (i32.add (global.get $directInputPublishCount) (i32.const 1)))
-    (call $engineDirectPublishInput (local.get $input) (local.get $length) (i32.const -1) (i32.const 1)))
+    (call $engineDirectPublishInput (local.get $input) (local.get $length) (i32.const -1) (i32.const 1) (i32.const 0)))
 
-  (func $engineDirectPublishInput (param $input i32) (param $length i32) (param $patch i32) (param $preparing i32) (result i32)
+  ;; $inPlace: the DOM publication whose rows 0 to count - 1 the input's
+  ;; rows 0 to count - 1 lower (engine_direct_publish_scene). The direct
+  ;; publication then borrows those rows and writes its scene fields into
+  ;; them instead of a copy; 0 for any other input.
+  (func $engineDirectPublishInput (param $input i32) (param $length i32) (param $patch i32) (param $preparing i32)
+    (param $inPlace i32) (result i32)
     (local $publication i32) (local $previous i32) (local $count i32) (local $index i32)
     (local $node i32) (local $source i32) (local $pool i32) (local $oldNodes i32)
     (local $oldNode i32) (local $target i32) (local $ok i32) (local $owners i32)
@@ -440,7 +446,7 @@
         (memory.fill (global.get $directPools) (i32.const 0) (i32.const 108))))
     (if (i32.eq (local.get $patch) (i32.const -1))
       (then
-        (local.set $publication (call $directNewPublication (local.get $count)))
+        (local.set $publication (call $directNewPublication (local.get $count) (local.get $inPlace)))
         ;; Frame damage pairs each row with its row in the last painted
         ;; publication ($renderer_engine_damageMapRow, publication @124).
         (if (i32.eqz (local.get $preparing)) (then (call $renderer_engine_damageMapBegin (local.get $count)))))
@@ -470,6 +476,9 @@
             (then
               (local.set $source (call $publicationFind (local.get $source)))
               (if (i32.or (i32.eqz (local.get $source)) (i32.ge_u (local.get $sourceIndex) (i32.load offset=4 (local.get $source))))
+                (then (call $resourceError) (local.set $ok (i32.const 0)) (br $done)))
+              (if (i32.and (i32.ne (local.get $inPlace) (i32.const 0))
+                    (i32.or (i32.ne (local.get $source) (local.get $inPlace)) (i32.ne (local.get $sourceIndex) (local.get $index))))
                 (then (call $resourceError) (local.set $ok (i32.const 0)) (br $done)))
               (local.set $textSource (local.get $source))
               (call $publicationStageCopy (local.get $source) (local.get $sourceIndex))
@@ -502,6 +511,9 @@
                   (then (local.set $ok (i32.const 0)) (br $done)))))
               (local.set $ok (call $directWriteSceneFacts (local.get $node))))
             (else
+              ;; A row lowered from no publication has no row to borrow.
+              (if (local.get $inPlace)
+                (then (call $resourceError) (local.set $ok (i32.const 0)) (br $done)))
               (local.set $revision (i64.const 0))
               (if (i32.and (i32.eq (local.get $patch) (i32.const -1))
                 (i32.eqz (i32.or (local.get $preparing) (local.get $counted))))
@@ -528,27 +540,35 @@
           (call $publicationNoteLowered (local.get $publication) (local.get $index))
           (call $publicationNoteChanged (local.get $publication) (local.get $index)))
       (br_if $done (i32.eqz (local.get $ok)))
-      (if (i32.ne (local.get $patch) (i32.const -1))
+      (if (i32.or (i32.ne (local.get $patch) (i32.const -1)) (i32.ne (local.get $inPlace) (i32.const 0)))
         (then
-          ;; A row whose bytes change size moves the rows after it
-          ;; ($publicationRowResize); the publication keeps every other row.
+          ;; A patch, or a row of a publication that borrows its source's
+          ;; rows, is written over the row. A row whose bytes change size
+          ;; moves the rows after it ($publicationRowResize, in the owner of
+          ;; the rows); the publication keeps every other row.
           (local.set $rowLength (i32.sub (global.get $engineBlockCursor) (global.get $engineRecord)))
-          (if (i32.eqz (call $publicationRowResize (local.get $publication) (local.get $index)
+          (if (i32.eqz (call $publicationRowResize (call $publicationRowsOwner (local.get $publication)) (local.get $index)
                 (i32.load offset=4 (local.get $publication)) (local.get $rowLength)))
             (then (local.set $ok (i32.const 0)) (br $done)))
           (local.set $table (i32.add (i32.load offset=32 (local.get $publication)) (i32.mul (local.get $index) (i32.const 4))))
           (local.set $start (i32.load (local.get $table)))
           (memory.copy (i32.add (i32.load offset=36 (local.get $publication)) (local.get $start))
             (global.get $engineRecord) (local.get $rowLength))
-          (call $directRetainTextSource (local.get $publication) (local.get $index) (local.get $textSource) (local.get $sourceIndex))
-          (br $done)))
-      (local.set $ok (call $publicationAppend (local.get $publication) (local.get $index)))
-      (br_if $done (i32.eqz (local.get $ok)))
+          (if (i32.ne (local.get $patch) (i32.const -1))
+            (then
+              (call $directRetainTextSource (local.get $publication) (local.get $index) (local.get $textSource) (local.get $sourceIndex))
+              (br $done))))
+        (else
+          (local.set $ok (call $publicationAppend (local.get $publication) (local.get $index)))
+          (br_if $done (i32.eqz (local.get $ok)))))
       (call $directRetainTextSource (local.get $publication) (local.get $index) (local.get $textSource) (local.get $sourceIndex))
       ;; Frame damage pairs the row with the previous direct row of the
       ;; same box, and counts it kept when that row holds the same bytes,
       ;; scene facts included, and the same text ($renderer_engine_damageMapRow).
-      (if (i32.and (i32.ne (local.get $predecessor) (i32.const 0)) (i32.ne (local.get $previous) (i32.const 0)))
+      ;; A previous publication that reads the same rows holds this
+      ;; frame's bytes, not its own: its rows pair with nothing.
+      (if (i32.and (i32.and (i32.ne (local.get $predecessor) (i32.const 0)) (i32.ne (local.get $previous) (i32.const 0)))
+            (i32.ne (call $publicationRowsOwner (local.get $previous)) (call $publicationRowsOwner (local.get $publication))))
         (then
           (if (i32.le_u (local.get $predecessor) (i32.load offset=4 (local.get $previous)))
             (then

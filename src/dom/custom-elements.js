@@ -55,11 +55,32 @@ const constructions = new WeakMap();
 let constructionCore = sharedDomCore;
 let nextConstructor = 1;
 
+// The custom element definitions of a core by id. A registry holds its own
+// definitions (#definitions); this table holds them weakly, so the registry
+// of a released document, its definitions and their constructors, with the
+// page code those reach, are collected together, and a process that renders
+// one document after another keeps none of the earlier ones.
+class DefinitionTable {
+  #entries = new Map();
+  #collected = new FinalizationRegistry((id) => {
+    if (this.#entries.get(id)?.deref() === undefined) this.#entries.delete(id);
+  });
+
+  get(id) {
+    return this.#entries.get(id)?.deref();
+  }
+
+  set(id, definition) {
+    this.#entries.set(id, new WeakRef(definition));
+    this.#collected.register(definition, id);
+  }
+}
+
 function coreState(core) {
   let state = coreStates.get(core);
   if (!state) {
     state = {
-      definitions: new Map(),
+      definitions: new DefinitionTable(),
     };
     coreStates.set(core, state);
   }
@@ -503,45 +524,67 @@ function applyConstructionResult(binding, result) {
   binding.element._notifyMutation("state", "defined");
 }
 
-// A collected registry releases its native registry. A definition holds
-// its registry, so only a registry without definitions is collected.
+// A collected registry releases its native registry. The registry and its
+// definitions, which hold it, are collected together.
 const nativeRegistryFinalizer = new FinalizationRegistry(({ coreReference, id }) => {
   coreReference.deref()?.status("custom_registry_release", id);
 });
 
 class CustomElementRegistryRuntime {
+  // Private: a script that reads a registry's own properties (a structured
+  // walk of window.customElements) finds none, as in a browser.
+  #domCore;
+  #nativeRegistry;
+  // The registry's definitions, which the core's table holds weakly.
+  #definitions = new Set();
+  #supportedBuiltIns;
+  #waiting;
+  #reportException;
   constructor({
     core = sharedDomCore,
     supportedBuiltIns = new Map(),
     reportException = globalThis.reportError?.bind(globalThis),
   } = {}) {
-    this._domCore = core;
+    this.#domCore = core;
     // The native registry, made on first use (`_coreRegistry`): a document
     // without a browsing context finds no definition and needs none.
-    this._nativeRegistry = 0;
-    this._supportedBuiltIns = supportedBuiltIns;
-    this._waiting = new Map();
-    this._reportException = reportException ??
+    this.#nativeRegistry = 0;
+    this.#supportedBuiltIns = supportedBuiltIns;
+    this.#waiting = new Map();
+    this.#reportException = reportException ??
       ((error) =>
         queueMicrotask(() => {
           throw error;
         }));
   }
 
+  get _domCore() {
+    return this.#domCore;
+  }
+
+  // The native registry's id, 0 before the first use.
+  get _nativeRegistry() {
+    return this.#nativeRegistry;
+  }
+
+  _reportException(error) {
+    this.#reportException(error);
+  }
+
   get _coreRegistry() {
-    if (this._nativeRegistry !== 0) return this._nativeRegistry;
-    const core = this._domCore;
+    if (this.#nativeRegistry !== 0) return this.#nativeRegistry;
+    const core = this.#domCore;
     const id = core.status("custom_registry_create");
     nativeRegistryFinalizer.register(this, { coreReference: new WeakRef(core), id });
-    this._nativeRegistry = id;
-    for (const [name, interfaceConstructor] of this._supportedBuiltIns) {
+    this.#nativeRegistry = id;
+    for (const [name, interfaceConstructor] of this.#supportedBuiltIns) {
       core.status("custom_registry_builtin", id, ...core.input(name), constructorIdentity(interfaceConstructor));
     }
     return id;
   }
 
   _registerDocument(document) {
-    const core = this._domCore;
+    const core = this.#domCore;
     requireCore(core, document);
     core.status(
       "document_custom_registry_set",
@@ -551,7 +594,7 @@ class CustomElementRegistryRuntime {
   }
 
   *_documents() {
-    const core = this._domCore;
+    const core = this.#domCore;
     for (let index = 0;; index++) {
       const handle = core.handle(
         "custom_registry_document",
@@ -564,7 +607,7 @@ class CustomElementRegistryRuntime {
   }
 
   _installDefinition(name, constructor, extendedTag, observedAttributes) {
-    const core = this._domCore;
+    const core = this.#domCore;
     const { definitions } = coreState(core);
     const id = core.status(
       "custom_registry_define",
@@ -590,16 +633,17 @@ class CustomElementRegistryRuntime {
       },
     };
     definitions.set(id, definition);
-    const waiting = this._waiting.get(name);
+    this.#definitions.add(definition);
+    const waiting = this.#waiting.get(name);
     if (waiting) {
       waiting.resolve(constructor);
-      this._waiting.delete(name);
+      this.#waiting.delete(name);
     }
     return definition;
   }
 
   _beginConstruction(element, definition, mode) {
-    const core = this._domCore;
+    const core = this.#domCore;
     requireCore(core, element);
     const handle = core.handle(
       "custom_construction_begin",
@@ -629,7 +673,7 @@ class CustomElementRegistryRuntime {
   }
 
   _releaseConstruction(token) {
-    const core = this._domCore;
+    const core = this.#domCore;
     const binding = constructionBinding(token, this);
     binding.terminal = tokenState(token);
     core.status(
@@ -654,12 +698,12 @@ class CustomElementRegistryRuntime {
       extendedTag,
       Array.isArray(observed) ? observed.map(String) : [],
     );
-    if (formAssociated) this._domCore.status("custom_definition_form_associated", definition.id);
+    if (formAssociated) this.#domCore.status("custom_definition_form_associated", definition.id);
     for (const document of this._documents()) this.upgrade(document);
   }
 
   _bindingGet(name) {
-    const core = this._domCore;
+    const core = this.#domCore;
     const { definitions } = coreState(core);
     return definitions.get(
       core.status(
@@ -671,7 +715,7 @@ class CustomElementRegistryRuntime {
   }
 
   _bindingSnapshotDefinitions() {
-    const core = this._domCore;
+    const core = this.#domCore;
     const { definitions } = coreState(core);
     const snapshot = [];
     for (let index = 0;; index++) {
@@ -691,7 +735,7 @@ class CustomElementRegistryRuntime {
   }
 
   _bindingGetName(constructor) {
-    const core = this._domCore;
+    const core = this.#domCore;
     const identity = constructors.get(constructor);
     if (identity === undefined) return null;
     const id = core.status(
@@ -703,7 +747,7 @@ class CustomElementRegistryRuntime {
   }
 
   _bindingWhenDefined(normalizedName) {
-    const core = this._domCore;
+    const core = this.#domCore;
     const { definitions } = coreState(core);
     core.status("custom_name_validate", ...core.input(normalizedName));
     const id = core.status(
@@ -717,18 +761,18 @@ class CustomElementRegistryRuntime {
         definition.constructor,
       );
     }
-    let waiting = this._waiting.get(normalizedName);
+    let waiting = this.#waiting.get(normalizedName);
     if (!waiting) {
       let resolve;
       const promise = new Promise((complete) => resolve = complete);
       waiting = { promise, resolve };
-      this._waiting.set(normalizedName, waiting);
+      this.#waiting.set(normalizedName, waiting);
     }
     return waiting.promise;
   }
 
   _definitionForElement(element) {
-    const core = this._domCore;
+    const core = this.#domCore;
     const { definitions } = coreState(core);
     requireCore(core, element);
     return definitions.get(
@@ -741,7 +785,7 @@ class CustomElementRegistryRuntime {
     definition = this._definitionForElement(element),
     construction = false,
   ) {
-    const core = this._domCore;
+    const core = this.#domCore;
     if (!definition) return element;
     return withCustomElementReactions(() => {
       const token = this._beginConstruction(
@@ -817,13 +861,13 @@ class CustomElementRegistryRuntime {
         );
       }
       if (result === CUSTOM_CONSTRUCTION_INVALID_ELEMENT) failure = new TypeError("Custom element constructor returned an invalid element");
-      if (result !== CUSTOM_CONSTRUCTION_DEFINED) this._reportException(failure);
+      if (result !== CUSTOM_CONSTRUCTION_DEFINED) this.#reportException(failure);
       return constructed;
     }, core);
   }
 
   _bindingUpgrade(root) {
-    const core = this._domCore;
+    const core = this.#domCore;
     requireCore(core, root);
     withCustomElementReactions(
       () => core.status("custom_upgrade", root._coreHandle),
@@ -832,14 +876,14 @@ class CustomElementRegistryRuntime {
   }
 
   _construct(element, is = null) {
-    const core = this._domCore;
+    const core = this.#domCore;
     const { definitions } = coreState(core);
     requireCore(core, element);
     // The core sets the element's is value and finds its definition; a
     // registry without a native registry yet has no definition (0).
     const id = core.status(
       "custom_element_create",
-      this._nativeRegistry,
+      this.#nativeRegistry,
       element._coreHandle,
       ...core.nullableInput(is),
       is === null || is === undefined ? 0 : 1,

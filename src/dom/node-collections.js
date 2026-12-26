@@ -1,4 +1,4 @@
-import { createDatasetTrapsBinding } from "./dom-bindings.generated.js";
+import { createDatasetTrapsBinding, recordInstalledBinding } from "./dom-bindings.generated.js";
 import { domCoreForWrapper } from "../dom-wasm/core.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
@@ -186,37 +186,6 @@ function attributeCount(element) {
   return element._domCore.attributeCount(element._coreHandle);
 }
 
-// The index of the first attribute whose qualified name is `name`, after
-// ASCII lowercasing for an HTML element of an HTML document; -1 for none.
-function attributeIndexByName(element, name) {
-  let wanted = String(name);
-  if (element.namespaceURI === HTML_NAMESPACE && element.ownerDocument?._xmlDocument === false) {
-    wanted = wanted.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
-  }
-  const count = attributeCount(element);
-  for (let index = 0; index < count; index += 1) {
-    if (element._domCore.attributeStringAt("attribute_name_at", element._coreHandle, index) === wanted) return index;
-  }
-  return -1;
-}
-
-function attributeIndexByNamespace(element, namespace, localName) {
-  const space = namespace === null || namespace === undefined || namespace === "" ? null : String(namespace);
-  const local = String(localName);
-  const count = attributeCount(element);
-  for (let index = 0; index < count; index += 1) {
-    const core = element._domCore;
-    if ((core.attributeStringAt("attribute_namespace_at", element._coreHandle, index) || null) === space &&
-      core.attributeStringAt("attribute_local_name_at", element._coreHandle, index) === local) return index;
-  }
-  return -1;
-}
-
-function detachAttr(element, attribute) {
-  element.removeAttributeNS(attribute.namespaceURI, attribute.localName);
-  return attribute;
-}
-
 function mapElement(map) {
   const element = mapElements.get(map);
   if (!element) throw new TypeError("Illegal invocation");
@@ -238,18 +207,13 @@ export class NamedNodeMap {
   get length() { return attributeCount(mapElement(this)); }
   item(index) {
     const element = mapElement(this);
-    const position = index >>> 0;
-    return position < attributeCount(element) ? attrAt(element, position) : null;
+    return element._domCore.nodeHandle("attribute_node_item", element._coreHandle, index >>> 0);
   }
   getNamedItem(qualifiedName) {
-    const element = mapElement(this);
-    const index = attributeIndexByName(element, qualifiedName);
-    return index < 0 ? null : attrAt(element, index);
+    return mapElement(this).getAttributeNode(qualifiedName);
   }
   getNamedItemNS(namespace, localName) {
-    const element = mapElement(this);
-    const index = attributeIndexByNamespace(element, namespace, localName);
-    return index < 0 ? null : attrAt(element, index);
+    return mapElement(this).getAttributeNodeNS(namespace, localName);
   }
   setNamedItem(attr) {
     return setAttr(mapElement(this), attr);
@@ -257,17 +221,19 @@ export class NamedNodeMap {
   setNamedItemNS(attr) {
     return setAttr(mapElement(this), attr);
   }
+  // attribute_node_remove_named, attribute_node_remove_ns.
   removeNamedItem(qualifiedName) {
     const element = mapElement(this);
-    const index = attributeIndexByName(element, qualifiedName);
-    if (index < 0) throw new DOMException(`No item with name '${qualifiedName}' was found.`, "NotFoundError");
-    return detachAttr(element, attrAt(element, index));
+    const name = String(qualifiedName);
+    return element._transportAttributeNode("attribute_node_remove_named", () => element._domCore.input(name));
   }
   removeNamedItemNS(namespace, localName) {
     const element = mapElement(this);
-    const index = attributeIndexByNamespace(element, namespace, localName);
-    if (index < 0) throw new DOMException(`No item with namespace '${namespace}' and local name '${localName}' was found.`, "NotFoundError");
-    return detachAttr(element, attrAt(element, index));
+    const core = element._domCore;
+    const namespaceText = namespace === null || namespace === undefined ? "" : String(namespace);
+    const name = String(localName);
+    return element._transportAttributeNode("attribute_node_remove_ns",
+      () => [...core.input(namespaceText), ...core.input(name)]);
   }
   *[Symbol.iterator]() {
     const element = mapElement(this);
@@ -277,6 +243,7 @@ export class NamedNodeMap {
     Object.defineProperty(this.prototype, Symbol.toStringTag, { value: "NamedNodeMap", configurable: true });
   }
 }
+recordInstalledBinding(NamedNodeMap.prototype, "NamedNodeMapFields");
 
 // The supported property names of a NamedNodeMap: its qualified names,
 // without those with an ASCII upper case letter for an HTML element of an
@@ -331,7 +298,7 @@ const namedNodeMapTraps = {
         return { value: attrAt(element, Number(property)), writable: false, enumerable: true, configurable: true };
       }
       if (!(property in target) && mapNames(element).includes(property)) {
-        return { value: attrAt(element, attributeIndexByName(element, property)), writable: false, enumerable: false, configurable: true };
+        return { value: element.getAttributeNode(property), writable: false, enumerable: false, configurable: true };
       }
     }
     return Reflect.getOwnPropertyDescriptor(target, property);

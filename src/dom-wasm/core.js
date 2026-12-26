@@ -2,7 +2,6 @@ import { instantiateRendererCore } from "../wasm/renderer-core-binary.js";
 import { hostNow } from "../host-clock.js";
 import { encodeHostValues } from "../wasm/host-values.js";
 import { domStringCodec } from "./dom-string-transport.js";
-import { LAYOUT_NODE_SIZE } from "../wasm/layout.js";
 import {
   coreTransportPoolKinds,
   EngineFrameInputSize,
@@ -30,6 +29,10 @@ const STYLE_SHEET_DIAGNOSTICS = Object.freeze({
 });
 const MATHML_DIAGNOSTIC_ELEMENT = layoutConstant("MATHML_DIAGNOSTIC_ELEMENT");
 const COLOR_PARSED = layoutConstant("COLOR_PARSED");
+// The input strings whose encoded bytes DomCore.input keeps: up to 1024
+// strings of up to 64 code units.
+const INPUT_CACHE_LIMIT = 1024;
+const INPUT_CACHE_TEXT_LIMIT = 64;
 const COLOR_CURRENT = layoutConstant("COLOR_CURRENT");
 const NODE_STATE_HOVER = layoutConstant("NODE_STATE_HOVER");
 const COMPUTED_CONTEXT_PENDING = layoutConstant("COMPUTED_CONTEXT_PENDING");
@@ -75,13 +78,6 @@ const ERROR_CLASS_TYPE_ERROR = layoutConstant("ERROR_CLASS_TYPE_ERROR");
 const ERROR_CLASS_RANGE_ERROR = layoutConstant("ERROR_CLASS_RANGE_ERROR");
 const ERROR_CLASS_DOM_EXCEPTION = layoutConstant("ERROR_CLASS_DOM_EXCEPTION");
 const SPECIFIED_GRAMMAR_PROPERTY = layoutConstant("SPECIFIED_GRAMMAR_PROPERTY");
-const OBSERVE_CHILD_LIST = layoutConstant("OBSERVE_CHILD_LIST");
-const OBSERVE_ATTRIBUTES = layoutConstant("OBSERVE_ATTRIBUTES");
-const OBSERVE_CHARACTER_DATA = layoutConstant("OBSERVE_CHARACTER_DATA");
-const OBSERVE_SUBTREE = layoutConstant("OBSERVE_SUBTREE");
-const OBSERVE_ATTRIBUTE_OLD_VALUE = layoutConstant("OBSERVE_ATTRIBUTE_OLD_VALUE");
-const OBSERVE_CHARACTER_DATA_OLD_VALUE = layoutConstant("OBSERVE_CHARACTER_DATA_OLD_VALUE");
-const OBSERVE_ATTRIBUTE_FILTER = layoutConstant("OBSERVE_ATTRIBUTE_FILTER");
 const COLOR_RGBA_SIZE = layoutConstant("COLOR_RGBA_SIZE");
 const COLOR_RGBA_R = layoutConstant("COLOR_RGBA_R");
 const COLOR_RGBA_G = layoutConstant("COLOR_RGBA_G");
@@ -204,6 +200,11 @@ function wasmExportFailureState(name, args, memory, exports) {
       transientCurrent: global("abi_transient_current_value"),
       transientPrevious: global("abi_transient_previous_value"),
       recordOwnedHead: global("abi_record_owned_head_value"),
+    },
+    cascadePlanCache: {
+      count: global("abi_cascade_plan_cache_count_value"),
+      bytes: global("abi_cascade_plan_cache_bytes_value"),
+      evictions: global("abi_cascade_plan_cache_evictions_value"),
     },
   };
 }
@@ -571,6 +572,13 @@ class SceneBuildBox {
 // A registration ends exactly once: by its finalizer, by
 // `releaseCollectedWrappers` once its WeakRef is cleared, or by `dispose`,
 // which cancels it because the disposal frees the handle.
+// A collected tree anchor (DomCore.anchorTree) leaves anchorsByRoot, unless
+// the entry names a newer anchor of the same root.
+const treeAnchorFinalizer = new FinalizationRegistry(({ coreReference, rootHandle, reference }) => {
+  const core = coreReference.deref();
+  if (core?.anchorsByRoot.get(rootHandle) === reference) core.anchorsByRoot.delete(rootHandle);
+});
+
 const wrapperFinalizer = typeof FinalizationRegistry === "function"
   ? new FinalizationRegistry(({ coreReference, handle, entry }) => {
     coreReference.deref()?.releaseWrapperRegistration(handle, entry);
@@ -634,6 +642,8 @@ export class DomCore {
   constructor() {
     const instance = instantiateRendererCore();
     this.memory = instance.exports.memory;
+    this._inputBytes = new Map();
+    this._mediaEnvironmentValues = null;
     this.growthListeners = new Set();
     // The operations of the core and of its engine (loader.js), which share
     // the output registers.
@@ -778,8 +788,18 @@ export class DomCore {
     return pointer;
   }
 
+  // Short strings (property names, keywords) repeat across operations: their
+  // encoded bytes are kept (INPUT_CACHE_LIMIT).
   input(value) {
-    return this.byteInput(this.encoder.encode(String(value)), true);
+    const text = String(value);
+    if (text.length > INPUT_CACHE_TEXT_LIMIT) return this.byteInput(this.encoder.encode(text), true);
+    let bytes = this._inputBytes.get(text);
+    if (bytes === undefined) {
+      if (this._inputBytes.size === INPUT_CACHE_LIMIT) this._inputBytes.clear();
+      bytes = this.encoder.encode(text);
+      this._inputBytes.set(text, bytes);
+    }
+    return this.byteInput(bytes, true);
   }
 
   byteInput(bytes, utf8Encoded = false) {
@@ -1326,7 +1346,7 @@ export class DomCore {
 
   createCdata(documentHandle, data) {
     return this.handle(
-      "node_create_cdata",
+      "document_create_cdata_section",
       documentHandle,
       ...this.input(data),
     );
@@ -1338,7 +1358,7 @@ export class DomCore {
 
   createProcessingInstruction(documentHandle, target, data) {
     return this.handle(
-      "node_create_processing_instruction",
+      "document_create_processing_instruction",
       documentHandle,
       ...this.input(target),
       ...this.input(data),
@@ -1424,6 +1444,10 @@ export class DomCore {
   // the handle of a document that a disposal ends, whether the host
   // disposed it or the collector took its wrapper.
   documentDisposalListeners = new Set();
+  // Each listener(documentHandle) runs before a disposal frees the
+  // document's tree: a record that retains nodes of the tree releases them
+  // while they live (a TreeWalker's root and current node).
+  documentPredisposalListeners = new Set();
 
   // The wrappers of the nodes in a document's tree, keyed by the document's
   // wrapper. A script can reach a connected node through its document at
@@ -1477,20 +1501,114 @@ export class DomCore {
     return this.wrapperFor(this.handle("node_by_identifier", documentHandle, identifier));
   }
 
-  // Settles the wrappers of the subtree of `rootHandle`, which entered or
-  // left a document tree, against the tree: the core lists the nodes of the
-  // subtree with a host reference (node_retained_subtree), which include
-  // every node with a wrapper. The subtree shares one root, so one
-  // connectedness holds for all of them.
-  updateConnectedWrappers(rootHandle) {
-    const documentWrapper = this.connectedDocumentWrapper(rootHandle);
-    const count = this.status("node_retained_subtree", rootHandle);
-    if (count <= 0) return;
+  // The live wrappers of the nodes with a host reference in the
+  // shadow-including subtree of `handle` (node_retained_subtree), which
+  // include every node with a wrapper.
+  retainedWrappers(handle) {
+    const count = this.status("node_retained_subtree", handle);
+    if (count <= 0) return [];
     const view = this.output("node_retained_subtree");
+    const wrappers = [];
     for (let index = 0; index < count; index += 1) {
       const wrapper = this.wrapperByHandle.get(view.getBigUint64(index * BigUint64Array.BYTES_PER_ELEMENT, true))?.deref();
-      if (wrapper !== undefined) this.holdConnectedWrapper(wrapper, documentWrapper);
+      if (wrapper !== undefined) wrappers.push(wrapper);
     }
+    return wrappers;
+  }
+
+  // Settles the wrappers of the subtree of `rootHandle`, which entered or
+  // left a tree, against the tree it is in now. The subtree shares one
+  // root, so one connectedness holds for all of them: a connected subtree's
+  // wrappers live with their document's tree, and a detached subtree's
+  // wrappers hold the anchor of their tree when it has a listened node.
+  updateConnectedWrappers(rootHandle) {
+    const documentWrapper = this.connectedDocumentWrapper(rootHandle);
+    const wrappers = this.retainedWrappers(rootHandle);
+    for (const wrapper of wrappers) this.holdConnectedWrapper(wrapper, documentWrapper);
+    if (documentWrapper !== undefined) {
+      this.anchorsByRoot.delete(rootHandle);
+      for (const wrapper of wrappers) this.setWrapperAnchor(wrapper, null);
+      return;
+    }
+    const treeRoot = this.handle("node_root", rootHandle, 1);
+    if (treeRoot !== rootHandle) this.anchorsByRoot.delete(rootHandle);
+    const anchor = this.anchorOfRoot(treeRoot);
+    if (anchor === undefined && wrappers.some((wrapper) => this.listenedWrappers.has(wrapper))) {
+      // The tree's other wrappers hold the new anchor too: anchorTree
+      // visits the whole tree, this subtree with it.
+      this.anchorTree(treeRoot);
+      return;
+    }
+    for (const wrapper of wrappers) this.setWrapperAnchor(wrapper, anchor ?? null);
+  }
+
+  // The retention of listened nodes outside a document tree. A listened
+  // node (one with an event listener or an event handler) keeps its
+  // wrapper, since its listeners' callbacks and handler records live in
+  // host state keyed by that wrapper (src/dom/events.js): a new wrapper of
+  // the node would not know them. A connected listened node lives with its
+  // document's tree (connectedWrappersByDocument). A detached one lives
+  // while any node of its shadow-including tree can reach it: each live
+  // wrapper of a detached tree with a listened node holds the tree's anchor
+  // { listened }, and the anchor holds the listened wrappers of the tree.
+  // A removed subtree that nothing reaches is collected with its listened
+  // nodes and their listeners, as a browser collects it; a document never
+  // holds the nodes that left it. `anchorsByRoot` finds the anchor of a
+  // tree by its root handle, for a wrapper made later in that tree; its
+  // entries are weak, and a collected anchor's entry is deleted.
+  listenedWrappers = new WeakSet();
+  treeAnchors = new WeakMap();
+  anchorsByRoot = new Map();
+
+  anchorOfRoot(rootHandle) {
+    const reference = this.anchorsByRoot.get(rootHandle);
+    const anchor = reference?.deref();
+    if (reference !== undefined && anchor === undefined) this.anchorsByRoot.delete(rootHandle);
+    return anchor;
+  }
+
+  // The anchor of the detached tree whose root is `rootHandle`, made with
+  // every live wrapper of the tree holding it when the tree has none.
+  anchorTree(rootHandle) {
+    const existing = this.anchorOfRoot(rootHandle);
+    if (existing !== undefined) return existing;
+    const anchor = { listened: new Set() };
+    const reference = new WeakRef(anchor);
+    this.anchorsByRoot.set(rootHandle, reference);
+    treeAnchorFinalizer.register(anchor, { coreReference: new WeakRef(this), rootHandle, reference });
+    for (const wrapper of this.retainedWrappers(rootHandle)) this.setWrapperAnchor(wrapper, anchor);
+    return anchor;
+  }
+
+  // Makes `wrapper` hold `anchor` (null: no anchor), and moves its
+  // listened state from its previous anchor.
+  setWrapperAnchor(wrapper, anchor) {
+    const previous = this.treeAnchors.get(wrapper);
+    if (previous === anchor) return;
+    previous?.listened.delete(wrapper);
+    if (anchor === null) {
+      this.treeAnchors.delete(wrapper);
+      return;
+    }
+    this.treeAnchors.set(wrapper, anchor);
+    if (this.listenedWrappers.has(wrapper)) anchor.listened.add(wrapper);
+  }
+
+  // A node wrapper gained its first listener or handler (`listened`), or
+  // lost its last one.
+  setNodeListened(wrapper, listened) {
+    if (!listened) {
+      this.listenedWrappers.delete(wrapper);
+      this.treeAnchors.get(wrapper)?.listened.delete(wrapper);
+      return;
+    }
+    if (this.listenedWrappers.has(wrapper)) return;
+    this.listenedWrappers.add(wrapper);
+    const handle = wrapper._coreHandle;
+    if (this.status("node_is_connected", handle) === 1) return;
+    const anchor = this.anchorTree(this.handle("node_root", handle, 1));
+    this.setWrapperAnchor(wrapper, anchor);
+    anchor.listened.add(wrapper);
   }
 
   registerDocumentWrapper(wrapper, handle) {
@@ -1597,6 +1715,11 @@ export class DomCore {
     // The wrapper of a node in a document's tree lives with that tree.
     if (ownerHandle !== 0n && this.status("node_is_connected", handle) === 1) {
       this.holdConnectedWrapper(wrapper, this.wrapperByHandle.get(ownerHandle)?.deref());
+    } else if (this.anchorsByRoot.size !== 0) {
+      // The wrapper of a node in a detached tree with a listened node holds
+      // the tree's anchor.
+      const anchor = this.anchorOfRoot(this.handle("node_root", handle, 1));
+      if (anchor !== undefined) this.setWrapperAnchor(wrapper, anchor);
     }
     return wrapper;
   }
@@ -2129,6 +2252,17 @@ export class DomCore {
   // The media environment of a style system (media_environment_set
   // reads its keywords).
   mediaEnvironmentSet(environment) {
+    // The environment is core state that only this operation sets: an
+    // unchanged environment is not set again.
+    const values = [
+      environment.viewportWidth, environment.viewportHeight, String(environment.mediaType),
+      String(environment.colorScheme), environment.reducedMotion ? 1 : 0, String(environment.colorGamut),
+      String(environment.dynamicRange), String(environment.hoverCapability), String(environment.pointerAccuracy),
+      String(environment.scrollbarStyle), String(environment.forcedColors ?? "none"),
+    ];
+    const previous = this._mediaEnvironmentValues;
+    if (previous !== null && values.every((value, index) => Object.is(value, previous[index]))) return;
+    this._mediaEnvironmentValues = values;
     this.status(
       "media_environment_set",
       environment.viewportWidth,
@@ -2246,6 +2380,7 @@ export class DomCore {
   // the display:contents and slot elements the tree expanded (no box).
   // Decode transient box metadata here. Text remains in the publication's
   // retained native arena and is decoded only when a facade reader asks.
+  // The result's `boxes` is a function that gives the boxes.
   sceneBuild(rootHandle, viewport, publication) {
     const count = this.status(
       viewport ? "scene_build_viewport" : "scene_build",
@@ -2253,47 +2388,63 @@ export class DomCore {
     );
     const output = this.output(viewport ? "scene_build_viewport" : "scene_build");
     const arena = this.exports.scene_text_arena_pointer();
-    const boxes = new Array(count);
-    // The child lists follow the boxes, outside the output.
-    const childBase = output.pointer + count * SceneBuildBoxSize;
     const field = SceneBuildBoxFields;
-    const view = output;
     const memory = output.memory();
+    // The rows and the child lists that follow them, copied: the next build
+    // writes over them. A caller that reads the publication alone (the
+    // transition planning of a read) never decodes them.
+    const childBase = output.pointer + count * SceneBuildBoxSize;
+    let childTotal = 0;
     for (let index = 0; index < count; index += 1) {
-      // Decoded field by field into its final shape: the generated reader
-      // would build an intermediate object per box, and a text page has
-      // thousands of boxes per build.
       const pointer = index * SceneBuildBoxSize;
-      const childOffset = view.getUint32(pointer + field.childOffset, true);
-      const childCount = view.getUint32(pointer + field.childCount, true);
-      const children = new Array(childCount);
-      for (let child = 0; child < childCount; child += 1) {
-        children[child] = memory.getUint32(childBase + (childOffset + child) * Uint32Array.BYTES_PER_ELEMENT, true);
-      }
-      const textPointer = view.getUint32(pointer + field.textPointer, true);
-      const textLength = view.getUint32(pointer + field.textLength, true);
-      const hasText = textPointer !== 0 || textLength !== 0;
-      const owner = view.getInt32(pointer + field.owner, true);
-      boxes[index] = new SceneBuildBox(
-        view.getUint8(pointer + field.kind),
-        view.getUint8(pointer + field.display),
-        view.getUint16(pointer + field.flags, true),
-        owner < 0 ? undefined : owner,
-        view.getBigUint64(pointer + field.handle, true),
-        view.getBigUint64(pointer + field.context, true),
-        children,
-        view.getBigUint64(pointer + field.stableId, true),
-        view.getBigUint64(pointer + field.sourceRevision, true),
-        hasText ? textPointer - arena : 0,
-        hasText ? textLength : 0,
-        view.getUint8(pointer + field.whiteSpace),
-        view.getUint8(pointer + field.textTransform),
-        view.getUint32(pointer + field.font, true),
-        view.getFloat64(pointer + field.letterSpacing, true),
-        view.getUint8(pointer + field.host),
-        hasText ? publication : null,
-      );
+      const end = output.getUint32(pointer + field.childOffset, true) + output.getUint32(pointer + field.childCount, true);
+      if (end > childTotal) childTotal = end;
     }
+    const rowBytes = memory.memoryBytes(output.pointer, count * SceneBuildBoxSize);
+    const childBytes = memory.memoryBytes(childBase, childTotal * Uint32Array.BYTES_PER_ELEMENT);
+    let decoded = null;
+    const decode = () => {
+      if (decoded !== null) return decoded;
+      const view = new DataView(rowBytes.buffer);
+      const children = new DataView(childBytes.buffer);
+      decoded = new Array(count);
+      for (let index = 0; index < count; index += 1) {
+        // Decoded field by field into its final shape: the generated reader
+        // would build an intermediate object per box, and a text page has
+        // thousands of boxes per build.
+        const pointer = index * SceneBuildBoxSize;
+        const childOffset = view.getUint32(pointer + field.childOffset, true);
+        const childCount = view.getUint32(pointer + field.childCount, true);
+        const childList = new Array(childCount);
+        for (let child = 0; child < childCount; child += 1) {
+          childList[child] = children.getUint32((childOffset + child) * Uint32Array.BYTES_PER_ELEMENT, true);
+        }
+        const textPointer = view.getUint32(pointer + field.textPointer, true);
+        const textLength = view.getUint32(pointer + field.textLength, true);
+        const hasText = textPointer !== 0 || textLength !== 0;
+        const owner = view.getInt32(pointer + field.owner, true);
+        decoded[index] = new SceneBuildBox(
+          view.getUint8(pointer + field.kind),
+          view.getUint8(pointer + field.display),
+          view.getUint16(pointer + field.flags, true),
+          owner < 0 ? undefined : owner,
+          view.getBigUint64(pointer + field.handle, true),
+          view.getBigUint64(pointer + field.context, true),
+          childList,
+          view.getBigUint64(pointer + field.stableId, true),
+          view.getBigUint64(pointer + field.sourceRevision, true),
+          hasText ? textPointer - arena : 0,
+          hasText ? textLength : 0,
+          view.getUint8(pointer + field.whiteSpace),
+          view.getUint8(pointer + field.textTransform),
+          view.getUint32(pointer + field.font, true),
+          view.getFloat64(pointer + field.letterSpacing, true),
+          view.getUint8(pointer + field.host),
+          hasText ? publication : null,
+        );
+      }
+      return decoded;
+    };
     // Rows and child lists are build-owned; the readers below may rotate
     // transient memory without affecting them.
     const expansionCount = this.status("scene_expansion_count");
@@ -2305,7 +2456,8 @@ export class DomCore {
       direction: this.string("scene_root_direction_keyword"),
       writingMode: this.string("scene_root_writing_mode_keyword"),
     };
-    return { boxes, expansions, rootContext };
+    // `boxes()` decodes the scene boxes on its first call.
+    return { boxes: decode, expansions, rootContext };
   }
 
   // The canvas background the last build propagated from the html root
@@ -2452,14 +2604,11 @@ export class DomCore {
     return this.string("css_sheet_flatten", ...this.input(source), ...this.valueListInput(pieces));
   }
 
-  // The ranges of an @font-face unicode-range descriptor value as a
-  // Uint32Array of {start, end} scalar pairs, sorted and disjoint, or null
-  // for an invalid descriptor, which Chrome ignores.
-  fontUnicodeRanges(text) {
-    const count = this.status("font_unicode_range_parse", ...this.input(text));
-    if (count < 0) return null;
-    if (count === 0) return new Uint32Array(0);
-    return new Uint32Array(this.outputBytes("font_unicode_range_parse", 0, count * UNICODE_RANGE_SIZE).buffer);
+  // The scalar ranges of the face of @font-face rule `rule`
+  // (font_face_unicode_ranges): {start, end} pairs.
+  fontFaceUnicodeRanges(rule) {
+    const count = this.status("font_face_unicode_ranges", rule);
+    return new Uint32Array(this.outputBytes("font_face_unicode_ranges", 0, count * UNICODE_RANGE_SIZE).buffer);
   }
 
   cascadeBegin() {
@@ -2680,53 +2829,6 @@ export class DomCore {
     }
   }
 
-  // Capture the layout-used values CSSOM exposes for absolutely positioned
-  // ::before and ::after boxes (computed_pseudo_capture selects them and
-  // derives the values). The snapshot is renderer-owned like sampled
-  // animation values; the native view accepts it only while the element's
-  // cascade generation still matches. `generatedRows` lists the scene's
-  // ::before and ::after boxes as `{ row, element }`, the element being the
-  // originating element of the same serialization; serializeToScene gives
-  // them as generatedBoxRows.
-  captureComputedPseudos(engine, owner, nodes, boxes, generatedRows) {
-    if (!Array.isArray(generatedRows)) {
-      throw new TypeError(
-        `captureComputedPseudos needs the scene's generatedBoxRows; got ${String(generatedRows)}. ` +
-          "Pass serialized.generatedBoxRows of serializeToScene() in the scene.",
-      );
-    }
-    this.status("computed_pseudos_clear", owner);
-    const base = engine.exports.layout_buffer_base();
-    for (const { row: index, element } of generatedRows) {
-      if (element._domCore !== this) continue;
-      const ownerIndex = nodes[index].generatedOwnerIndex;
-      const box = boxes[index];
-      const containingBox = boxes[ownerIndex];
-      if (!box || !containingBox) continue;
-      let record = base + index * LAYOUT_NODE_SIZE;
-      let containingRecord = base + ownerIndex * LAYOUT_NODE_SIZE;
-      if (engine.memory !== this.memory) {
-        const bytes = new Uint8Array(2 * LAYOUT_NODE_SIZE);
-        bytes.set(new Uint8Array(engine.memory.buffer, record, LAYOUT_NODE_SIZE));
-        bytes.set(new Uint8Array(engine.memory.buffer, containingRecord, LAYOUT_NODE_SIZE), LAYOUT_NODE_SIZE);
-        [record] = this.byteInput(bytes);
-        containingRecord = record + LAYOUT_NODE_SIZE;
-      }
-      this.status(
-        "computed_pseudo_capture",
-        owner,
-        element._coreHandle,
-        // src/dom/serialize.js packs the box kind into the low byte.
-        nodes[index]._coreBox & 0xff,
-        record,
-        containingRecord,
-        box.x, box.y, box.w, box.h, box.cw, box.ch,
-        containingBox.x, containingBox.y, containingBox.w, containingBox.h,
-      );
-    }
-  }
-
-
   remapComputedSamples(owner, indexMap) {
     const pointer = this.status("abi_allocate", indexMap.size * INDEX_REMAP_SIZE);
     const view = new DataView(this.refreshBytes().buffer);
@@ -2896,6 +2998,20 @@ export class DomCore {
     }
     this.status("engine_record_published_row", stableId, sourceRevision);
     return this.outputBytes("engine_record_published_row");
+  }
+
+  // The recorded definition of SVG path `index` of plan inputs that
+  // another core prepared (svg_path_plan_define).
+  svgPathPlanDefine(index, path, fillRule, stroke = null) {
+    const input = this.input(path);
+    const dashArray = Float64Array.from(stroke?.dashArray ?? []);
+    const dashes = dashArray.length
+      ? this.byteInput(new Uint8Array(dashArray.buffer))[0]
+      : 0;
+    return this.status("svg_path_plan_define", index, ...input, Number(fillRule === "evenodd"),
+      Number(stroke !== null), stroke?.width ?? 0, stroke?.cap ?? 0,
+      stroke?.join ?? 0, stroke?.miterLimit ?? 4, dashes, dashArray.length,
+      stroke?.dashPhase ?? 0);
   }
 
   svgPathRegister(path, fillRule, stroke = null) {
@@ -3103,21 +3219,6 @@ export class DomCore {
     return id;
   }
 
-  observe(observerId, handle, options) {
-    const flags = (options.childList ? OBSERVE_CHILD_LIST : 0) | (options.attributes ? OBSERVE_ATTRIBUTES : 0) |
-      (options.characterData ? OBSERVE_CHARACTER_DATA : 0) | (options.subtree ? OBSERVE_SUBTREE : 0) |
-      (options.attributeOldValue ? OBSERVE_ATTRIBUTE_OLD_VALUE : 0) |
-      (options.characterDataOldValue ? OBSERVE_CHARACTER_DATA_OLD_VALUE : 0) |
-      (options.attributeFilter ? OBSERVE_ATTRIBUTE_FILTER : 0);
-    this.status(
-      "observer_observe",
-      observerId,
-      handle,
-      flags,
-      ...this.nullableInput(options.attributeFilter?.join("\n")),
-    );
-  }
-
   // An observer that observes a node stays alive while its document does.
   retainObserver(observer) {
     this.observersById.set(observer._id, new WeakRef(observer));
@@ -3248,6 +3349,7 @@ export class DomCore {
       this,
       documentHandle,
     );
+    for (const listener of this.documentPredisposalListeners) listener(documentHandle);
     const documentEntry = this.documentFinalizerEntries.get(documentHandle);
     if (documentEntry) {
       this.documentFinalizerEntries.delete(documentHandle);

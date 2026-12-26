@@ -1,6 +1,6 @@
 import { sharedDomCore } from "../dom-wasm/core.js";
 import { createEventBindings } from "./dom-bindings.generated.js";
-import { enterComponentCode } from "./component-code.js";
+import { componentCodeDocument, enterComponentCode } from "./component-code.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 import { nodeMember } from "./node-members.js";
 
@@ -31,15 +31,11 @@ const targetsByCore = new WeakMap();
 // wrapper. A collected wrapper would lose them while the native target keeps
 // the listeners, and a new wrapper of the node would dispatch identities it
 // does not know. A node wrapper with a registered listener therefore stays
-// alive while its document wrapper does, until its last registration is
-// released: by removal, or by the disposal of its document. Every node
-// wrapper keeps its document wrapper (_documentRetention), so a document that
-// nothing else reaches is collected with its listened nodes, and its
-// finalizer disposes it.
-const listenedNodesByDocument = new WeakMap();
-function listenedNodeDocument(target) {
-  return target._documentRetention ?? target;
-}
+// alive while any node of its tree can reach it, until its last registration
+// is released: by removal, or by the disposal of its document
+// (DomCore.setNodeListened). A removed subtree that nothing reaches is
+// collected with its listened nodes, and a document that nothing reaches
+// with its tree; its finalizer disposes it.
 let nextCallbackIdentity = 1;
 let nextEventIdentity = 1n;
 const targetFinalizer = new FinalizationRegistry(({ core, handle }) => {
@@ -56,7 +52,12 @@ function targetBinding(target, core = targetCore(target)) {
   let binding = bindings?.get(target);
   if (binding) return binding;
   if (!bindings) bindingsByCore.set(core, bindings = new WeakMap());
-  const handle = core.handle("event_target_acquire", target._coreHandle ?? 0n);
+  // A target whose core record has its own event target (an Animation's,
+  // animation_event_target) takes that one, which every host object of the
+  // record shares.
+  const handle = typeof target._acquireEventTarget === "function"
+    ? target._acquireEventTarget()
+    : core.handle("event_target_acquire", target._coreHandle ?? 0n);
   binding = {
     core,
     handle,
@@ -78,7 +79,7 @@ function releaseRegistration(binding, handle) {
   const entry = binding.registrations.get(handle);
   if (!entry) return;
   binding.registrations.delete(handle);
-  if (binding.registrations.size === 0) listenedNodesByDocument.get(listenedNodeDocument(binding.target))?.delete(binding.target);
+  if (binding.registrations.size === 0 && binding.target._coreHandle) binding.core.setNodeListened(binding.target, false);
   const identity = binding.callbacks.get(entry.identity);
   identity.references--;
   if (identity.references === 0) {
@@ -109,17 +110,6 @@ function prepareEventDisposal(core, documentHandle) {
       }
     }
   };
-}
-
-// Adoption gives a node wrapper another document: a listened node moves to
-// the listened nodes of that document.
-export function moveListenedNode(target, previousDocument, document) {
-  const previous = listenedNodesByDocument.get(previousDocument ?? target);
-  if (!previous?.delete(target)) return;
-  const owner = document ?? target;
-  let listenedNodes = listenedNodesByDocument.get(owner);
-  if (!listenedNodes) listenedNodesByDocument.set(owner, listenedNodes = new Set());
-  listenedNodes.add(target);
 }
 
 export function normalizeListenerOptions(options) {
@@ -160,12 +150,7 @@ function addListener(target, eventType, callback, normalized) {
   binding.identities.set(callback, identity);
   const entry = { identity, type: eventType, capture: normalized.capture, signal: normalized.signal, abortHandler: null };
   binding.registrations.set(handle, entry);
-  if (target._coreHandle) {
-    const document = listenedNodeDocument(target);
-    let listenedNodes = listenedNodesByDocument.get(document);
-    if (!listenedNodes) listenedNodesByDocument.set(document, listenedNodes = new Set());
-    listenedNodes.add(target);
-  }
+  if (target._coreHandle) binding.core.setNodeListened(target, true);
   if (entry.signal) {
     entry.abortHandler = () =>
       removeEventListener(target, eventType, callback, {
@@ -239,6 +224,12 @@ function eventState(event) {
   const state = eventStates.get(event);
   if (state === undefined) throw new TypeError("Illegal invocation: the receiver is not an Event");
   return state;
+}
+
+// The currentTime and timelineTime of AnimationPlaybackEvent `event` in its
+// core state (event_state_playback_fields), which a module's listener reads.
+export function setAnimationPlaybackFields(event, currentTime, timelineTime) {
+  stateCore.status("event_state_playback_fields", eventState(event).stateHandle, currentTime ?? NaN, timelineTime ?? NaN);
 }
 
 // Whether `value` is an Event of Sandom (any of its interfaces).
@@ -410,9 +401,11 @@ function dispatch(target, event, reportException, targetOverride = null) {
   const windowDocument = document ?? (target.document?.defaultView === target ? target.document : null);
   const pageClock = windowDocument?._clock ?? null;
   if (pageClock !== null && state.clock !== pageClock) stampEventTime(event, pageClock);
-  // The document whose node, window or media query list the event targets.
-  // Its listeners run as its component code (src/dom/component-code.js).
-  const listenerDocument = windowDocument ?? target._document ?? null;
+  // The document whose node, window or media query list the event targets,
+  // else, for a target of no document (an EventTarget that a page
+  // constructed), the document whose code dispatches it. Its listeners run
+  // as its component code (src/dom/component-code.js).
+  const listenerDocument = windowDocument ?? target._document ?? componentCodeDocument();
   // A listener exception goes to the reporter of that document (its scripts
   // report it as an error event at the window), else to the realm's
   // reportError.
@@ -502,7 +495,9 @@ function dispatch(target, event, reportException, targetOverride = null) {
         ? current.related
         : state.relatedTarget;
       if (owner !== HOST_LISTENER_OWNER) {
-        const deliver = droneListenerDeliveries.get(document ?? windowDocument);
+        // A target that is not a node (an Animation) names the document
+        // whose dom page serves its listeners (_eventDocument).
+        const deliver = droneListenerDeliveries.get(document ?? windowDocument ?? target._eventDocument);
         if (deliver === undefined) {
           throw new Error(`dispatchEvent: the dispatch of "${state.type}" reached a listener of dom module owner ${owner}, ` +
             "and the document has no dom page to give it to");
@@ -715,6 +710,11 @@ function defineEventInterface(Interface, name, constants = {}) {
   }
 }
 
+// The states of the events that document.createEvent() made and no
+// initEvent() (or initCustomEvent()) initialized yet: the DOM's
+// "initialized flag" unset. Their dispatch throws InvalidStateError.
+const uninitializedEventStates = new WeakSet();
+
 // DOM "initialize" of initEvent() and initCustomEvent(): the core leaves an
 // event that is dispatched as it is (false) and resets the flags of another
 // (event_state_initialize), whose type and target the host then sets.
@@ -722,6 +722,7 @@ function reinitializeEvent(state, type, bubbles, cancelable) {
   if (stateCore.status("event_state_initialize", state.stateHandle, bubbles ? 1 : 0, cancelable ? 1 : 0) === 0) {
     return false;
   }
+  uninitializedEventStates.delete(state);
   state.target = null;
   state.originalTarget = null;
   state.type = type;
@@ -921,6 +922,41 @@ export const SDMouseEvent = class MouseEvent extends SDUIEvent {
   get clientY() {
     return this.#clientY;
   }
+  get x() {
+    return this.#clientX;
+  }
+  get y() {
+    return this.#clientY;
+  }
+  // pageX and pageY (CSSOM View §12.1): the client point plus the scroll
+  // position of the target's document.
+  get pageX() {
+    return this.#clientX + this.#documentScroll("scrollLeft");
+  }
+  get pageY() {
+    return this.#clientY + this.#documentScroll("scrollTop");
+  }
+  // offsetX and offsetY (CSSOM View §12.1): during the dispatch, the point
+  // relative to the padding edge of the target's box; otherwise pageX and
+  // pageY.
+  get offsetX() {
+    return this.#offset()?.[0] ?? this.pageX;
+  }
+  get offsetY() {
+    return this.#offset()?.[1] ?? this.pageY;
+  }
+  #offset() {
+    const target = this.target;
+    if (eventState(this).handle === 0n || !isNode(target) || nodeMember(target, "nodeType") !== 1) return null;
+    if (mouseEventOffset === null) throw new Error("MouseEvent.offsetX: the layout getters are not loaded; load src/dom/layout-getters.js, which gives the offset of a target's box.");
+    return mouseEventOffset(target, this.#clientX, this.#clientY);
+  }
+  #documentScroll(member) {
+    const target = this.target;
+    if (!isNode(target)) return 0;
+    const scrolling = nodeMember(target, "ownerDocument")?.scrollingElement ?? null;
+    return scrolling === null ? 0 : scrolling[member];
+  }
   get ctrlKey() {
     return this.#modifiers.has("Control");
   }
@@ -1035,6 +1071,37 @@ export const SDPointerEvent = class PointerEvent extends SDMouseEvent {
   }
 };
 defineEventInterface(SDPointerEvent, "PointerEvent");
+
+// WheelEvent (UI Events §5.2): the scroll amounts of a wheel, in the unit
+// of `deltaMode`.
+export const SDWheelEvent = class WheelEvent extends SDMouseEvent {
+  #deltaX;
+  #deltaY;
+  #deltaZ;
+  #deltaMode;
+  constructor(type, eventInitDict = undefined) {
+    if (arguments.length < 1) throw missingArgument("WheelEvent");
+    const init = dictionaryArgument("WheelEvent", eventInitDict);
+    super(type, init);
+    this.#deltaX = toDouble("WheelEvent", "deltaX", init.deltaX);
+    this.#deltaY = toDouble("WheelEvent", "deltaY", init.deltaY);
+    this.#deltaZ = toDouble("WheelEvent", "deltaZ", init.deltaZ);
+    this.#deltaMode = toUnsignedLong(init.deltaMode);
+  }
+  get deltaX() {
+    return this.#deltaX;
+  }
+  get deltaY() {
+    return this.#deltaY;
+  }
+  get deltaZ() {
+    return this.#deltaZ;
+  }
+  get deltaMode() {
+    return this.#deltaMode;
+  }
+};
+defineEventInterface(SDWheelEvent, "WheelEvent", { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
 
 export const SDKeyboardEvent = class KeyboardEvent extends SDUIEvent {
   #modifiers;
@@ -1302,6 +1369,7 @@ export const eventInterfaces = Object.freeze({
   FocusEvent: SDFocusEvent,
   MouseEvent: SDMouseEvent,
   PointerEvent: SDPointerEvent,
+  WheelEvent: SDWheelEvent,
   KeyboardEvent: SDKeyboardEvent,
   ClipboardEvent: SDClipboardEvent,
   SubmitEvent: SDSubmitEvent,
@@ -1316,8 +1384,31 @@ export const eventInterfaces = Object.freeze({
 // The dispatchEvent() method: it initializes the event's isTrusted to false
 // before it dispatches it (DOM "dispatchEvent(event)"). An event that is
 // being dispatched keeps it: its dispatch throws InvalidStateError first.
+// A click (a MouseEvent of type "click") that a script dispatches at a
+// node runs the activation behavior of its activation target (DOM
+// "dispatch", the activation steps): input-activation.js sets the hook,
+// which answers the dispatch's result, or null when no inclusive ancestor
+// of the target has activation behavior.
+// The offset of a client point from the padding edge of a target's box
+// for offsetX and offsetY: layout-getters.js, which reads the geometry,
+// sets the hook (the module graph loads it after this one).
+let mouseEventOffset = null;
+export function setMouseEventOffset(hook) {
+  mouseEventOffset = hook;
+}
+let scriptClickActivation = null;
+export function setScriptClickActivation(hook) {
+  scriptClickActivation = hook;
+}
 export function dispatchEventFromScript(target, event) {
+  if (eventStates.has(event) && uninitializedEventStates.has(eventState(event))) {
+    throw new DOMException("Failed to execute 'dispatchEvent' on 'EventTarget': The event provided is uninitialized.", "InvalidStateError");
+  }
   if (eventStates.has(event)) stateCore.status("event_state_script_dispatch", eventState(event).stateHandle);
+  if (scriptClickActivation !== null && event instanceof SDMouseEvent && event.type === "click" && !runActivationEvents.has(event)) {
+    const result = scriptClickActivation(target, event);
+    if (result !== null) return result;
+  }
   return dispatchEvent(target, event);
 }
 
@@ -1327,6 +1418,48 @@ export function dispatchEventFromScript(target, event) {
 export function createEvent(type, init = {}, fields = {}) {
   const event = constructEvent(type, init, fields);
   trustEvent(event);
+  return event;
+}
+
+// The interface of each name that document.createEvent() takes, lowercase
+// (DOM "createEvent(interface)"). A name of the DOM's table whose interface
+// Sandom does not implement is absent from it.
+const LEGACY_EVENT_INTERFACES = new Map([
+  ["customevent", SDCustomEvent],
+  ["event", SDEvent],
+  ["events", SDEvent],
+  ["focusevent", SDFocusEvent],
+  ["htmlevents", SDEvent],
+  ["keyboardevent", SDKeyboardEvent],
+  ["mouseevent", SDMouseEvent],
+  ["mouseevents", SDMouseEvent],
+  ["svgevents", SDEvent],
+  ["uievent", SDUIEvent],
+  ["uievents", SDUIEvent],
+]);
+// The other names of the DOM's table, whose interfaces Sandom lacks.
+const UNIMPLEMENTED_LEGACY_EVENT_INTERFACES = new Set([
+  "beforeunloadevent", "compositionevent", "devicemotionevent", "deviceorientationevent", "dragevent",
+  "hashchangeevent", "messageevent", "storageevent", "textevent", "touchevent",
+]);
+
+// document.createEvent(interface): a new event of the interface that the
+// name gives, not yet initialized: its type is "", its isTrusted false, and
+// its dispatch throws until initEvent() initializes it.
+export function createLegacyEvent(interfaceName) {
+  if (arguments.length < 1) {
+    throw new TypeError("Failed to execute 'createEvent' on 'Document': 1 argument required, but only 0 present.");
+  }
+  const name = String(interfaceName).toLowerCase();
+  const Interface = LEGACY_EVENT_INTERFACES.get(name);
+  if (Interface === undefined) {
+    const reason = UNIMPLEMENTED_LEGACY_EVENT_INTERFACES.has(name)
+      ? `Sandom does not implement the interface of "${interfaceName}"`
+      : `The provided event type ("${interfaceName}") is invalid`;
+    throw new DOMException(`Failed to execute 'createEvent' on 'Document': ${reason}.`, "NotSupportedError");
+  }
+  const event = new Interface("");
+  uninitializedEventStates.add(eventState(event));
   return event;
 }
 
@@ -1351,6 +1484,7 @@ const EVENT_INTERFACE_CLASSES = new Map([
   ["EVENT", SDEvent], ["CUSTOM", SDCustomEvent], ["FOCUS", SDFocusEvent], ["KEYBOARD", SDKeyboardEvent],
   ["POINTER", SDPointerEvent], ["CLIPBOARD", SDClipboardEvent], ["SUBMIT", SDSubmitEvent], ["TOGGLE", SDToggleEvent],
   ["ANIMATION", SDAnimationEvent], ["TRANSITION", SDTransitionEvent], ["MOUSE", SDMouseEvent],
+  ["WHEEL", SDWheelEvent],
 ].map(([name, Interface]) => [layoutConstant(`EVENT_INTERFACE_${name}`), Interface]));
 
 // An event of `type` that the user agent creates: the core chooses its

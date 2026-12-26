@@ -49,10 +49,26 @@
   ;; that the plan's host-reading items read (16 bytes each: entry index,
   ;; kind, the name's arena offset or static address, its length), 8312
   ;; count, 8316 capacity ($cascadePlanAttributeNames); 8320 the plan's
-  ;; serial ($cascadePlanSerial).
+  ;; serial ($cascadePlanSerial); 8324 the plan's parts, 8328 count, 8332
+  ;; capacity (8 bytes each: the sheet plan record of
+  ;; cascade-scope.watpart's sheet plan cache, the entry index it stands
+  ;; for).
+  ;;
+  ;; A part is the plan of one style sheet alone, compiled at entry index 0
+  ;; and shared by every plan whose entries list that sheet
+  ;; (cascade-scope.watpart $scopeSheetPlan): the user-agent sheet is then
+  ;; compiled once, not once for each scope. Its items match and offer as
+  ;; if they were the plan's own items of the part's entry: the walk adds
+  ;; the entry index to each item's ($cascadePartEntry) and the entry index
+  ;; times 2^32 to each declaration's source order ($cascadePartOrder). A
+  ;; plan's own sheets take source orders from their entry index times 2^32
+  ;; on, so source order follows the entries across the plan and its parts.
+  ;; Only a sheet with no layers, registered properties or
+  ;; @font-feature-values is a part ($cascadePlanShareable): those order or
+  ;; name across the sheets of a plan.
   (global $cascadePlanTable (mut i32) (i32.const 0))
   (global $cascadePlanTableCapacity (mut i32) (i32.const 0))
-  (global $cascadePlanRecordSize i32 (i32.const 8324))
+  (global $cascadePlanRecordSize i32 (i32.const 8336))
   (global $cascadePlanItemSize i32 (i32.const 112))
   (global $cascadePlanDeclarationSize i32 (i32.const 32))
   (global $cascadePlanRegistrationSize i32 (i32.const 32))
@@ -194,6 +210,39 @@
     (i32.store (i32.add (local.get $record) (local.get $offset)) (local.get $grown))
     (i32.store (i32.add (local.get $record) (i32.add (local.get $offset) (i32.const 8))) (local.get $capacity)))
 
+  ;; Shrinks one array of a plan (pointer at $offset, count at +4, capacity
+  ;; at +8, $unit bytes an element) to its count. Growth doubles, so a
+  ;; built plan holds up to twice the memory of its contents until trimmed.
+  (func $cascadePlanShrink (param $record i32) (param $offset i32) (param $unit i32)
+    (local $pointer i32)
+    (local $count i32)
+    (local $shrunk i32)
+    (local.set $pointer (i32.load (i32.add (local.get $record) (local.get $offset))))
+    (local.set $count (i32.load (i32.add (local.get $record) (i32.add (local.get $offset) (i32.const 4)))))
+    (if (i32.or (i32.eqz (local.get $pointer))
+          (i32.ge_u (local.get $count) (i32.load (i32.add (local.get $record) (i32.add (local.get $offset) (i32.const 8))))))
+      (then (return)))
+    (local.set $shrunk (i32.const 0))
+    (if (local.get $count)
+      (then
+        (local.set $shrunk (call $allocate (i32.mul (local.get $count) (local.get $unit))))
+        (memory.copy (local.get $shrunk) (local.get $pointer) (i32.mul (local.get $count) (local.get $unit)))))
+    (call $free (local.get $pointer))
+    (i32.store (i32.add (local.get $record) (local.get $offset)) (local.get $shrunk))
+    (i32.store (i32.add (local.get $record) (i32.add (local.get $offset) (i32.const 8))) (local.get $count)))
+
+  ;; Shrinks every growable array of a built plan to its contents. A later
+  ;; append (an expansion at the first offer) grows the array again.
+  (func $cascadePlanTrim (param $record i32)
+    (call $cascadePlanShrink (local.get $record) (i32.const 0) (global.get $cascadePlanItemSize))
+    (call $cascadePlanShrink (local.get $record) (i32.const 12) (i32.const 1))
+    (call $cascadePlanShrink (local.get $record) (i32.const 24) (global.get $cascadePlanDeclarationSize))
+    (call $cascadePlanShrink (local.get $record) (i32.const 36) (global.get $cascadeLayerEntrySize))
+    (call $cascadePlanShrink (local.get $record) (i32.const 56) (i32.const 8))
+    (call $cascadePlanShrink (local.get $record) (i32.const 8272) (global.get $cascadePlanRegistrationSize))
+    (call $cascadePlanShrink (local.get $record) (i32.const 8284) (global.get $fontFeatureValueEntrySize))
+    (call $cascadePlanShrink (local.get $record) (i32.const 8308) (i32.const 16)))
+
   ;; Appends bytes to the plan arena and returns their offset.
   (func $cascadePlanIntern (param $record i32) (param $pointer i32) (param $length i32) (result i32)
     (local $offset i32)
@@ -204,6 +253,45 @@
       (local.get $pointer) (local.get $length))
     (i32.store offset=16 (local.get $record) (i32.add (local.get $offset) (local.get $length)))
     (local.get $offset))
+
+  ;; Appends the first $length bytes (at most 8) of $bytes, little-endian,
+  ;; to the arena and returns their offset.
+  (func $cascadePlanInternBytes (param $record i32) (param $bytes i64) (param $length i32) (result i32)
+    (local $offset i32)
+    (local.set $offset (i32.load offset=16 (local.get $record)))
+    (call $cascadePlanGrow (local.get $record) (i32.const 12) (i32.const 1)
+      (i32.add (local.get $offset) (i32.const 8)))
+    (i64.store (i32.add (i32.load offset=12 (local.get $record)) (local.get $offset)) (local.get $bytes))
+    (i32.store offset=16 (local.get $record) (i32.add (local.get $offset) (local.get $length)))
+    (local.get $offset))
+
+  ;; The end of the compound selector that starts at $index of
+  ;; [$pointer, +$length): the first whitespace, ">", "+" or "~" outside
+  ;; parentheses, brackets and quotes, or $length.
+  (func $cascadeCompoundEnd (param $pointer i32) (param $index i32) (param $length i32) (result i32)
+    (local $byte i32) (local $depth i32) (local $quote i32)
+    (block $done (loop $bytes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+      (if (local.get $quote)
+        (then (if (i32.eq (local.get $byte) (local.get $quote)) (then (local.set $quote (i32.const 0)))))
+        (else
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 34)) (i32.eq (local.get $byte) (i32.const 39)))
+            (then (local.set $quote (local.get $byte))))
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 40)) (i32.eq (local.get $byte) (i32.const 91)))
+            (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 41)) (i32.eq (local.get $byte) (i32.const 93)))
+            (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+          (br_if $done (i32.and (i32.eqz (local.get $depth))
+            (i32.or (call $selectorWhitespace (local.get $byte))
+              (i32.or (i32.eq (local.get $byte) (i32.const 62))
+                (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 126)))))))))
+      ;; A backslash escapes the next byte.
+      (if (i32.and (i32.eqz (local.get $quote)) (i32.eq (local.get $byte) (i32.const 92)))
+        (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $bytes)))
+    (local.get $index))
 
   ;; Appends the program just compiled (the first $length bytes of the
   ;; selector program buffer) to the arena at a word boundary and returns
@@ -319,9 +407,52 @@
     (call $free (i32.load offset=8284 (local.get $record)))
     (call $free (i32.load offset=8296 (local.get $record)))
     (call $free (i32.load offset=8308 (local.get $record)))
+    (call $cascadePlanReleaseParts (local.get $record))
     (call $free (local.get $record))
     (i32.store (i32.add (global.get $cascadePlanTable) (i32.mul (i32.sub (local.get $plan) (i32.const 1)) (i32.const 4))) (i32.const 0))
     (i32.const 1))
+
+  ;; The heap bytes that plan record $record holds: the record, each buffer
+  ;; that $cascadePlanDispose frees and the expansions of its declarations,
+  ;; each block with its header. The plan cache bounds its plans by this sum
+  ;; (cascade-scope.watpart $scopePlanBound).
+  (func $cascadePlanBytes (param $record i32) (result i32)
+    (local $bytes i32) (local $index i32) (local $expansion i32) (local $member i32) (local $slot i32)
+    (local.set $bytes
+      (i32.add (call $heapBlockBytes (local.get $record))
+        (i32.add
+          (i32.add
+            (i32.add (call $heapBlockBytes (i32.load offset=0 (local.get $record)))
+              (call $heapBlockBytes (i32.load offset=12 (local.get $record))))
+            (i32.add (call $heapBlockBytes (i32.load offset=24 (local.get $record)))
+              (call $heapBlockBytes (i32.load offset=36 (local.get $record)))))
+          (i32.add
+            (i32.add (call $heapBlockBytes (i32.load offset=56 (local.get $record)))
+              (call $heapBlockBytes (i32.load offset=8272 (local.get $record))))
+            (i32.add
+              (i32.add (call $heapBlockBytes (i32.load offset=8284 (local.get $record)))
+                (call $heapBlockBytes (i32.load offset=8296 (local.get $record))))
+              (i32.add (call $heapBlockBytes (i32.load offset=8308 (local.get $record)))
+                (call $heapBlockBytes (i32.load offset=8324 (local.get $record)))))))))
+    (block $done (loop $declarations
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=28 (local.get $record))))
+      (local.set $expansion (i32.load offset=20 (call $cascadePlanDeclarationAt (local.get $record) (local.get $index))))
+      (if (local.get $expansion)
+        (then
+          (local.set $bytes (i32.add (local.get $bytes) (call $heapBlockBytes (local.get $expansion))))
+          (local.set $member (i32.const 0))
+          (block $counted (loop $members
+            (br_if $counted (i32.ge_u (local.get $member) (i32.load offset=4 (local.get $expansion))))
+            (local.set $slot (i32.add (i32.add (local.get $expansion) (i32.const 8)) (i32.shl (local.get $member) (i32.const 4))))
+            (local.set $bytes
+              (i32.add (local.get $bytes)
+                (i32.add (call $heapBlockBytes (i32.load (local.get $slot)))
+                  (call $heapBlockBytes (i32.load offset=8 (local.get $slot))))))
+            (local.set $member (i32.add (local.get $member) (i32.const 1)))
+            (br $members)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $declarations)))
+    (local.get $bytes))
 
   (func (export "cascade_plan_item")
     (param $plan i32) (param $keyKind i32) (param $keyPointer i32) (param $keyLength i32)
@@ -826,7 +957,7 @@
     (local $document i32) (local $node i32) (local $rootIndex i32) (local $own i64) (local $tree i32)
     (local $hostRoot i64) (local $slotRoot i64) (local $root i64) (local $base i32)
     (local $flags i32) (local $hostRest i32) (local $index i32) (local $count i32) (local $slotIndex i32)
-    (local $row i32) (local $documentRecord i32)
+    (local $row i32) (local $documentRecord i32) (local $part i32)
     (local.set $document (call $scopeNode (call $scopeDocumentIndex (local.get $nodeIndex))))
     (if (i32.ne (i32.load (local.get $document)) (i32.const 9)) (then (return)))
     (i32.store offset=228 (local.get $document)
@@ -862,6 +993,31 @@
         (then (local.set $flags (i32.or (local.get $flags) (i32.load offset=8 (local.get $base))))))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $entries)))
+    ;; Each part's flags (its one entry, 0) join as those of its entry.
+    (local.set $index (i32.const 0))
+    (block $partsDone (loop $parts
+      (br_if $partsDone (i32.ge_u (local.get $index) (call $cascadePlanPartCount (local.get $plan))))
+      (local.set $part (call $cascadePlanEnterPart (local.get $plan) (local.get $index)))
+      (i32.store offset=228 (local.get $document)
+        (i32.or (i32.load offset=228 (local.get $document)) (i32.load offset=68 (local.get $part))))
+      (call $cascadePlanEntryFlags (local.get $part))
+      (if (i32.and (i32.lt_u (global.get $cascadePartEntry) (global.get $scopeEntryCount))
+            (i32.ne (i32.load offset=8300 (local.get $part)) (i32.const 0)))
+        (then
+          (local.set $root (i64.load offset=8 (call $scopeEntryAt (global.get $cascadePartEntry))))
+          (local.set $base (call $cascadePlanEntryFlagsAt (i32.load offset=8296 (local.get $part)) (i32.const 0)))
+          (if (i64.eq (local.get $root) (local.get $own))
+            (then
+              (local.set $flags (i32.or (local.get $flags) (i32.load (local.get $base))))
+              (local.set $hostRest (i32.or (local.get $hostRest) (i32.load offset=16 (local.get $base)))))
+            (else (local.set $flags (i32.or (local.get $flags) (i32.load offset=12 (local.get $base))))))
+          (if (i64.eq (local.get $root) (local.get $hostRoot))
+            (then (local.set $flags (i32.or (local.get $flags) (i32.load offset=4 (local.get $base))))))
+          (if (i64.eq (local.get $root) (local.get $slotRoot))
+            (then (local.set $flags (i32.or (local.get $flags) (i32.load offset=8 (local.get $base))))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $parts)))
+    (call $cascadePlanLeavePart)
     (local.set $tree (call $scopeRootRecord (local.get $rootIndex)))
     (i32.store offset=56 (local.get $tree) (i32.or (i32.load offset=56 (local.get $tree)) (local.get $flags)))
     (i32.store offset=60 (local.get $tree) (i32.or (i32.load offset=60 (local.get $tree)) (local.get $hostRest)))
@@ -885,7 +1041,30 @@
                 (then (call $scopeTreeNameAdd (local.get $documentRecord)
                   (call $cascadePlanNameText (local.get $plan) (local.get $row)) (i32.load offset=12 (local.get $row)))))))))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
-      (br $names))))
+      (br $names)))
+    ;; The names of each part's rows, all of its entry.
+    (local.set $index (i32.const 0))
+    (block $partNamesDone (loop $partNames
+      (br_if $partNamesDone (i32.ge_u (local.get $index) (call $cascadePlanPartCount (local.get $plan))))
+      (local.set $part (call $cascadePlanEnterPart (local.get $plan) (local.get $index)))
+      (if (i32.lt_u (global.get $cascadePartEntry) (global.get $scopeEntryCount))
+        (then
+          (if (i64.eq (i64.load offset=8 (call $scopeEntryAt (global.get $cascadePartEntry))) (local.get $own))
+            (then
+              (local.set $slotIndex (i32.const 0))
+              (block $rowsDone (loop $rows
+                (br_if $rowsDone (i32.ge_u (local.get $slotIndex) (i32.load offset=8312 (local.get $part))))
+                (local.set $row (i32.add (i32.load offset=8308 (local.get $part)) (i32.shl (local.get $slotIndex) (i32.const 4))))
+                (call $scopeTreeNameAdd (local.get $tree)
+                  (call $cascadePlanNameText (local.get $part) (local.get $row)) (i32.load offset=12 (local.get $row)))
+                (if (i32.load offset=4 (local.get $row))
+                  (then (call $scopeTreeNameAdd (local.get $documentRecord)
+                    (call $cascadePlanNameText (local.get $part) (local.get $row)) (i32.load offset=12 (local.get $row)))))
+                (local.set $slotIndex (i32.add (local.get $slotIndex) (i32.const 1)))
+                (br $rows)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $partNames)))
+    (call $cascadePlanLeavePart))
 
   ;; Returns the new item's index + 1.
   (func $cascadePlanAppendItem
@@ -904,6 +1083,9 @@
     (local $restOffset i32)
     (local $restTotal i32)
     (local $restLast i32)
+    (local $restLead i32)
+    (local $compoundStart i32)
+    (local $compoundEnd i32)
     (i32.store offset=68 (local.get $record) (i32.or (i32.load offset=68 (local.get $record))
       (call $cascadeSelectorShape (local.get $selectorPointer) (local.get $selectorLength))))
     (local.set $keyOffset (call $cascadePlanIntern (local.get $record) (local.get $keyPointer) (local.get $keyLength)))
@@ -935,10 +1117,38 @@
     ;; in whitespace or a combinator (".a ::slotted(*)", ".a > ::part(x)")
     ;; ends at the implied * of the element it qualifies: the slot or the
     ;; host. The arena holds it completed, ".a *".
+    ;; A rest after :host() or :host-context() that begins with a
+    ;; combinator relates its first compound to the host, which lies
+    ;; outside the shadow tree: "> a b" holds a child of the host, an
+    ;; element of the tree without a parent element, so the arena holds it
+    ;; as "a:not(* > *) b"; "+ a" and "~ a" name a sibling of the host,
+    ;; which no element of the tree is, so the arena holds ":not(*)".
+    (if (local.get $restLength)
+      (then (local.set $restLead (i32.load8_u (local.get $restPointer)))))
+    (if (i32.or (i32.eq (local.get $restLead) (i32.const 43)) (i32.eq (local.get $restLead) (i32.const 126)))
+      (then
+        (local.set $restOffset (call $cascadePlanInternBytes (local.get $record) (i64.const 0x00292a28746f6e3a) (i32.const 7)))
+        (i32.store offset=80 (local.get $item) (local.get $restOffset))
+        (i32.store offset=84 (local.get $item) (i32.const 7))
+        (local.set $restTotal (i32.const 7))
+        (local.set $restLength (i32.const 0))))
+    (if (i32.eq (local.get $restLead) (i32.const 62))
+      (then
+        (local.set $compoundStart (call $selectorTrimStart (local.get $restPointer) (i32.const 1) (local.get $restLength)))
+        (local.set $compoundEnd (call $cascadeCompoundEnd (local.get $restPointer) (local.get $compoundStart) (local.get $restLength)))
+        (local.set $restOffset (call $cascadePlanIntern (local.get $record)
+          (i32.add (local.get $restPointer) (local.get $compoundStart)) (i32.sub (local.get $compoundEnd) (local.get $compoundStart))))
+        (drop (call $cascadePlanInternBytes (local.get $record) (i64.const 0x3e202a28746f6e3a) (i32.const 8)))
+        (drop (call $cascadePlanInternBytes (local.get $record) (i64.const 0x0000000000292a20) (i32.const 3)))
+        (drop (call $cascadePlanIntern (local.get $record)
+          (i32.add (local.get $restPointer) (local.get $compoundEnd)) (i32.sub (local.get $restLength) (local.get $compoundEnd))))
+        (local.set $restTotal (i32.add (i32.sub (local.get $restLength) (local.get $compoundStart)) (i32.const 11)))))
     (if (local.get $restLength)
       (then
-        (local.set $restOffset (call $cascadePlanIntern (local.get $record) (local.get $restPointer) (local.get $restLength)))
-        (local.set $restTotal (local.get $restLength))
+        (if (i32.ne (local.get $restLead) (i32.const 62))
+          (then
+            (local.set $restOffset (call $cascadePlanIntern (local.get $record) (local.get $restPointer) (local.get $restLength)))
+            (local.set $restTotal (local.get $restLength))))
         (local.set $restLast (i32.load8_u (i32.add (local.get $restPointer) (i32.sub (local.get $restLength) (i32.const 1)))))
         (if (i32.or (i32.or (i32.or (i32.eq (local.get $restLast) (i32.const 32)) (i32.eq (local.get $restLast) (i32.const 9)))
               (i32.or (i32.eq (local.get $restLast) (i32.const 10)) (i32.eq (local.get $restLast) (i32.const 12))))
@@ -1048,6 +1258,120 @@
     (i32.store offset=28 (local.get $record) (i32.add (local.get $index) (i32.const 1)))
     (i32.store offset=48 (local.get $item) (i32.add (i32.load offset=48 (local.get $item)) (i32.const 1))))
 
+  ;; The entry index and the source order offset of the part being walked
+  ;; (0 for a plan's own items): $cascadePlanEnterPart sets them and
+  ;; $cascadePlanLeavePart clears them.
+  (global $cascadePartEntry (mut i32) (i32.const 0))
+  (global $cascadePartOrder (mut f64) (f64.const 0))
+
+  ;; The source order offset of entry $entry: its index times 2^32.
+  (func $cascadeEntryOrder (param $entry i32) (result f64)
+    (f64.mul (f64.convert_i32_u (local.get $entry)) (f64.const 4294967296)))
+
+  ;; The number of parts of plan record $record.
+  (func $cascadePlanPartCount (param $record i32) (result i32)
+    (i32.load offset=8328 (local.get $record)))
+
+  ;; The plan record of part $index of $record, with $cascadePartEntry and
+  ;; $cascadePartOrder set for it.
+  (func $cascadePlanEnterPart (param $record i32) (param $index i32) (result i32)
+    (local $link i32)
+    (local.set $link (i32.add (i32.load offset=8324 (local.get $record)) (i32.shl (local.get $index) (i32.const 3))))
+    (global.set $cascadePartEntry (i32.load offset=4 (local.get $link)))
+    (global.set $cascadePartOrder (call $cascadeEntryOrder (i32.load offset=4 (local.get $link))))
+    (call $scopeSheetPlanRecord (i32.load (local.get $link))))
+
+  (func $cascadePlanLeavePart
+    (global.set $cascadePartEntry (i32.const 0))
+    (global.set $cascadePartOrder (f64.const 0)))
+
+  ;; Adds sheet plan $sheetPlan (a record of the sheet plan cache) to
+  ;; $record as the part of entry $entry.
+  (func $cascadePlanAddPart (param $record i32) (param $sheetPlan i32) (param $entry i32)
+    (local $count i32) (local $link i32)
+    (local.set $count (i32.load offset=8328 (local.get $record)))
+    (call $cascadePlanGrow (local.get $record) (i32.const 8324) (i32.const 8) (i32.add (local.get $count) (i32.const 1)))
+    (local.set $link (i32.add (i32.load offset=8324 (local.get $record)) (i32.shl (local.get $count) (i32.const 3))))
+    (i32.store (local.get $link) (local.get $sheetPlan))
+    (i32.store offset=4 (local.get $link) (local.get $entry))
+    (i32.store offset=8328 (local.get $record) (i32.add (local.get $count) (i32.const 1))))
+
+  ;; Releases the parts of $record and frees their list.
+  (func $cascadePlanReleaseParts (param $record i32)
+    (local $index i32)
+    (block $done (loop $parts
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=8328 (local.get $record))))
+      (call $scopeSheetPlanRelease
+        (i32.load (i32.add (i32.load offset=8324 (local.get $record)) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $parts)))
+    (call $free (i32.load offset=8324 (local.get $record)))
+    (i32.store offset=8324 (local.get $record) (i32.const 0))
+    (i32.store offset=8328 (local.get $record) (i32.const 0)))
+
+  ;; Whether the plan of one sheet ($record) can be a part: it has no
+  ;; layer, no registered property and no @font-feature-values, which order
+  ;; or name across the sheets of a plan.
+  (func $cascadePlanShareable (param $record i32) (result i32)
+    (i32.eqz (i32.or (i32.or (i32.load offset=40 (local.get $record)) (i32.load offset=60 (local.get $record)))
+      (i32.or (i32.load offset=8276 (local.get $record)) (i32.load offset=8288 (local.get $record))))))
+
+  ;; Offers the matching declarations of the plan's own items and of its
+  ;; parts for one element ($cascadePlanCollectNode).
+  (func $cascadePlanCollectAll
+    (param $record i32) (param $node i32) (param $handle i64) (param $pseudoKind i32)
+    (param $entryTable i32) (param $entryCount i32) (result i32)
+    (local $index i32) (local $result i32)
+    (if (i32.eqz (call $cascadePlanCollectNode (local.get $record) (local.get $node) (local.get $handle) (local.get $pseudoKind)
+        (local.get $entryTable) (local.get $entryCount)))
+      (then (return (i32.const 0))))
+    (block $done (loop $parts
+      (br_if $done (i32.ge_u (local.get $index) (call $cascadePlanPartCount (local.get $record))))
+      (local.set $result (call $cascadePlanCollectNode (call $cascadePlanEnterPart (local.get $record) (local.get $index))
+        (local.get $node) (local.get $handle) (local.get $pseudoKind) (local.get $entryTable) (local.get $entryCount)))
+      (call $cascadePlanLeavePart)
+      (if (i32.eqz (local.get $result)) (then (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $parts)))
+    (i32.const 1))
+
+  ;; Items by one index over a plan and its parts: the plan's own items
+  ;; first, then each part's in order. $cascadePlanVirtualItem returns the
+  ;; item at $index (0 past the end) and leaves the record that holds it in
+  ;; $cascadeVirtualRecord, with $cascadePartEntry and $cascadePartOrder set
+  ;; for its part; the caller clears them with $cascadePlanLeavePart.
+  (global $cascadeVirtualRecord (mut i32) (i32.const 0))
+  (func $cascadePlanVirtualCount (param $record i32) (result i32)
+    (local $index i32) (local $count i32)
+    (local.set $count (i32.load offset=4 (local.get $record)))
+    (block $done (loop $parts
+      (br_if $done (i32.ge_u (local.get $index) (call $cascadePlanPartCount (local.get $record))))
+      (local.set $count (i32.add (local.get $count)
+        (i32.load offset=4 (call $cascadePlanEnterPart (local.get $record) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $parts)))
+    (call $cascadePlanLeavePart)
+    (local.get $count))
+  (func $cascadePlanVirtualItem (param $record i32) (param $index i32) (result i32)
+    (local $part i32) (local $partRecord i32)
+    (call $cascadePlanLeavePart)
+    (global.set $cascadeVirtualRecord (local.get $record))
+    (if (i32.lt_u (local.get $index) (i32.load offset=4 (local.get $record)))
+      (then (return (call $cascadePlanItemAt (local.get $record) (local.get $index)))))
+    (local.set $index (i32.sub (local.get $index) (i32.load offset=4 (local.get $record))))
+    (block $done (loop $parts
+      (br_if $done (i32.ge_u (local.get $part) (call $cascadePlanPartCount (local.get $record))))
+      (local.set $partRecord (call $cascadePlanEnterPart (local.get $record) (local.get $part)))
+      (if (i32.lt_u (local.get $index) (i32.load offset=4 (local.get $partRecord)))
+        (then
+          (global.set $cascadeVirtualRecord (local.get $partRecord))
+          (return (call $cascadePlanItemAt (local.get $partRecord) (local.get $index)))))
+      (local.set $index (i32.sub (local.get $index) (i32.load offset=4 (local.get $partRecord))))
+      (local.set $part (i32.add (local.get $part) (i32.const 1)))
+      (br $parts)))
+    (call $cascadePlanLeavePart)
+    (i32.const 0))
+
   ;; Offers every declaration of one item into the open cascade: the
   ;; longhands of its expansion, or the declaration itself.
   (func $cascadePlanOfferItem (param $record i32) (param $item i32)
@@ -1079,7 +1403,7 @@
                 (i32.load offset=28 (local.get $item))
                 (i32.load offset=32 (local.get $item)) (i32.load offset=36 (local.get $item)) (i32.load offset=40 (local.get $item))
                 (f64.load offset=56 (local.get $item))
-                (f64.load offset=24 (local.get $declaration)))
+                (f64.add (f64.load offset=24 (local.get $declaration)) (global.get $cascadePartOrder)))
               (local.set $index (i32.add (local.get $index) (i32.const 1)))
               (br $members))))
           (else
@@ -1090,7 +1414,7 @@
               (i32.load offset=28 (local.get $item))
               (i32.load offset=32 (local.get $item)) (i32.load offset=36 (local.get $item)) (i32.load offset=40 (local.get $item))
               (f64.load offset=56 (local.get $item))
-              (f64.load offset=24 (local.get $declaration)))))
+              (f64.add (f64.load offset=24 (local.get $declaration)) (global.get $cascadePartOrder)))))
         (local.set $declaration (i32.add (local.get $declaration) (global.get $cascadePlanDeclarationSize)))
         (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
         (br $declarations))))
@@ -1158,6 +1482,20 @@
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $declarations))))
 
+  ;; Item $index over the plan and its parts ($cascadePlanVirtualItem),
+  ;; with its record in $cascadeVirtualRecord and its part's entry index in
+  ;; $cascadeVirtualEntry; error kind 8 past the end.
+  (global $cascadeVirtualEntry (mut i32) (i32.const 0))
+  (func $cascadePlanRequireVirtualItem (param $record i32) (param $index i32) (result i32)
+    (local $item i32)
+    (local.set $item (call $cascadePlanVirtualItem (local.get $record) (local.get $index)))
+    (global.set $cascadeVirtualEntry (global.get $cascadePartEntry))
+    (call $cascadePlanLeavePart)
+    (if (i32.eqz (local.get $item))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x03605a90) (i32.const 33) (local.get $index) (call $cascadePlanVirtualCount (local.get $record)))))
+    (local.get $item))
+
   (func $cascadePlanRequireItem (param $record i32) (param $index i32) (result i32)
     (if (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $record)))
       (then
@@ -1220,7 +1558,7 @@
   ;; CASCADE_ITEM_SHAPE_MASK, CASCADE_ITEM_FOR_PART for a ::part rule), the
   ;; pseudo kind and the state flags (CASCADE_STATE_HOVER,
   ;; CASCADE_STATE_ACTIVE).
-  (global $CASCADE_ITEM_ENTRY i32 (i32.const 0))
+  (global $CASCADE_ITEM_ENTRY i32 (i32.const 0)) (; host ;)
   (global $CASCADE_ITEM_SHAPE i32 (i32.const 1))
   (global $CASCADE_ITEM_PSEUDO i32 (i32.const 2))
   (global $CASCADE_ITEM_STATE i32 (i32.const 3))
@@ -1232,15 +1570,16 @@
     (call $beginOperation)
     (local.set $record (call $cascadePlanRequire (local.get $plan)))
     (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
-    (local.set $item (call $cascadePlanRequireItem (local.get $record) (local.get $index)))
+    (local.set $item (call $cascadePlanRequireVirtualItem (local.get $record) (local.get $index)))
     (if (i32.eqz (local.get $item)) (then (return (i32.const 0))))
-    (if (i32.eq (local.get $field) (global.get $CASCADE_ITEM_ENTRY)) (then (return (i32.load offset=24 (local.get $item)))))
+    (if (i32.eq (local.get $field) (global.get $CASCADE_ITEM_ENTRY))
+      (then (return (i32.add (i32.load offset=24 (local.get $item)) (global.get $cascadeVirtualEntry)))))
     (if (i32.eq (local.get $field) (global.get $CASCADE_ITEM_SHAPE)) (then (return (i32.load offset=64 (local.get $item)))))
     (if (i32.eq (local.get $field) (global.get $CASCADE_ITEM_PSEUDO)) (then (return (i32.load offset=20 (local.get $item)))))
     (i32.load offset=68 (local.get $item)))
 
   ;; Item texts: the match selector, the argument, the rest.
-  (global $CASCADE_ITEM_MATCH_SELECTOR i32 (i32.const 0))
+  (global $CASCADE_ITEM_MATCH_SELECTOR i32 (i32.const 0)) (; host ;)
   (global $CASCADE_ITEM_ARGUMENT i32 (i32.const 1))
   (global $CASCADE_ITEM_REST i32 (i32.const 2))
   (func (export "cascade_plan_item_text") (param $plan i32) (param $index i32) (param $which i32) (result i32)
@@ -1250,9 +1589,9 @@
     (call $beginOperation)
     (local.set $record (call $cascadePlanRequire (local.get $plan)))
     (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
-    (local.set $item (call $cascadePlanRequireItem (local.get $record) (local.get $index)))
+    (local.set $item (call $cascadePlanRequireVirtualItem (local.get $record) (local.get $index)))
     (if (i32.eqz (local.get $item)) (then (return (i32.const 0))))
-    (local.set $arena (i32.load offset=12 (local.get $record)))
+    (local.set $arena (i32.load offset=12 (global.get $cascadeVirtualRecord)))
     (if (i32.eq (local.get $which) (global.get $CASCADE_ITEM_MATCH_SELECTOR))
       (then
         (call $setStringOutput (i32.add (local.get $arena) (i32.load offset=12 (local.get $item))) (i32.load offset=16 (local.get $item)))
@@ -1301,6 +1640,7 @@
     (local $item i32)
     (local $arena i32)
     (local $entry i32)
+    (local $entryIndex i32)
     (local.set $arena (i32.load offset=12 (local.get $record)))
     (local.set $itemIndex (i32.load offset=80 (i32.add (local.get $record) (i32.mul (local.get $bucket) (i32.const 4)))))
     (block $done
@@ -1318,12 +1658,13 @@
                     (i32.add (local.get $arena) (i32.load offset=4 (local.get $item))) (i32.load offset=8 (local.get $item))
                     (local.get $keyPointer) (local.get $keyLength)
                     (i32.ge_u (i32.load offset=0 (local.get $item)) (i32.const 3)))))))
-          (if (i32.ge_u (i32.load offset=24 (local.get $item)) (local.get $entryCount))
+          (local.set $entryIndex (i32.add (i32.load offset=24 (local.get $item)) (global.get $cascadePartEntry)))
+          (if (i32.ge_u (local.get $entryIndex) (local.get $entryCount))
             (then
               (call $setError (i32.const 8) (i32.const 0x03605270) (i32.const 34)
-                (i32.load offset=24 (local.get $item)) (local.get $entryCount))
+                (local.get $entryIndex) (local.get $entryCount))
               (return (i32.const 0))))
-          (local.set $entry (i32.add (local.get $entryTable) (i32.mul (i32.load offset=24 (local.get $item)) (global.get $CASCADE_ENTRY_SIZE))))
+          (local.set $entry (i32.add (local.get $entryTable) (i32.mul (local.get $entryIndex) (global.get $CASCADE_ENTRY_SIZE))))
           (br_if $skip (i32.load offset=$CASCADE_ENTRY_SKIPPED (local.get $entry)))
           (if (i64.ne (i64.load offset=$CASCADE_ENTRY_SCOPE_ROOT (local.get $entry)) (i64.const 0))
             (then (br_if $skip (i64.ne (i64.load offset=$CASCADE_ENTRY_SCOPE_ROOT (local.get $entry)) (local.get $rootHandle)))))
@@ -1395,7 +1736,7 @@
         (return (i32.const 0))))
     (if (i32.eqz (call $validByteRange (local.get $entryTable) (i32.mul (local.get $entryCount) (global.get $CASCADE_ENTRY_SIZE))))
       (then (call $setError (i32.const 1) (i32.const 0x03600100) (i32.const 24) (local.get $entryTable) (local.get $entryCount)) (return (i32.const 0))))
-    (call $cascadePlanCollectNode (local.get $record) (local.get $node) (local.get $handle) (local.get $pseudoKind)
+    (call $cascadePlanCollectAll (local.get $record) (local.get $node) (local.get $handle) (local.get $pseudoKind)
       (local.get $entryTable) (local.get $entryCount)))
 
   (func $cascadePlanCollectNode

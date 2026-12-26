@@ -1285,7 +1285,7 @@
   (func $layoutSvgTextSubtree (param $nodeIndex i32)
     (param $viewportWidth f32) (param $viewportHeight f32)
     (local $nodePtr i32) (local $display i32)
-    (local $childCount i32) (local $firstChild i32) (local $childIndex i32)
+    (local $childCount i32) (local $firstChild i32) (local $childIndex i32) (local $textRoot i32)
     (local.set $nodePtr
       (i32.add (global.get $LAYOUT_BUFFER_BASE)
         (i32.mul (local.get $nodeIndex) (global.get $NODE_SIZE))))
@@ -1331,10 +1331,23 @@
             (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ANCHOR)))
           (i32.const 0)))
       (then
+        ;; A segment of text content shapes with its shaping run
+        ;; ($svgTextShapeBegin).
+        (if (global.get $svgTextShaping) (then (call $shapeSegmentTake (local.get $nodeIndex))))
         (call $layoutText
           (local.get $nodeIndex)
           (f32.const 0) (f32.const 0) (f32.const inf) (f32.const 0) (f32.const 0))
+        (global.set $shapeSegmentMember (i32.const -1))
         (return)))
+    ;; Text content that holds elements shapes its segments in runs, then
+    ;; places them once each has its line.
+    (local.set $textRoot
+      (i32.and (i32.and (i32.eq (local.get $display) (global.get $DISPLAY_SVG_SHAPE))
+          (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_KIND))) (global.get $SVG_KIND_TEXT)))
+        (i32.ne (i32.and (i32.load (i32.add (call $svgTextPositions (local.get $nodePtr)) (global.get $SVG_TEXT_POSITION_FLAGS)))
+          (global.get $SVG_TEXT_POSITION_ROOT)) (i32.const 0))))
+    (if (local.get $textRoot)
+      (then (call $svgTextShapeBegin (local.get $nodeIndex) (local.get $viewportWidth) (local.get $viewportHeight))))
     (local.set $childCount
       (i32.load16_u
         (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
@@ -1359,7 +1372,301 @@
               (local.get $viewportWidth) (local.get $viewportHeight))
             (local.set $childIndex
               (i32.add (local.get $childIndex) (i32.const 1)))
-            (br $loop))))))
+            (br $loop)))))
+    (if (local.get $textRoot)
+      (then
+        (call $svgTextShapeEnd)
+        (call $svgTextLayout (local.get $nodeIndex) (local.get $viewportWidth) (local.get $viewportHeight)))))
+
+  ;; SVG text layout (SVG 2 §11.8) of a text whose content holds elements:
+  ;; the text and its tspans are records of SVG_KIND_TEXT, and its text
+  ;; nodes are segments, DISPLAY_TEXT records with an anchor, each one
+  ;; laid out line ($layoutSvgTextSubtree). In tree order, each element's
+  ;; x, y, dx and dy apply to its first addressable character, the first
+  ;; character of its first segment with a line; an inner element's value
+  ;; replaces an outer one's for the same character, and a value whose
+  ;; element has no such character applies to none. A segment starts at the
+  ;; current text position, moved to an absolute x or y and then by dx and
+  ;; dy, and leaves the position after its advance, the width of its line:
+  ;; the position carries across elements and chunks. A character with an
+  ;; absolute x or y starts a text chunk, as the first character does.
+  ;; Anchoring then shifts each chunk by the text-anchor of its first
+  ;; character's element (the first segment's record): with a and b the
+  ;; least and the greatest x its segments reach and s its start, by s − a
+  ;; for start, s − (a + b) / 2 for middle and s − b for end. A percentage
+  ;; takes the nearest viewport's user size $width by $height (x and dx its
+  ;; width). Each element's baseline-shift moves the baselines of all its
+  ;; segments, the shifts of nested elements adding up, as Blink's inline
+  ;; layout moves an SVG inline box and its contents
+  ;; (InlineLayoutStateStack::ApplyBaselineShift): a length down by its
+  ;; negation, sub down and super up by half the sum of the element's
+  ;; primary font's whole-pixel ascent and descent ($svgTextElementShift).
+  ;; Each segment's record then holds the x its own anchor places its line
+  ;; from (NODE_SVG_TEXT_X, its left plus the anchor's share of its width),
+  ;; its baseline's y (NODE_SVG_TEXT_Y) and its text root
+  ;; (NODE_SVG_TEXT_ROOT), which every reader of SVG text takes. A walk of
+  ;; the tree ($svgTextWalk) counts the chunks, then two more each measure
+  ;; and place one chunk.
+  (global $svgTextMode (mut i32) (i32.const 0))
+  (global $svgTextTarget (mut i32) (i32.const 0))
+  (global $svgTextChunk (mut i32) (i32.const -1))
+  (global $svgTextConsumed (mut i32) (i32.const 0))
+  (global $svgTextRootIndex (mut i32) (i32.const 0))
+  (global $svgTextWidth (mut f64) (f64.const 0))
+  (global $svgTextHeight (mut f64) (f64.const 0))
+  (global $svgTextCurrentX (mut f64) (f64.const 0))
+  (global $svgTextCurrentY (mut f64) (f64.const 0))
+  (global $svgTextBaselineShiftY (mut f64) (f64.const 0))
+  (global $svgTextPending (mut i32) (i32.const 0))
+  (global $svgTextPendingX (mut f64) (f64.const 0))
+  (global $svgTextPendingY (mut f64) (f64.const 0))
+  (global $svgTextPendingDx (mut f64) (f64.const 0))
+  (global $svgTextPendingDy (mut f64) (f64.const 0))
+  (global $svgTextLow (mut f64) (f64.const 0))
+  (global $svgTextHigh (mut f64) (f64.const 0))
+  (global $svgTextStart (mut f64) (f64.const 0))
+  (global $svgTextAnchor (mut i32) (i32.const 0))
+  (global $svgTextShift (mut f64) (f64.const 0))
+
+  ;; The geometry entries of a record of SVG_KIND_TEXT.
+  (func $svgTextPositions (param $nodePtr i32) (result i32)
+    (i32.add (global.get $SVG_GEOM_POOL_BASE)
+      (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_GEOM_OFFSET)))))
+
+  ;; The segments of a text shape in runs as Blink's InlineNode::ShapeText
+  ;; shapes an SVG text's inline items ($shapeTextRun): adjacent segments
+  ;; of one font shape as one run, so kerning, ligatures and contextual
+  ;; forms cross element boundaries; a text chunk's start breaks the run,
+  ;; as the bidi controls Blink's InlineItemsBuilder puts at each chunk
+  ;; boundary do (ExitAndEnterSvgTextChunk), and so does what breaks an
+  ;; inline run ($shapeTextNodesJoin). dx, dy, baseline-shift and paint do
+  ;; not. Each segment keeps the glyphs whose cluster starts in its text;
+  ;; a kerning pair across a boundary widens the earlier segment's line.
+  ;; The text's layout may run inside an inline formatting context's walk
+  ;; (an inline svg root): $svgTextShapeBegin keeps that walk's run list and
+  ;; shaping mode and $svgTextShapeEnd gives them back. The text's run list
+  ;; keeps its own allocation.
+  (global $svgTextShaping (mut i32) (i32.const 0))
+  (global $svgTextShapeList (mut i32) (i32.const 0))
+  (global $svgTextShapeCapacity (mut i32) (i32.const 0))
+  (global $svgTextSavedList (mut i32) (i32.const 0))
+  (global $svgTextSavedCapacity (mut i32) (i32.const 0))
+  (global $svgTextSavedCount (mut i32) (i32.const 0))
+  (global $svgTextSavedCursor (mut i32) (i32.const 0))
+  (global $svgTextSavedMember (mut i32) (i32.const 0))
+  (global $svgTextSavedMode (mut i32) (i32.const 0))
+  (global $svgTextSavedLevels (mut i32) (i32.const 0))
+
+  (func $svgTextShapeBegin (param $nodeIndex i32) (param $width f32) (param $height f32)
+    (global.set $svgTextSavedList (global.get $shapeSegments))
+    (global.set $svgTextSavedCapacity (global.get $shapeSegmentCapacity))
+    (global.set $svgTextSavedCount (global.get $shapeSegmentCount))
+    (global.set $svgTextSavedCursor (global.get $shapeSegmentCursor))
+    (global.set $svgTextSavedMember (global.get $shapeSegmentMember))
+    (global.set $svgTextSavedMode (global.get $bidiShapeMode))
+    (global.set $svgTextSavedLevels (global.get $bidiShapeLevels))
+    (global.set $shapeSegments (global.get $svgTextShapeList))
+    (global.set $shapeSegmentCapacity (global.get $svgTextShapeCapacity))
+    (global.set $shapeSegmentCount (i32.const 0))
+    (global.set $shapeSegmentMember (i32.const -1))
+    (global.set $bidiShapeMode (global.get $BIDI_SHAPE_STANDALONE))
+    (global.set $bidiShapeLevels (i32.const 0))
+    (global.set $svgTextWidth (f64.promote_f32 (local.get $width)))
+    (global.set $svgTextHeight (f64.promote_f32 (local.get $height)))
+    (call $svgTextWalkFrom (local.get $nodeIndex) (i32.const 3) (i32.const 0))
+    (call $shapeSegmentsMarkLast)
+    (global.set $shapeSegmentCursor (i32.const 0))
+    (global.set $svgTextShaping (i32.const 1)))
+
+  (func $svgTextShapeEnd
+    (global.set $svgTextShaping (i32.const 0))
+    (global.set $svgTextShapeList (global.get $shapeSegments))
+    (global.set $svgTextShapeCapacity (global.get $shapeSegmentCapacity))
+    (global.set $shapeSegments (global.get $svgTextSavedList))
+    (global.set $shapeSegmentCapacity (global.get $svgTextSavedCapacity))
+    (global.set $shapeSegmentCount (global.get $svgTextSavedCount))
+    (global.set $shapeSegmentCursor (global.get $svgTextSavedCursor))
+    (global.set $shapeSegmentMember (global.get $svgTextSavedMember))
+    (global.set $bidiShapeMode (global.get $svgTextSavedMode))
+    (global.set $bidiShapeLevels (global.get $svgTextSavedLevels)))
+
+  ;; Adds segment $nodeIndex to the run list: to the run of the segment
+  ;; before it unless it starts a text chunk ($starts) or the two do not
+  ;; shape together.
+  (func $svgTextShapeNote (param $nodeIndex i32) (param $starts i32)
+    (local $first i32) (local $entry i32)
+    (call $shapeSegmentsReserve)
+    (local.set $first (global.get $shapeSegmentCount))
+    (if (i32.and (i32.eqz (local.get $starts)) (i32.ne (global.get $shapeSegmentCount) (i32.const 0)))
+      (then
+        (local.set $entry (call $shapeSegmentEntry (i32.sub (global.get $shapeSegmentCount) (i32.const 1))))
+        (if (call $shapeTextNodesJoin (i32.load (local.get $entry)) (local.get $nodeIndex))
+          (then (local.set $first (i32.load offset=4 (local.get $entry)))))))
+    (local.set $entry (call $shapeSegmentEntry (global.get $shapeSegmentCount)))
+    (i32.store (local.get $entry) (local.get $nodeIndex))
+    (i32.store offset=4 (local.get $entry) (local.get $first))
+    (global.set $shapeSegmentCount (i32.add (global.get $shapeSegmentCount) (i32.const 1))))
+
+  (func $svgTextLayout (param $nodeIndex i32) (param $width f32) (param $height f32)
+    (local $chunks i32) (local $chunk i32)
+    (global.set $svgTextWidth (f64.promote_f32 (local.get $width)))
+    (global.set $svgTextHeight (f64.promote_f32 (local.get $height)))
+    (call $svgTextWalkFrom (local.get $nodeIndex) (i32.const 0) (i32.const 0))
+    (local.set $chunks (i32.add (global.get $svgTextChunk) (i32.const 1)))
+    (block $placed (loop $chunks
+      (br_if $placed (i32.ge_u (local.get $chunk) (local.get $chunks)))
+      (global.set $svgTextLow (f64.const inf))
+      (global.set $svgTextHigh (f64.const -inf))
+      (call $svgTextWalkFrom (local.get $nodeIndex) (i32.const 1) (local.get $chunk))
+      (global.set $svgTextShift (f64.sub (global.get $svgTextStart)
+        (if (result f64) (i32.eq (global.get $svgTextAnchor) (global.get $SVG_TEXT_ANCHOR_MIDDLE))
+          (then (f64.mul (f64.add (global.get $svgTextLow) (global.get $svgTextHigh)) (f64.const 0.5)))
+          (else (select (global.get $svgTextHigh) (global.get $svgTextLow)
+            (i32.eq (global.get $svgTextAnchor) (global.get $SVG_TEXT_ANCHOR_END)))))))
+      (call $svgTextWalkFrom (local.get $nodeIndex) (i32.const 2) (local.get $chunk))
+      (local.set $chunk (i32.add (local.get $chunk) (i32.const 1)))
+      (br $chunks))))
+
+  ;; One walk in $mode (0 count the chunks, 1 measure chunk $target, 2
+  ;; place it, 3 list the shaping runs, before the segments have lines)
+  ;; from the text's start.
+  (func $svgTextWalkFrom (param $nodeIndex i32) (param $mode i32) (param $target i32)
+    (global.set $svgTextMode (local.get $mode))
+    (global.set $svgTextTarget (local.get $target))
+    (global.set $svgTextRootIndex (local.get $nodeIndex))
+    (global.set $svgTextChunk (i32.const -1))
+    (global.set $svgTextConsumed (i32.const 0))
+    (global.set $svgTextCurrentX (f64.const 0))
+    (global.set $svgTextCurrentY (f64.const 0))
+    (global.set $svgTextBaselineShiftY (f64.const 0))
+    (global.set $svgTextPending (i32.const 0))
+    (global.set $svgTextPendingDx (f64.const 0))
+    (global.set $svgTextPendingDy (f64.const 0))
+    (call $svgTextWalk (local.get $nodeIndex)))
+
+  (func $svgTextWalk (param $nodeIndex i32)
+    (local $nodePtr i32) (local $positions i32) (local $flags i32) (local $first i32) (local $count i32) (local $child i32)
+    (local $consumed i32) (local $pending i32) (local $x f64) (local $y f64) (local $dx f64) (local $dy f64) (local $shiftY f64)
+    (local $run i32) (local $advance f64) (local $left f64) (local $starts i32) (local $anchor i32)
+    (local.set $nodePtr (i32.add (global.get $LAYOUT_BUFFER_BASE) (i32.mul (local.get $nodeIndex) (global.get $NODE_SIZE))))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_SVG_SHAPE))
+      (then
+        (if (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_KIND))) (global.get $SVG_KIND_TEXT))
+          (then (return)))
+        (local.set $consumed (global.get $svgTextConsumed))
+        (local.set $pending (global.get $svgTextPending))
+        (local.set $x (global.get $svgTextPendingX)) (local.set $y (global.get $svgTextPendingY))
+        (local.set $dx (global.get $svgTextPendingDx)) (local.set $dy (global.get $svgTextPendingDy))
+        (local.set $shiftY (global.get $svgTextBaselineShiftY))
+        (local.set $positions (call $svgTextPositions (local.get $nodePtr)))
+        (local.set $flags (i32.load (i32.add (local.get $positions) (global.get $SVG_TEXT_POSITION_FLAGS))))
+        (if (i32.and (local.get $flags) (global.get $SVG_TEXT_POSITION_HAS_X))
+          (then (global.set $svgTextPendingX (call $svgTextPosition (local.get $positions) (i32.const 0) (global.get $svgTextWidth)))))
+        (if (i32.and (local.get $flags) (global.get $SVG_TEXT_POSITION_HAS_Y))
+          (then (global.set $svgTextPendingY (call $svgTextPosition (local.get $positions) (i32.const 4) (global.get $svgTextHeight)))))
+        (if (i32.and (local.get $flags) (global.get $SVG_TEXT_POSITION_HAS_DX))
+          (then (global.set $svgTextPendingDx (call $svgTextPosition (local.get $positions) (i32.const 8) (global.get $svgTextWidth)))))
+        (if (i32.and (local.get $flags) (global.get $SVG_TEXT_POSITION_HAS_DY))
+          (then (global.set $svgTextPendingDy (call $svgTextPosition (local.get $positions) (i32.const 12) (global.get $svgTextHeight)))))
+        (global.set $svgTextPending (i32.or (global.get $svgTextPending)
+          (i32.and (local.get $flags) (i32.or (global.get $SVG_TEXT_POSITION_HAS_X) (global.get $SVG_TEXT_POSITION_HAS_Y)))))
+        (global.set $svgTextBaselineShiftY (f64.add (local.get $shiftY)
+          (call $svgTextElementShift (local.get $nodePtr) (local.get $positions))))
+        (local.set $count (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
+        (if (local.get $count)
+          (then (local.set $first (i32.div_u
+            (i32.sub (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_OFFSET))) (global.get $LAYOUT_BUFFER_BASE))
+            (global.get $NODE_SIZE)))))
+        (block $done (loop $children
+          (br_if $done (i32.ge_u (local.get $child) (local.get $count)))
+          (call $svgTextWalk (i32.add (local.get $first) (local.get $child)))
+          (local.set $child (i32.add (local.get $child) (i32.const 1)))
+          (br $children)))
+        (global.set $svgTextBaselineShiftY (local.get $shiftY))
+        ;; An element without a character leaves the values it replaced.
+        (if (i32.eq (local.get $consumed) (global.get $svgTextConsumed))
+          (then
+            (global.set $svgTextPending (local.get $pending))
+            (global.set $svgTextPendingX (local.get $x)) (global.set $svgTextPendingY (local.get $y))
+            (global.set $svgTextPendingDx (local.get $dx)) (global.set $svgTextPendingDy (local.get $dy))))
+        (return)))
+    (if (i32.or (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_TEXT))
+          (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ANCHOR)))))
+      (then (return)))
+    ;; A segment with a character: before layout, one with text; after
+    ;; it, one with a line.
+    (local.set $run (call $textRunPtrOf (local.get $nodeIndex)))
+    (if (i32.eqz (if (result i32) (i32.eq (global.get $svgTextMode) (i32.const 3))
+          (then (call $bidiTextLength (local.get $run)))
+          (else (i32.load (i32.add (local.get $run) (global.get $TEXT_RUN_OFFSET_LINE_COUNT))))))
+      (then (return)))
+    (local.set $starts (i32.or (i32.lt_s (global.get $svgTextChunk) (i32.const 0)) (i32.ne (global.get $svgTextPending) (i32.const 0))))
+    (if (i32.and (global.get $svgTextPending) (global.get $SVG_TEXT_POSITION_HAS_X))
+      (then (global.set $svgTextCurrentX (global.get $svgTextPendingX))))
+    (if (i32.and (global.get $svgTextPending) (global.get $SVG_TEXT_POSITION_HAS_Y))
+      (then (global.set $svgTextCurrentY (global.get $svgTextPendingY))))
+    (global.set $svgTextCurrentX (f64.add (global.get $svgTextCurrentX) (global.get $svgTextPendingDx)))
+    (global.set $svgTextCurrentY (f64.add (global.get $svgTextCurrentY) (global.get $svgTextPendingDy)))
+    (global.set $svgTextPending (i32.const 0))
+    (global.set $svgTextPendingDx (f64.const 0))
+    (global.set $svgTextPendingDy (f64.const 0))
+    (global.set $svgTextConsumed (i32.add (global.get $svgTextConsumed) (i32.const 1)))
+    (if (local.get $starts) (then (global.set $svgTextChunk (i32.add (global.get $svgTextChunk) (i32.const 1)))))
+    (if (i32.eq (global.get $svgTextMode) (i32.const 3))
+      (then (call $svgTextShapeNote (local.get $nodeIndex) (local.get $starts)) (return)))
+    (local.set $advance (f64.promote_f32 (f32.load (i32.add
+      (i32.load (i32.add (local.get $run) (global.get $TEXT_RUN_OFFSET_LINE_OFFSET)))
+      (global.get $TEXT_LINE_OFFSET_WIDTH)))))
+    (local.set $left (global.get $svgTextCurrentX))
+    (global.set $svgTextCurrentX (f64.add (local.get $left) (local.get $advance)))
+    (if (i32.ne (global.get $svgTextChunk) (global.get $svgTextTarget)) (then (return)))
+    (local.set $anchor (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ANCHOR))))
+    (if (i32.eq (global.get $svgTextMode) (i32.const 1))
+      (then
+        (if (local.get $starts)
+          (then
+            (global.set $svgTextStart (local.get $left))
+            (global.set $svgTextAnchor (local.get $anchor))))
+        (global.set $svgTextLow (f64.min (global.get $svgTextLow) (f64.min (local.get $left) (global.get $svgTextCurrentX))))
+        (global.set $svgTextHigh (f64.max (global.get $svgTextHigh) (f64.max (local.get $left) (global.get $svgTextCurrentX))))))
+    (if (i32.eq (global.get $svgTextMode) (i32.const 2))
+      (then
+        (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_X))
+          (f32.demote_f64 (f64.add (f64.add (local.get $left) (global.get $svgTextShift))
+            (f64.mul (local.get $advance)
+              (select (f64.const 0.5) (select (f64.const 1) (f64.const 0) (i32.eq (local.get $anchor) (global.get $SVG_TEXT_ANCHOR_END)))
+                (i32.eq (local.get $anchor) (global.get $SVG_TEXT_ANCHOR_MIDDLE)))))))
+        (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_Y))
+          (f32.demote_f64 (f64.add (global.get $svgTextCurrentY) (global.get $svgTextBaselineShiftY))))
+        (i32.store (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ROOT))
+          (i32.add (global.get $svgTextRootIndex) (i32.const 1))))))
+
+  ;; Value $offset (0 x, 4 y, 8 dx, 12 dy) of the positions at $positions:
+  ;; its length plus its fraction of $basis.
+  (func $svgTextPosition (param $positions i32) (param $offset i32) (param $basis f64) (result f64)
+    (f64.add
+      (f64.promote_f32 (f32.load (i32.add (local.get $positions) (local.get $offset))))
+      (f64.mul (f64.promote_f32 (f32.load (i32.add (local.get $positions)
+        (i32.add (global.get $SVG_TEXT_POSITION_FRACTIONS) (local.get $offset))))) (local.get $basis))))
+
+  ;; How far down the baseline-shift of the text content element $nodePtr
+  ;; (its positions at $positions) moves its segments: its length's
+  ;; negation, or for sub (down) and super (up) half of its primary font's
+  ;; ascent plus descent in whole pixels at its used size (Blink's
+  ;; FontMetrics::FloatHeight).
+  (func $svgTextElementShift (param $nodePtr i32) (param $positions i32) (result f64)
+    (local $flags i32) (local $fontPtr i32) (local $scale f32) (local $half f64)
+    (local.set $flags (i32.load (i32.add (local.get $positions) (global.get $SVG_TEXT_POSITION_FLAGS))))
+    (if (i32.eqz (i32.and (local.get $flags) (i32.or (global.get $SVG_TEXT_POSITION_SUB) (global.get $SVG_TEXT_POSITION_SUPER))))
+      (then (return (f64.promote_f32 (f32.load (i32.add (local.get $positions) (global.get $SVG_TEXT_POSITION_SHIFT)))))))
+    (local.set $fontPtr (call $fontTablePtrFor (local.get $nodePtr)))
+    (local.set $scale (f32.div (call $usedFontSize (local.get $nodePtr))
+      (f32.convert_i32_u (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_UPEM))))))
+    (local.set $half (f64.mul (f64.const 0.5) (f64.promote_f32 (f32.add
+      (call $fontMetricPx (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_ASCENDER))) (local.get $scale))
+      (call $fontMetricPx (i32.sub (i32.const 0) (i32.load (i32.add (local.get $fontPtr) (global.get $FONT_TABLE_OFFSET_DESCENDER))))
+        (local.get $scale))))))
+    (select (local.get $half) (f64.neg (local.get $half)) (i32.and (local.get $flags) (global.get $SVG_TEXT_POSITION_SUB))))
 
   ;; Whether the box establishes an independent formatting context, from
   ;; its static fields: the record's flag (overflow other than visible and
@@ -1407,10 +1714,13 @@
   ;; align-content. Safe overflow alignment, explicit or by default, keeps
   ;; content that overflows at the start; unsafe overflow alignment moves it
   ;; past the start. A child placed by an inset stays where its containing
-  ;; block put it ($shiftSubtreeWalk).
+  ;; block put it ($shiftSubtreeWalk). The line boxes of an inline
+  ;; formatting context root move with its children: their offsets are
+  ;; relative to its content box, which stays.
   (func $blockAlignContentShift (param $nodeIndex i32) (param $nodePtr i32) (param $contentH f32) (param $natural f32)
     (local $align i32) (local $free f32) (local $delta f32)
     (local $childCount i32) (local $firstChild i32) (local $cursor i32)
+    (local $runPtr i32) (local $lineCount i32) (local $lineRec i32)
     (local.set $align (call $blockAlignContent (local.get $nodePtr)))
     (local.set $free (f32.sub (local.get $contentH) (local.get $natural)))
     (local.set $delta
@@ -1423,6 +1733,21 @@
           (i32.eqz (i32.and (local.get $align) (i32.const 8))))
       (then (local.set $delta (f32.const 0))))
     (if (f32.eq (local.get $delta) (f32.const 0)) (then (return)))
+    ;; Whole LayoutUnits, as the children move.
+    (local.set $delta (call $luToPx (call $pxToLu (local.get $delta))))
+    (if (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))) (global.get $FLAG_IS_INLINE_CTX))
+      (then
+        (local.set $runPtr (call $textRunPtrOf (local.get $nodeIndex)))
+        (local.set $lineCount (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_LINE_COUNT))))
+        (block $linesDone (loop $lines
+          (br_if $linesDone (i32.ge_u (local.get $cursor) (local.get $lineCount)))
+          (local.set $lineRec (call $textLineRec
+            (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_LINE_OFFSET))) (local.get $cursor)))
+          (f32.store (i32.add (local.get $lineRec) (global.get $TEXT_LINE_OFFSET_Y))
+            (f32.add (f32.load (i32.add (local.get $lineRec) (global.get $TEXT_LINE_OFFSET_Y))) (local.get $delta)))
+          (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+          (br $lines)))
+        (local.set $cursor (i32.const 0))))
     (local.set $childCount (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
     (local.set $firstChild (call $nodeFirstChildIdx (local.get $nodePtr)))
     (block $done (loop $children
@@ -1575,16 +1900,20 @@
   (global $layoutStaleHigh (mut i32) (i32.const 0))
 
   (func $layoutCacheExtEnsure (param $nodeCount i32)
-    (local $grown i32)
+    (local $grown i32) (local $capacity i32)
     (if (i32.le_u (local.get $nodeCount) (global.get $layoutCacheExtCapacity)) (then (return)))
+    ;; Half again the old capacity: a page that gains nodes in each frame
+    ;; reallocates and copies the entries only every few frames.
+    (local.set $capacity (i32.add (global.get $layoutCacheExtCapacity) (i32.shr_u (global.get $layoutCacheExtCapacity) (i32.const 1))))
+    (if (i32.lt_u (local.get $capacity) (local.get $nodeCount)) (then (local.set $capacity (local.get $nodeCount))))
     (local.set $grown (call $sharedBlockGrow (global.get $layoutCacheExt) (global.get $layoutCacheExtCapacity)
-      (local.get $nodeCount) (global.get $LAYOUT_CACHE_EXT_ENTRY_SIZE)))
+      (local.get $capacity) (global.get $LAYOUT_CACHE_EXT_ENTRY_SIZE)))
     (memory.fill
       (i32.add (local.get $grown) (i32.mul (global.get $layoutCacheExtCapacity) (global.get $LAYOUT_CACHE_EXT_ENTRY_SIZE)))
       (i32.const 0)
-      (i32.mul (i32.sub (local.get $nodeCount) (global.get $layoutCacheExtCapacity)) (global.get $LAYOUT_CACHE_EXT_ENTRY_SIZE)))
+      (i32.mul (i32.sub (local.get $capacity) (global.get $layoutCacheExtCapacity)) (global.get $LAYOUT_CACHE_EXT_ENTRY_SIZE)))
     (global.set $layoutCacheExt (local.get $grown))
-    (global.set $layoutCacheExtCapacity (local.get $nodeCount)))
+    (global.set $layoutCacheExtCapacity (local.get $capacity)))
 
   (func $layoutCacheExtOf (param $nodeIndex i32) (result i32)
     (i32.add (global.get $layoutCacheExt)
@@ -2750,10 +3079,10 @@
           (local.get $cbX) (local.get $cbY) (local.get $cbWidth) (local.get $cbHeightDef) (local.get $cbHeight)
           (local.get $absCbX) (local.get $absCbY) (local.get $absCbW) (local.get $absCbH)
           (local.get $inStrutPos) (local.get $inStrutNeg) (local.get $context)))
-        (if (i32.and (local.get $fragmented)
-              (i32.or (i32.ne (i32.load offset=0x38 (local.get $rec)) (global.get $layoutInvocationGen))
+        (if (if (result i32) (local.get $fragmented)
+              (then (i32.or (i32.ne (i32.load offset=0x38 (local.get $rec)) (global.get $layoutInvocationGen))
                 (i32.eqz (call $measureFragmentMatches
-                  (i32.add (local.get $fragmentExtension) (i32.const 0x120)) (local.get $cbY) (local.get $fragmented)))))
+                  (i32.add (local.get $fragmentExtension) (i32.const 0x120)) (local.get $cbY) (local.get $fragmented))))) (else (i32.const 0)))
           (then (local.set $hit (i32.const 0))))
         (if (local.get $hit)
           (then
@@ -3136,6 +3465,9 @@
     (param $containerRtl i32)
     (result f32)
 
+    ;; The grid area of an out-of-flow child of a grid container
+    ;; ($gridOutOfFlowAreaOf), and whether the container holds one.
+    (local $gridAreaX f32) (local $gridAreaY f32) (local $gridAreaW f32) (local $gridAreaH f32) (local $gridAreaHeld i32)
     (local $nodePtr i32)
     (local $boxPtr  i32)
     (local $flags   i32)
@@ -4119,10 +4451,13 @@
             (local.set $contentW (local.get $contentH))
             (local.set $inlineSizeFromRatio (i32.const 1))
             ;; The automatic minimum size of the ratio-dependent axis is its
-            ;; min-content size unless that axis scrolls (CSS Sizing 4
-            ;; §5.3); an explicit min-width replaces it below.
+            ;; min-content size unless that axis scrolls or the box is
+            ;; replaced content (CSS Sizing 4 §5.3), whose own width comes
+            ;; from the ratio; an explicit min-width replaces it below.
             (if (i32.and
-                  (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_W_TAG))) (global.get $TAG_AUTO))
+                  (i32.and
+                    (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_W_TAG))) (global.get $TAG_AUTO))
+                    (i32.eqz (call $replacedContent (local.get $nodePtr))))
                   (i32.eqz (i32.and (local.get $flags) (global.get $FLAG_SCROLLABLE_OVERFLOW_X))))
               (then (local.set $contentW (call $fmax (local.get $contentW)
                 (f32.sub (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $nodeIndex)) (global.get $INTRINSIC_MIN))))
@@ -4313,24 +4648,28 @@
     ;; margin must not escape through it (topOpen), its last child's
     ;; bottom margin must not collapse out (bottom-open), and it is never
     ;; collapse-through. This is the WAT-side half of the "no writer flag
-    ;; forcing" decision recorded in design/floats.md.
+    ;; forcing" decision recorded in design/floats.md. An absolutely
+    ;; positioned or fixed box establishes one too (CSS 2, 9.4.1), and its
+    ;; margins do not collapse, not even with its in-flow children (CSS 2,
+    ;; 8.3.1): its first child's top margin stays inside it, where the
+    ;; out-of-flow placement keeps it (a margin collapsed out of it went
+    ;; nowhere, since no flow places the box).
     (local.set $bfc (i32.or
       (i32.or
         (i32.or
           (call $establishesIndependentFormattingContext (local.get $nodePtr))
           (call $isAtomicInlineContainerDisplay (local.get $display)))
-        (local.get $isFloat))
+        (i32.or (local.get $isFloat) (local.get $isAbs)))
       ;; This box is being laid out AS a flex/grid item (see the global's
       ;; doc comment): an independent formatting context.
       (i32.eq (local.get $nodeIndex) (global.get $itemFCNodeIndex))))
 
     ;; Exclusion level (design/floats.md): contents of a box that
     ;; starts an independent formatting context get their own float space.
-    ;; isAbs is included so the post-hoc inset-application $shiftSubtreeXY
-    ;; below never has to touch exclusion entries (an abs box's floats live
-    ;; and die at its own level). float≠none is already in $bfc above.
-    ;; Popped after pass 2, before the computed-box write.
-    (local.set $startsFC (i32.or (local.get $bfc) (local.get $isAbs)))
+    ;; An abs box's floats live and die at its own level, so the post-hoc
+    ;; inset-application $shiftSubtreeXY below never touches exclusion
+    ;; entries. Popped after pass 2, before the computed-box write.
+    (local.set $startsFC (local.get $bfc))
     (if (local.get $startsFC) (then (call $exclusionPushLevel)))
     ;; Spanner flow for this box's children: a multi-column container
     ;; starts one at its content box; a spanning ancestor in a flow passes
@@ -6812,16 +7151,48 @@
                       (else
                         ;; A flex container's child starts from its content
                         ;; box's start and takes its sole-item alignment
-                        ;; there ($flexStaticPositionAlign).
+                        ;; there ($flexStaticPositionAlign); a grid
+                        ;; container's, from the start of its sole-item
+                        ;; grid area ($gridStaticPositionAlign).
                         (if (call $isFlexContainerDisplay (local.get $display))
                           (then (call $staticPositionRecord (i32.add (local.get $firstChildIndex) (local.get $ci)) (f32.const 0) (f32.const 0))))
+                        ;; A grid container that is the child's containing
+                        ;; block places it in its grid area
+                        ;; ($gridOutOfFlowAreaOf); else the child takes the
+                        ;; container's containing block.
+                        (local.set $gridAreaHeld (i32.const 0))
+                        (local.set $gridAreaX (local.get $childAbsX))
+                        (local.set $gridAreaY (local.get $childAbsY))
+                        (local.set $gridAreaW (local.get $childAbsW))
+                        (local.set $gridAreaH (local.get $childAbsH))
+                        (if (call $isGridContainerDisplay (local.get $display))
+                          (then
+                            (call $gridOutOfFlowAreaOf (i32.add (local.get $firstChildIndex) (local.get $ci)) (local.get $nodePtr)
+                              (local.get $childAbsX) (local.get $childAbsY) (local.get $childAbsW) (local.get $childAbsH)
+                              (local.get $contentX) (local.get $contentY))
+                            (local.set $gridAreaH) (local.set $gridAreaW) (local.set $gridAreaY) (local.set $gridAreaX)
+                            (local.set $gridAreaHeld)
+                            (if (local.get $gridAreaHeld)
+                              (then (call $staticPositionRecord (i32.add (local.get $firstChildIndex) (local.get $ci))
+                                (if (result f32) (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL)))
+                                  (then (f32.sub (f32.add (local.get $contentX) (local.get $contentW))
+                                    (f32.add (local.get $gridAreaX) (local.get $gridAreaW))))
+                                  (else (f32.sub (local.get $gridAreaX) (local.get $contentX))))
+                                (f32.sub (local.get $gridAreaY) (local.get $contentY))))
+                              (else (call $gridStaticPositionStart (i32.add (local.get $firstChildIndex) (local.get $ci)) (local.get $nodePtr))))))
                         (call $layoutOutOfFlowBox (i32.add (local.get $firstChildIndex) (local.get $ci))
-                          (local.get $childAbsX) (local.get $childAbsY) (local.get $childAbsW) (local.get $childAbsH)
+                          (local.get $gridAreaX) (local.get $gridAreaY) (local.get $gridAreaW) (local.get $gridAreaH)
                           (local.get $contentX) (local.get $contentY) (local.get $contentW)
                           (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL))))
                         (if (call $isFlexContainerDisplay (local.get $display))
                           (then (call $flexStaticPositionAlign (i32.add (local.get $firstChildIndex) (local.get $ci))
-                            (local.get $nodePtr) (local.get $contentW) (local.get $contentH) (local.get $childAbsW))))))))
+                            (local.get $nodePtr) (local.get $contentW) (local.get $contentH) (local.get $childAbsW))))
+                        (if (call $isGridContainerDisplay (local.get $display))
+                          (then (call $gridStaticPositionAlign (i32.add (local.get $firstChildIndex) (local.get $ci))
+                            (local.get $nodePtr)
+                            (select (local.get $gridAreaW) (local.get $contentW) (local.get $gridAreaHeld))
+                            (select (local.get $gridAreaH) (local.get $contentH) (local.get $gridAreaHeld))
+                            (local.get $gridAreaW) (local.get $gridAreaHeld))))))))
                 (if (call $mathLaysOutChildren (local.get $nodeIndex) (local.get $display))
                   (then (call $mathPlaceOutOfFlow (local.get $nodeIndex) (local.get $firstChildIndex) (local.get $childCount)
                     (i32.add (local.get $firstChildIndex) (local.get $ci)) (local.get $contentX) (local.get $contentY)
@@ -7336,6 +7707,98 @@
       (then (f32.add (local.get $contentH) (f32.add (local.get $pt) (local.get $pb))))   ;; padding-box height (post-flow for auto)
       (else (local.get $inherited))))
 
+  ;; The grid area of an absolutely positioned child of the grid container
+  ;; at $nodePtr whose insets are auto: the container's padding box when
+  ;; the container is the child's containing block (CSS Grid 1 §9.1, the
+  ;; auto lines are the padding edges), else its content box (§9.2).
+  (func $gridStaticAreaIsPadding (param $nodePtr i32) (param $childPtr i32) (result i32)
+    (if (result i32) (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_POSITION))) (global.get $POS_FIXED))
+      (then (call $containsFixed (local.get $nodePtr)))
+      (else (call $containsAbsolute (local.get $nodePtr)))))
+  ;; Records the static position of the out-of-flow child $childIdx of the
+  ;; grid container at $nodePtr at the start of its grid area
+  ;; ($gridStaticAreaIsPadding).
+  (func $gridStaticPositionStart (param $childIdx i32) (param $nodePtr i32)
+    (if (call $gridStaticAreaIsPadding (local.get $nodePtr) (call $nodePtrOf (local.get $childIdx)))
+      (then (call $staticPositionRecord (local.get $childIdx)
+        (f32.neg (f32.load (i32.add (local.get $nodePtr)
+          (select (global.get $NODE_PAD_RIGHT) (global.get $NODE_PAD_LEFT)
+            (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL)))))))
+        (f32.neg (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_TOP))))))
+      (else (call $staticPositionRecord (local.get $childIdx) (f32.const 0) (f32.const 0)))))
+  ;; CSS Grid 1 §9.1 and §9.2: an absolutely positioned child of a grid
+  ;; container has its static position as if it were the sole grid item in
+  ;; its grid area ($gridStaticAreaIsPadding). Its layout placed it at the
+  ;; area's start ($gridStaticPositionStart); this moves it on each axis
+  ;; whose insets are both auto by its share of the free space of the area,
+  ;; from the content box of $contentW x $contentH px, or with $isArea from
+  ;; its grid area of that size ($gridOutOfFlowAreaOf):
+  ;; justify-self (else justify-items) on the inline axis, align-self (else
+  ;; align-items) on the block axis. normal and stretch keep the start.
+  ;; Its margins resolve against $cbW.
+  (func $gridStaticPositionAlign (param $childIdx i32) (param $nodePtr i32)
+    (param $contentW f32) (param $contentH f32) (param $cbW f32) (param $isArea i32)
+    (local $childPtr i32) (local $boxPtr i32) (local $rtl i32) (local $self i32) (local $value i32)
+    (local $fx f32) (local $fy f32) (local $freeW f32) (local $freeH f32) (local $dx f32) (local $dy f32)
+    (local.set $childPtr (call $nodePtrOf (local.get $childIdx)))
+    (local.set $boxPtr (call $boxPtrOf (local.get $childIdx)))
+    (local.set $rtl (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL))) (i32.const 0)))
+    ;; The inline axis, as a share from the left edge.
+    (local.set $self (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_JUSTIFY_SELF))))
+    (local.set $value (select (i32.sub (local.get $self) (i32.const 1))
+      (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_JUSTIFY_ITEMS)))
+        (i32.xor (global.get $JUSTIFY_ITEMS_LEGACY) (i32.const -1)))
+      (local.get $self)))
+    (local.set $value (call $alignSelfEdge (local.get $value) (i32.const 1) (local.get $childPtr) (local.get $rtl)))
+    (local.set $fx (call $gridStaticShare (local.get $value) (local.get $rtl)))
+    ;; The block axis, as a share from the top edge.
+    (local.set $self (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_ALIGN_SELF))))
+    (local.set $value (select (i32.sub (local.get $self) (i32.const 1))
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ALIGN_ITEMS))) (local.get $self)))
+    (local.set $value (call $alignSelfEdge (local.get $value) (i32.const 0) (local.get $childPtr) (local.get $rtl)))
+    (local.set $fy (call $gridStaticShare (local.get $value) (i32.const 0)))
+    (if (i32.and (i32.eqz (local.get $isArea)) (call $gridStaticAreaIsPadding (local.get $nodePtr) (local.get $childPtr)))
+      (then
+        (local.set $contentW (f32.add (local.get $contentW) (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_LEFT)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_RIGHT))))))
+        (local.set $contentH (f32.add (local.get $contentH) (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_TOP)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_PAD_BOTTOM))))))))
+    (local.set $freeW (f32.sub (f32.sub (f32.sub
+      (local.get $contentW)
+      (call $luToPx (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_WIDTH)))))
+      (call $resolveMargin (local.get $childPtr) (global.get $NODE_MARGIN_LEFT) (local.get $cbW)))
+      (call $resolveMargin (local.get $childPtr) (global.get $NODE_MARGIN_RIGHT) (local.get $cbW))))
+    (local.set $freeH (f32.sub (f32.sub (f32.sub
+      (local.get $contentH)
+      (call $luToPx (i32.load (i32.add (local.get $boxPtr) (global.get $BOX_HEIGHT)))))
+      (call $resolveMargin (local.get $childPtr) (global.get $NODE_MARGIN_TOP) (local.get $cbW)))
+      (call $resolveMargin (local.get $childPtr) (global.get $NODE_MARGIN_BOTTOM) (local.get $cbW))))
+    ;; The box starts at the inline-start edge: the left, or the right in rtl.
+    (if (i32.and
+          (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_INSET_LEFT_TAG))) (global.get $TAG_AUTO))
+          (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_INSET_RIGHT_TAG))) (global.get $TAG_AUTO)))
+      (then (local.set $dx (select
+        (f32.neg (f32.mul (f32.sub (f32.const 1) (local.get $fx)) (local.get $freeW)))
+        (f32.mul (local.get $fx) (local.get $freeW))
+        (local.get $rtl)))))
+    (if (i32.and
+          (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_INSET_TOP_TAG))) (global.get $TAG_AUTO))
+          (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_INSET_BOTTOM_TAG))) (global.get $TAG_AUTO)))
+      (then (local.set $dy (f32.mul (local.get $fy) (local.get $freeH)))))
+    (if (i32.or (f32.ne (local.get $dx) (f32.const 0)) (f32.ne (local.get $dy) (f32.const 0)))
+      (then (call $shiftSubtreeXYLu (local.get $childIdx) (call $pxToLu (local.get $dx)) (call $pxToLu (local.get $dy))))))
+
+  ;; The share of the free space before a grid child's static position for
+  ;; the alignment $value, from the left or top edge; $rtl puts start at
+  ;; the right edge of the inline axis.
+  (func $gridStaticShare (param $value i32) (param $rtl i32) (result f32)
+    (if (i32.eq (local.get $value) (global.get $ALIGN_CENTER)) (then (return (f32.const 0.5))))
+    (if (i32.eq (local.get $value) (global.get $ALIGN_LEFT)) (then (return (f32.const 0))))
+    (if (i32.eq (local.get $value) (global.get $ALIGN_RIGHT)) (then (return (f32.const 1))))
+    (if (i32.or (i32.eq (local.get $value) (global.get $ALIGN_FLEX_END)) (i32.eq (local.get $value) (global.get $ALIGN_WRITING_END)))
+      (then (return (select (f32.const 0) (f32.const 1) (local.get $rtl)))))
+    (select (f32.const 1) (f32.const 0) (local.get $rtl)))
+
   ;; The static position of an out-of-flow child, from pass 1 to pass 2:
   ;; its offsets from the parent's content origin (inline from the inline
   ;; start, block from the top) in LayoutUnits, kept in the child's box
@@ -7344,8 +7807,8 @@
   ;; the box take: 0 the parent's, 1 ltr, 2 rtl
   ;; ($staticPositionRecordDirected). A flex container records its content
   ;; box's start and aligns the child after its layout
-  ;; ($flexStaticPositionAlign); a parent that records none (a grid
-  ;; container) leaves the child at its containing block's origin.
+  ;; ($flexStaticPositionAlign), and a grid container its padding box's
+  ;; ($gridStaticPositionAlign).
   (func $staticPositionRecord (param $nodeIndex i32) (param $inline f32) (param $block f32)
     (local $boxPtr i32)
     (local.set $boxPtr (call $boxPtrOf (local.get $nodeIndex)))
@@ -9240,7 +9703,7 @@
     (local $freeLu i32) (local $gapLu i32) (local $roundEligible i32)
     (local $contentLu i32) (local $marginLu i32) (local $maximumContributionLu i32)
     (local $flexFraction f32) (local $factor f32)
-    (local $maximumSpan i32) (local $scratchMark i32)
+    (local $nextSpan i32) (local $itemSpan i32) (local $scratchMark i32)
     (local $tracks i32) (local $order i32) (local $contributions i32)
     (local $trackRecord i32) (local $itemRecord i32)
     (local.set $gapLu (call $pxToLuHalfUp (local.get $gap)))
@@ -9311,9 +9774,7 @@
       (local.set $track (i32.add (local.get $track) (i32.const 1)))
       (br $initialize)))
 
-    ;; Each item's contributions, and the widest span of an item that spans
-    ;; no flexible track: the span groups stop there, so a grid of many
-    ;; single-span items costs one group and not one per track.
+    ;; Each item's contributions, and whether it spans a flexible track.
     (local.set $item (i32.const 0))
     (block $contributionsDone (loop $contributionLoop
       (br_if $contributionsDone (i32.ge_u (local.get $item) (local.get $childCount)))
@@ -9342,10 +9803,7 @@
             (br $flexScan)))
           (i32.store offset=12 (local.get $itemRecord) (local.get $flexible))
           (if (local.get $flexible)
-            (then (local.set $flexibleItems (i32.const 1)))
-            (else
-              (if (i32.gt_s (local.get $span) (local.get $maximumSpan))
-                (then (local.set $maximumSpan (local.get $span))))))
+            (then (local.set $flexibleItems (i32.const 1))))
           ;; An item's min-content and max-content contributions to the
           ;; columns hold its fixed min-width and max-width
           ;; ($intrinsicContributionPx, CSS Sizing 3 §5.1).
@@ -9404,10 +9862,32 @@
     ;; minimums, min-content contributions to content-based minimums,
     ;; max-content contributions to max-content minimums, then min-content
     ;; contributions to intrinsic maximums and max-content contributions to
-    ;; max-content maximums.
-    (local.set $span (i32.const 1))
+    ;; max-content maximums. Only the spans of the items form groups: each
+    ;; round takes the next larger span that an item has, so the groups
+    ;; cost the items' distinct spans, not every span up to the widest (an
+    ;; item of span 9999 over a grid of 10000 tracks is two groups, not
+    ;; 9999 rounds over every track). A span without items would change no
+    ;; track.
+    (local.set $span (i32.const 0))
     (block $spansDone (loop $spanLoop
-      (br_if $spansDone (i32.gt_s (local.get $span) (local.get $maximumSpan)))
+      (local.set $nextSpan (i32.const -1))
+      (local.set $item (i32.const 0))
+      (block $nextSpanDone (loop $nextSpanLoop
+        (br_if $nextSpanDone (i32.ge_u (local.get $item) (local.get $childCount)))
+        (call $gridItemTracks (local.get $items) (local.get $item) (local.get $columns))
+        (local.set $end)
+        (local.set $start)
+        (local.set $itemSpan (i32.sub (local.get $end) (local.get $start)))
+        (if (i32.and
+              (i32.eqz (i32.load offset=12 (i32.add (local.get $contributions) (i32.shl (local.get $item) (i32.const 4)))))
+              (i32.and (i32.gt_s (local.get $itemSpan) (local.get $span))
+                (i32.lt_u (local.get $itemSpan) (local.get $nextSpan))))
+          (then (local.set $nextSpan (local.get $itemSpan))))
+        (local.set $item (i32.add (local.get $item) (i32.const 1)))
+        (br $nextSpanLoop)))
+      (br_if $spansDone (i32.eq (local.get $nextSpan) (i32.const -1)))
+      (local.set $span (local.get $nextSpan))
+      (global.set $gridSpanGroupCount (i32.add (global.get $gridSpanGroupCount) (i32.const 1)))
       (local.set $step (global.get $GRID_SIZING_INTRINSIC_MINIMUMS))
       (block $stepsDone (loop $stepLoop
         (br_if $stepsDone (i32.gt_u (local.get $step) (global.get $GRID_SIZING_MAX_CONTENT_MAXIMUMS)))
@@ -9432,7 +9912,6 @@
           (local.get $tracks) (local.get $sizes) (local.get $limits) (local.get $count) (local.get $step))
         (local.set $step (i32.add (local.get $step) (i32.const 1)))
         (br $stepLoop)))
-      (local.set $span (i32.add (local.get $span) (i32.const 1)))
       (br $spanLoop)))
 
     ;; Step 4: every item that spans a flexible track, together, increases
@@ -17706,6 +18185,113 @@
       (local.set $track (i32.add (local.get $track) (i32.const 1)))
       (br $tracks))))
 
+  ;; The grid area of each absolutely positioned child of a grid container
+  ;; that is its containing block (CSS Grid 1 §9.1), by node index: the
+  ;; offsets of its left, right, top and bottom edges from the container's
+  ;; content box origin in px, NaN for an edge on an auto line, which is
+  ;; the container's padding edge; 1 at offset 16 when it holds an area;
+  ;; and at offset 20 the node index of the grid container that wrote it.
+  ;; The container's layout ($layoutGridContent) writes the record of each
+  ;; out-of-flow child, NaN in every field for one whose containing block
+  ;; is another box, and its out-of-flow pass places the child in the area
+  ;; ($gridOutOfFlowAreaOf). A record stays when its node index goes to
+  ;; another box, such as a row of a later scene: a reader names the
+  ;; container that it expects ($gridOutOfFlowAreaEdge).
+  (global $gridOutOfFlowAreaTable (mut i32) (i32.const 0))
+  (global $gridOutOfFlowAreaCapacity (mut i32) (i32.const 0))
+  (global $GRID_OUT_OF_FLOW_AREA_SIZE i32 (i32.const 24))
+  (func $gridOutOfFlowAreasEnsure (param $nodeCount i32)
+    (local $grown i32)
+    (if (i32.le_u (local.get $nodeCount) (global.get $gridOutOfFlowAreaCapacity)) (then (return)))
+    (local.set $grown (call $sharedBlockGrow (global.get $gridOutOfFlowAreaTable) (global.get $gridOutOfFlowAreaCapacity)
+      (local.get $nodeCount) (global.get $GRID_OUT_OF_FLOW_AREA_SIZE)))
+    (memory.fill
+      (i32.add (local.get $grown) (i32.mul (global.get $gridOutOfFlowAreaCapacity) (global.get $GRID_OUT_OF_FLOW_AREA_SIZE)))
+      (i32.const 0)
+      (i32.mul (i32.sub (local.get $nodeCount) (global.get $gridOutOfFlowAreaCapacity)) (global.get $GRID_OUT_OF_FLOW_AREA_SIZE)))
+    (global.set $gridOutOfFlowAreaTable (local.get $grown))
+    (global.set $gridOutOfFlowAreaCapacity (local.get $nodeCount)))
+  ;; The record of node $nodeIndex.
+  (func $gridOutOfFlowAreaRecord (param $nodeIndex i32) (result i32)
+    (i32.add (global.get $gridOutOfFlowAreaTable) (i32.mul (local.get $nodeIndex) (global.get $GRID_OUT_OF_FLOW_AREA_SIZE))))
+  (func $gridOutOfFlowAreaStore (param $nodeIndex i32) (param $owner i32) (param $held i32)
+    (param $left f32) (param $right f32) (param $top f32) (param $bottom f32)
+    (local $record i32)
+    (if (i32.ge_u (local.get $nodeIndex) (global.get $gridOutOfFlowAreaCapacity)) (then (return)))
+    (local.set $record (call $gridOutOfFlowAreaRecord (local.get $nodeIndex)))
+    (f32.store (local.get $record) (local.get $left))
+    (f32.store offset=4 (local.get $record) (local.get $right))
+    (f32.store offset=8 (local.get $record) (local.get $top))
+    (f32.store offset=12 (local.get $record) (local.get $bottom))
+    (i32.store offset=16 (local.get $record) (local.get $held))
+    (i32.store offset=20 (local.get $record) (local.get $owner)))
+  ;; The grid area of the out-of-flow child $childIdx of the grid container
+  ;; at $nodePtr, whose padding box is ($absX, $absY, $absW, $absH) and
+  ;; content box origin ($contentX, $contentY): 1 and the area's x, y,
+  ;; width and height, an auto line at the padding edge; or 0 and the
+  ;; padding box when the container is not the child's containing block.
+  (func $gridOutOfFlowAreaOf (param $childIdx i32) (param $nodePtr i32)
+    (param $absX f32) (param $absY f32) (param $absW f32) (param $absH f32)
+    (param $contentX f32) (param $contentY f32) (result i32 f32 f32 f32 f32)
+    (local $record i32) (local $left f32) (local $right f32) (local $top f32) (local $bottom f32)
+    (if (i32.ge_u (local.get $childIdx) (global.get $gridOutOfFlowAreaCapacity))
+      (then (return (i32.const 0) (local.get $absX) (local.get $absY) (local.get $absW) (local.get $absH))))
+    (local.set $record (call $gridOutOfFlowAreaRecord (local.get $childIdx)))
+    (if (i32.eqz (i32.load offset=16 (local.get $record)))
+      (then (return (i32.const 0) (local.get $absX) (local.get $absY) (local.get $absW) (local.get $absH))))
+    (local.set $left (f32.load (local.get $record)))
+    (local.set $right (f32.load offset=4 (local.get $record)))
+    (local.set $top (f32.load offset=8 (local.get $record)))
+    (local.set $bottom (f32.load offset=12 (local.get $record)))
+    (local.set $left (if (result f32) (f32.ne (local.get $left) (local.get $left))
+      (then (local.get $absX)) (else (f32.add (local.get $contentX) (local.get $left)))))
+    (local.set $right (if (result f32) (f32.ne (local.get $right) (local.get $right))
+      (then (f32.add (local.get $absX) (local.get $absW))) (else (f32.add (local.get $contentX) (local.get $right)))))
+    (local.set $top (if (result f32) (f32.ne (local.get $top) (local.get $top))
+      (then (local.get $absY)) (else (f32.add (local.get $contentY) (local.get $top)))))
+    (local.set $bottom (if (result f32) (f32.ne (local.get $bottom) (local.get $bottom))
+      (then (f32.add (local.get $absY) (local.get $absH))) (else (f32.add (local.get $contentY) (local.get $bottom)))))
+    (i32.const 1) (local.get $left) (local.get $top)
+    (call $fmax (f32.const 0) (f32.sub (local.get $right) (local.get $left)))
+    (call $fmax (f32.const 0) (f32.sub (local.get $bottom) (local.get $top))))
+  ;; The edge $side (0 top, 1 right, 2 bottom, 3 left) of the grid area of
+  ;; node $nodeIndex in grid container $containerIndex, its parent, as an
+  ;; offset from the container's content box origin in px; NaN on an auto
+  ;; line (the padding edge), and for a node without a grid area in that
+  ;; container: a record that another container wrote, or one of an earlier
+  ;; scene whose node index the node took, or a container that is no grid.
+  ;; The computed insets read it (computed-readback's $readbackInsetEdgeOf).
+  (func $gridOutOfFlowAreaEdge (param $nodeIndex i32) (param $containerIndex i32) (param $side i32) (result f32)
+    (local $record i32) (local $display i32)
+    (if (i32.or (i32.lt_s (local.get $nodeIndex) (i32.const 0))
+          (i32.ge_u (local.get $nodeIndex) (global.get $gridOutOfFlowAreaCapacity)))
+      (then (return (f32.const nan))))
+    (local.set $record (call $gridOutOfFlowAreaRecord (local.get $nodeIndex)))
+    (if (i32.eqz (i32.load offset=16 (local.get $record))) (then (return (f32.const nan))))
+    (if (i32.ne (i32.load offset=20 (local.get $record)) (local.get $containerIndex)) (then (return (f32.const nan))))
+    (local.set $display (i32.load8_u (i32.add (i32.add (global.get $LAYOUT_BUFFER_BASE)
+      (i32.mul (local.get $containerIndex) (global.get $NODE_SIZE))) (global.get $NODE_DISPLAY))))
+    (if (i32.and (i32.ne (local.get $display) (global.get $DISPLAY_GRID)) (i32.ne (local.get $display) (global.get $DISPLAY_INLINE_GRID)))
+      (then (return (f32.const nan))))
+    (f32.load (i32.add (local.get $record)
+      (if (result i32) (i32.eqz (local.get $side)) (then (i32.const 8))
+        (else (if (result i32) (i32.eq (local.get $side) (i32.const 1)) (then (i32.const 4))
+          (else (if (result i32) (i32.eq (local.get $side) (i32.const 2)) (then (i32.const 12))
+            (else (i32.const 0))))))))))
+  ;; The offset of grid line $line from the start of the tracks of one axis
+  ;; ($positions and $sizes, $count tracks): as an area's start edge, the
+  ;; start of track $line; as its end edge ($end 1), the end of track
+  ;; $line - 1. A line past the last track is the end of the last.
+  (func $gridLineOffset (param $positions i32) (param $sizes i32) (param $count i32) (param $line i32) (param $end i32) (result f32)
+    (local $track i32)
+    (if (i32.eqz (local.get $count)) (then (return (f32.const 0))))
+    (if (i32.and (i32.eqz (local.get $end)) (i32.lt_s (local.get $line) (local.get $count)))
+      (then (return (f32.load (i32.add (local.get $positions) (i32.shl (local.get $line) (i32.const 2)))))))
+    (if (i32.eqz (local.get $line)) (then (return (f32.load (local.get $positions)))))
+    (local.set $track (i32.sub (call $minI32 (local.get $line) (local.get $count)) (i32.const 1)))
+    (f32.add (f32.load (i32.add (local.get $positions) (i32.shl (local.get $track) (i32.const 2))))
+      (f32.load (i32.add (local.get $sizes) (i32.shl (local.get $track) (i32.const 2))))))
+
   (func $gridItemJustify (param $child i32) (param $parent i32) (result i32)
     (local $self i32)
     (local.set $self (i32.load8_u (i32.add (local.get $child) (global.get $NODE_JUSTIFY_SELF))))
@@ -17989,6 +18575,21 @@
         (local.set $endValue) (local.set $endKind)))
     (local.get $startKind) (local.get $startValue) (local.get $endKind) (local.get $endValue))
 
+  ;; The sides of one axis of an absolutely positioned child's placement
+  ;; that lie on a definite line (CSS Grid 1 §9.1): bit 0 its start, bit 1
+  ;; its end. A line is definite, and so is a span whose other side is a
+  ;; line; any other side is auto, the padding edge.
+  (func $gridDefiniteSides (param $startKind i32) (param $endKind i32) (result i32)
+    (i32.or
+      (i32.or (i32.eq (local.get $startKind) (global.get $GRID_PLACEMENT_LINE))
+        (i32.and (i32.eq (local.get $startKind) (global.get $GRID_PLACEMENT_SPAN))
+          (i32.eq (local.get $endKind) (global.get $GRID_PLACEMENT_LINE))))
+      (i32.shl
+        (i32.or (i32.eq (local.get $endKind) (global.get $GRID_PLACEMENT_LINE))
+          (i32.and (i32.eq (local.get $endKind) (global.get $GRID_PLACEMENT_SPAN))
+            (i32.eq (local.get $startKind) (global.get $GRID_PLACEMENT_LINE))))
+        (i32.const 1))))
+
   ;; The start and end line indices ($gridLineIndex) of one axis of a grid
   ;; item's placement (css-grid §8.3.1), clamped into the limited grid
   ;; ($gridClampArea). Two lines in reverse order swap, and an end line
@@ -18184,6 +18785,15 @@
     (local $namedLines i32) (local $namedStartKind i32) (local $namedStartValue i32)
     (local $namedEndKind i32) (local $namedEndValue i32)
     (local $savedGridFitContentNodeIndex i32) (local $rowRepeatSpaceUsed f32)
+    ;; Per child, the sides of its placement on a definite line
+    ;; ($gridDefiniteSides: column bits 0 and 1, row bits 2 and 3), for the
+    ;; grid areas of the out-of-flow children ($gridOutOfFlowAreaStore).
+    (local $outOfFlowSides i32) (local $definiteSides i32)
+    ;; Per child, the line indices of an out-of-flow child's placement
+    ;; against the explicit grid ($gridPlacementLines): column start and
+    ;; end, row start and end.
+    (local $outOfFlowLines i32)
+    (local $areaLeft f32) (local $areaRight f32) (local $areaTop f32) (local $areaBottom f32)
 
     (local.set $scratchMark (global.get $gridScratchTop))
     (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
@@ -18256,6 +18866,9 @@
     (local.set $items (local.get $placementScratch))
     (local.set $namedLines (call $gridScratchTake
       (i64.shl (i64.add (i64.extend_i32_u (call $maxI32 (local.get $columnFlagCount) (local.get $rowFlagCount))) (i64.const 2)) (i64.const 2))))
+    (local.set $outOfFlowSides (call $gridScratchTake (i64.extend_i32_u (call $maxI32 (local.get $childCount) (i32.const 1)))))
+    (local.set $outOfFlowLines (call $gridScratchTake
+      (i64.shl (i64.extend_i32_u (call $maxI32 (local.get $childCount) (i32.const 1))) (i64.const 4))))
     (local.set $i (i32.const 0))
     (block $resolutionDone (loop $resolution
       (br_if $resolutionDone (i32.ge_u (local.get $i) (local.get $childCount)))
@@ -18272,6 +18885,7 @@
         (local.get $namedEndKind) (local.get $namedEndValue) (local.get $columnFlagCount))
       (local.set $columnEnd)
       (local.set $columnStart)
+      (local.set $definiteSides (call $gridDefiniteSides (local.get $namedStartKind) (local.get $namedEndKind)))
       (call $gridResolveNamedPlacements
         (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_GRID_ROW_START_KIND)))
         (i32.load (i32.add (local.get $childPtr) (global.get $NODE_GRID_ROW_START_VALUE)))
@@ -18283,6 +18897,9 @@
         (local.get $namedEndKind) (local.get $namedEndValue) (local.get $rowFlagCount))
       (local.set $rowEnd)
       (local.set $rowStart)
+      (i32.store8 (i32.add (local.get $outOfFlowSides) (local.get $i))
+        (i32.or (local.get $definiteSides)
+          (i32.shl (call $gridDefiniteSides (local.get $namedStartKind) (local.get $namedEndKind)) (i32.const 2))))
       ;; An out-of-flow child is no grid item (css-grid §9): in the
       ;; intrinsic sizes it takes an empty area at the first lines, which
       ;; neither occupies a cell nor adds a track. A display: none child
@@ -18298,12 +18915,17 @@
         (else
           (if (call $inlineOutOfFlowNode (local.get $childPtr))
             (then
-              (if (local.get $intrinsicSizes)
-                (then
-                  (local.set $columnStart (i32.const 0))
-                  (local.set $columnEnd (i32.const 0))
-                  (local.set $rowStart (i32.const 0))
-                  (local.set $rowEnd (i32.const 0)))))
+              ;; Its lines name the grid area it takes as its containing
+              ;; block once the grid is sized (CSS Grid 1 §9.1), which
+              ;; needs no track of its own: they wait in $outOfFlowLines.
+              (i32.store (i32.add (local.get $outOfFlowLines) (i32.shl (local.get $i) (i32.const 4))) (local.get $columnStart))
+              (i32.store offset=4 (i32.add (local.get $outOfFlowLines) (i32.shl (local.get $i) (i32.const 4))) (local.get $columnEnd))
+              (i32.store offset=8 (i32.add (local.get $outOfFlowLines) (i32.shl (local.get $i) (i32.const 4))) (local.get $rowStart))
+              (i32.store offset=12 (i32.add (local.get $outOfFlowLines) (i32.shl (local.get $i) (i32.const 4))) (local.get $rowEnd))
+              (local.set $columnStart (i32.const 0))
+              (local.set $columnEnd (i32.const 0))
+              (local.set $rowStart (i32.const 0))
+              (local.set $rowEnd (i32.const 0)))
             (else (local.set $inFlowItems (i32.add (local.get $inFlowItems) (i32.const 1)))))))
       (i32.store (local.get $record) (local.get $columnStart))
       (i32.store offset=4 (local.get $record) (local.get $columnEnd))
@@ -19200,6 +19822,60 @@
         (f32.load (i32.add (local.get $rowSizes)
           (i32.mul (i32.sub (local.get $rowCount) (i32.const 1)) (i32.const 4))))))
     (global.set $flexCrossExtent (local.get $areaH))
+    ;; The grid areas of the out-of-flow children (CSS Grid 1 §9.1): a side
+    ;; on a definite line inside the grid lies on it, any other on the
+    ;; container's padding edge; an rtl grid's columns are mirrored in its
+    ;; content box.
+    (if (i32.eqz (local.get $intrinsicSizes))
+      (then
+        (local.set $i (i32.const 0))
+        (block $areasDone (loop $areas
+          (br_if $areasDone (i32.ge_u (local.get $i) (local.get $childCount)))
+          (local.set $childIndex (i32.add (local.get $firstChild) (local.get $i)))
+          (local.set $childPtr (call $nodePtrOf (local.get $childIndex)))
+          (if (call $inlineOutOfFlowNode (local.get $childPtr))
+            (then
+              (if (call $gridStaticAreaIsPadding (local.get $nodePtr) (local.get $childPtr))
+                (then
+                  ;; A line outside the grid (the grid it sized, its leading
+                  ;; implicit tracks included) is auto.
+                  (local.set $record (i32.add (local.get $outOfFlowLines) (i32.shl (local.get $i) (i32.const 4))))
+                  (local.set $definiteSides (i32.load8_u (i32.add (local.get $outOfFlowSides) (local.get $i))))
+                  (local.set $columnStart (i32.add (i32.load (local.get $record)) (local.get $columnLead)))
+                  (local.set $columnEnd (i32.add (i32.load offset=4 (local.get $record)) (local.get $columnLead)))
+                  (local.set $rowStart (i32.add (i32.load offset=8 (local.get $record)) (local.get $rowLead)))
+                  (local.set $rowEnd (i32.add (i32.load offset=12 (local.get $record)) (local.get $rowLead)))
+                  (local.set $areaLeft (f32.const nan))
+                  (local.set $areaRight (f32.const nan))
+                  (local.set $areaTop (f32.const nan))
+                  (local.set $areaBottom (f32.const nan))
+                  (if (i32.and (i32.ne (i32.and (local.get $definiteSides) (i32.const 1)) (i32.const 0))
+                        (i32.and (i32.ge_s (local.get $columnStart) (i32.const 0)) (i32.le_s (local.get $columnStart) (local.get $columnCount))))
+                    (then (local.set $areaLeft (call $gridLineOffset (local.get $columnPositions) (local.get $columnSizes)
+                      (local.get $columnCount) (local.get $columnStart) (i32.const 0)))))
+                  (if (i32.and (i32.ne (i32.and (local.get $definiteSides) (i32.const 2)) (i32.const 0))
+                        (i32.and (i32.ge_s (local.get $columnEnd) (i32.const 0)) (i32.le_s (local.get $columnEnd) (local.get $columnCount))))
+                    (then (local.set $areaRight (call $gridLineOffset (local.get $columnPositions) (local.get $columnSizes)
+                      (local.get $columnCount) (local.get $columnEnd) (i32.const 1)))))
+                  (if (i32.and (i32.ne (i32.and (local.get $definiteSides) (i32.const 4)) (i32.const 0))
+                        (i32.and (i32.ge_s (local.get $rowStart) (i32.const 0)) (i32.le_s (local.get $rowStart) (local.get $rowCount))))
+                    (then (local.set $areaTop (call $gridLineOffset (local.get $rowPositions) (local.get $rowSizes)
+                      (local.get $rowCount) (local.get $rowStart) (i32.const 0)))))
+                  (if (i32.and (i32.ne (i32.and (local.get $definiteSides) (i32.const 8)) (i32.const 0))
+                        (i32.and (i32.ge_s (local.get $rowEnd) (i32.const 0)) (i32.le_s (local.get $rowEnd) (local.get $rowCount))))
+                    (then (local.set $areaBottom (call $gridLineOffset (local.get $rowPositions) (local.get $rowSizes)
+                      (local.get $rowCount) (local.get $rowEnd) (i32.const 1)))))
+                  (if (local.get $gridRtl)
+                    (then
+                      (local.set $areaW (local.get $areaLeft))
+                      (local.set $areaLeft (f32.sub (local.get $contentW) (local.get $areaRight)))
+                      (local.set $areaRight (f32.sub (local.get $contentW) (local.get $areaW)))))
+                  (call $gridOutOfFlowAreaStore (local.get $childIndex) (local.get $nodeIndex) (i32.const 1)
+                    (local.get $areaLeft) (local.get $areaRight) (local.get $areaTop) (local.get $areaBottom)))
+                (else (call $gridOutOfFlowAreaStore (local.get $childIndex) (local.get $nodeIndex) (i32.const 0)
+                  (f32.const nan) (f32.const nan) (f32.const nan) (f32.const nan))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $areas)))))
     (call $gridUsedTracksStore (local.get $nodeIndex) (local.get $childCount)
       (local.get $columnSizes) (local.get $columnFlags) (local.get $columnFlagCount) (local.get $columnMapping)
       (local.get $columnCount) (local.get $explicitColumns) (local.get $columnLead)

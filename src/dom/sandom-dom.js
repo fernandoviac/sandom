@@ -54,6 +54,8 @@ const DOM_OPTION_NAMES = new Set([
   "cancelFrame",
   "timeOrigin",
   "timeZone",
+  "reportException",
+  "random",
 ]);
 
 const FORCED_STATE_NAMES = new Set(["hover", "active", "focus", "focusVisible", "focusWithin"]);
@@ -85,6 +87,15 @@ export function createSandomDOM(options = {}) {
     // (src/dom/local-time.js), UTC without one; the date and time inputs
     // take today from it.
     timeZone,
+    // The host's callback for the new document's page: each uncaught
+    // exception, unhandled rejection and failed script load, with the
+    // error that names the failed URL, as it happens (SDDocument).
+    reportException,
+    // The new document's random source: a function that gives a number in
+    // [0, 1), which the realm's crypto.getRandomValues() and randomUUID()
+    // read (src/dom/realm-host-completions.js). Without it they read the
+    // host's random numbers.
+    random,
   } = options;
   // `now`, `requestFrame`, `cancelFrame` and `timeOrigin` are the
   // document's clock (src/dom/document-clock.js): of the new document, or
@@ -95,10 +106,19 @@ export function createSandomDOM(options = {}) {
   // date at time 0, and without it the page's `Date` starts at the Unix
   // epoch.
   const clock = documentClockFromOptions(options, "createSandomDOM options");
-  if (document !== null && (host !== undefined || url !== undefined)) {
+  if (document !== null && (host !== undefined || url !== undefined || reportException !== undefined)) {
     throw new TypeError(
-      "createSandomDOM: host and url describe a new document; a supplied document already has its own",
+      "createSandomDOM: host, url and reportException describe a new document; a supplied document already has its own",
     );
+  }
+  if (random !== undefined && typeof random !== "function") {
+    throw new TypeError(`createSandomDOM: random must be a function; received ${typeof random}`);
+  }
+  if (document !== null && random !== undefined) {
+    throw new TypeError("createSandomDOM: random describes a new document; a supplied document already has its own");
+  }
+  if (reportException !== undefined && typeof reportException !== "function") {
+    throw new TypeError(`createSandomDOM: reportException must be a function; received ${typeof reportException}`);
   }
   if (document !== null && clock !== null) {
     if (document._clock) {
@@ -117,10 +137,12 @@ export function createSandomDOM(options = {}) {
     clock,
     ...(host === undefined ? {} : { host }),
     ...(url === undefined ? {} : { url }),
+    ...(reportException === undefined ? {} : { reportException }),
   });
   if (sceneRendererRuntime && document._domCore !== sceneRendererRuntime.core) {
     throw new TypeError("The document belongs to a different renderer core");
   }
+  if (random !== undefined) document._randomSource = random;
   document._sandomSceneRendererRuntime = sceneRendererRuntime;
   if (fontRegistry) {
     if (fontRegistry.core !== document._domCore) {
@@ -140,23 +162,20 @@ export function createSandomDOM(options = {}) {
   });
   const eventListenerWrappers = new WeakMap();
   const input = createInputController(layoutOptions, editingPlatform, document, doubleClickInterval);
-  const { pointerController, ...inputBindings } = input;
   // The text editor of Document.execCommand (src/dom/editing-commands.js).
   document._editingCommands = input;
 
   return {
-    ...inputBindings,
+    ...input,
     viewport,
     document,
     createElement(tag) {
       const element = document.createElement(tag);
-      element._pointerController = pointerController;
       element._layoutOptions = layoutOptions;
       return element;
     },
     createElementNS(namespace, tag) {
       const element = document.createElementNS(namespace, tag);
-      element._pointerController = pointerController;
       element._layoutOptions = layoutOptions;
       return element;
     },

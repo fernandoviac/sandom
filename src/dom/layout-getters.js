@@ -25,6 +25,7 @@ import { flatTreeParent } from "./shadow.js";
 import { createLayoutGeometryBindings } from "./dom-bindings.generated.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 import { nodeMember } from "./node-members.js";
+import { setMouseEventOffset } from "./events.js";
 
 // The codes that this file passes to or reads from WAT, by the names of
 // their WAT globals.
@@ -34,6 +35,15 @@ const RENDERED_STATE_NO_BOX = layoutConstant("RENDERED_STATE_NO_BOX");
 const RENDERED_STATE_ANCESTOR_SKIPS = layoutConstant("RENDERED_STATE_ANCESTOR_SKIPS");
 const RENDERED_STATE_INVISIBLE = layoutConstant("RENDERED_STATE_INVISIBLE");
 
+// An element outside every document and every render surface has no box
+// (CSSOM View: an element that is not being rendered): its rectangle is
+// zero, it has no client rectangles, its offset, client and scroll values
+// are 0 and its offsetParent is null, with no layout.
+function unrendered(node) {
+  return !nodeMember(node, "isConnected") && !layoutRootOf(node)._renderSurface;
+}
+const NO_RECT = Object.freeze({ x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 });
+
 // getBoundingClientRect: viewport-relative border-box, matching the
 // browser backend's own plainified shape exactly (frontend-iris.js:91-95
 // — a real DOMRect's getters are on the prototype, not own-enumerable,
@@ -41,6 +51,7 @@ const RENDERED_STATE_INVISIBLE = layoutConstant("RENDERED_STATE_INVISIBLE");
 // sandom's box is already a plain object, but the SAME flat shape is
 // used here for drop-in parity).
 function queryRect(node, options) {
+  if (unrendered(node)) return { ...NO_RECT };
   return withLiveGeometry(node, options, ({ core, handle }) =>
     geometryRect(core, handle, node._coreHandle));
 }
@@ -50,6 +61,7 @@ function queryRect(node, options) {
 // box's line boxes, CSSOM View §6), else the border box, each through its
 // transforms.
 function queryClientRects(node, options) {
+  if (unrendered(node)) return [];
   return withLiveGeometry(node, options, ({ core, handle }) =>
     geometryClientRects(core, handle, node._coreHandle));
 }
@@ -74,6 +86,7 @@ export function getBoundingClientRectFromLayout(node, layout) {
 // current scroll positions a scroll position read takes. A scroll
 // position read attaches the scroller's known scroll state first.
 function liveValue(node, options, field) {
+  if (unrendered(node)) return 0;
   if (field === GEOMETRY_SCROLL_LEFT || field === GEOMETRY_SCROLL_TOP) {
     const source = elementScrollSource(node);
     if (source !== null) attachKnownScrollState(source);
@@ -84,9 +97,27 @@ function liveValue(node, options, field) {
       surface?.viewport.width ?? 0, surface?.viewport.height ?? 0));
 }
 
+const EVENT_OFFSET_X = layoutConstant("GEOMETRY_EVENT_OFFSET_X");
+const EVENT_OFFSET_Y = layoutConstant("GEOMETRY_EVENT_OFFSET_Y");
+
+// A mouse event's offsetX and offsetY (CSSOM View §12.1): the client point
+// relative to the padding edge of `node`'s box (geometry_event_offset), or
+// null for a node without a box.
+export function eventOffset(node, clientX, clientY) {
+  if (unrendered(node)) return null;
+  return withLiveGeometry(node, {}, ({ core, handle }) => {
+    if (core.status("geometry_event_offset", handle, node._coreHandle, clientX, clientY) !== 1) return null;
+    const view = core.output("geometry_event_offset");
+    return [view.getFloat64(EVENT_OFFSET_X, true), view.getFloat64(EVENT_OFFSET_Y, true)];
+  });
+}
+
+setMouseEventOffset(eventOffset);
+
 // offsetParent (CSSOM View, as Chrome's LayoutObject::OffsetParent;
 // geometry_element_offset_parent).
 export function offsetParent(node, options) {
+  if (unrendered(node)) return null;
   return withLiveGeometry(node, options, ({ core, handle }) =>
     core.wrapperFor(core.status("geometry_element_offset_parent", handle, node._coreHandle)));
 }

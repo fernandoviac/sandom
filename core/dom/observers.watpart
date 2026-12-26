@@ -69,7 +69,7 @@
   ;; Registers or replaces an observer's options for a node. The filter is
   ;; attribute names separated by newlines; OBSERVE_ATTRIBUTE_FILTER says
   ;; one is present.
-  (func (export "observer_observe")
+  (func $observerObserve (export "observer_observe")
     (param $observerId i32) (param $handle i64) (param $flags i32)
     (param $filterPointer i32) (param $filterLength i32) (result i32)
     (local $index i32)
@@ -362,16 +362,16 @@
     (local.get $state))
 
   ;; The kinds of an observer: a MutationObserver, or a rendering observer.
-  (global $OBSERVER_MUTATION i32 (i32.const 0))
-  (global $OBSERVER_RESIZE i32 (i32.const 1))
-  (global $OBSERVER_INTERSECTION i32 (i32.const 2))
+  (global $OBSERVER_MUTATION i32 (i32.const 0)) (; host ;)
+  (global $OBSERVER_RESIZE i32 (i32.const 1)) (; host ;)
+  (global $OBSERVER_INTERSECTION i32 (i32.const 2)) (; host ;)
   (func (export "observer_create") (param $id i32) (param $owner i64)
     (param $kind i32) (result i32)
     (local $state i32)
     (call $beginOperation)
     (if (i32.eqz (call $requireDocument (local.get $owner))) (then (return (i32.const 0))))
-    (if (i32.or (i32.eqz (local.get $id))
-          (i32.or (call $observerStateFind (local.get $id)) (i32.gt_u (local.get $kind) (global.get $OBSERVER_INTERSECTION))))
+    (if (if (result i32) (i32.eqz (local.get $id)) (then (i32.const 1))
+          (else (i32.or (call $observerStateFind (local.get $id)) (i32.gt_u (local.get $kind) (global.get $OBSERVER_INTERSECTION)))))
       (then (call $observerFault) (return (i32.const 0))))
     (local.set $state (call $allocate (i32.const 56)))
     (memory.fill (local.get $state) (i32.const 0) (i32.const 56))
@@ -393,12 +393,12 @@
   ;; of the callback record (CALLBACK_FIELD_*) whose name and old value
   ;; strings the node owns, then the owned namespace string, a pointer and
   ;; a byte length.
-  (global $OBSERVER_QUEUED_SIZE i32 (i32.const 96))
-  (global $OBSERVER_QUEUED_NEXT i32 (i32.const 0))
-  (global $OBSERVER_QUEUED_OLD_PRESENT i32 (i32.const 4))
-  (global $OBSERVER_QUEUED_RECORD i32 (i32.const 8))
-  (global $OBSERVER_QUEUED_NAMESPACE i32 (i32.const 88))
-  (global $OBSERVER_QUEUED_NAMESPACE_LENGTH i32 (i32.const 92))
+  (global $OBSERVER_QUEUED_SIZE i32 (i32.const 96)) (; host ;)
+  (global $OBSERVER_QUEUED_NEXT i32 (i32.const 0)) (; host ;)
+  (global $OBSERVER_QUEUED_OLD_PRESENT i32 (i32.const 4)) (; host ;)
+  (global $OBSERVER_QUEUED_RECORD i32 (i32.const 8)) (; host ;)
+  (global $OBSERVER_QUEUED_NAMESPACE i32 (i32.const 88)) (; host ;)
+  (global $OBSERVER_QUEUED_NAMESPACE_LENGTH i32 (i32.const 92)) (; host ;)
   (func $observerQueueMatches (param $record i32) (param $index i32)
     (local $match i32) (local $state i32) (local $queued i32) (local $copy i32)
     (local $offset i32) (local $pointer i32) (local $length i32)
@@ -625,7 +625,7 @@
     (i32.store offset=48 (local.get $header) (i32.const 0))
     (i32.const 1))
 
-  (func (export "observer_take_records") (param $id i32) (param $owner i64) (result i64)
+  (func $observerTakeRecords (export "observer_take_records") (param $id i32) (param $owner i64) (result i64)
     (local $state i32) (local $handle i64) (local $header i32)
     (local $batch i32) (local $records i32) (local $tail i32)
     (call $beginOperation)
@@ -733,7 +733,7 @@
         (local.set $state (local.get $next))
         (br $states))))
 
-  (func (export "rendering_observer_active") (param $id i32) (param $active i32) (result i32)
+  (func $renderingObserverActive (export "rendering_observer_active") (param $id i32) (param $active i32) (result i32)
     (local $state i32)
     (call $beginOperation)
     (local.set $state (call $observerStateFind (local.get $id)))
@@ -812,7 +812,8 @@
     (if (i32.eqz (local.get $header)) (then (return (i32.const 0))))
     (if (i32.eqz (call $continuationComplete (local.get $header) (local.get $token))) (then (return (i32.const 0))))
     (i32.store offset=44 (local.get $header) (i32.const 0))
-    ;; Existing rendering callbacks propagate exceptions, ending this pass.
+    ;; A failure of the host's delivery ends this pass; the host reports the
+    ;; exception of an observer's callback and resumes with outcome 0.
     (if (local.get $outcome) (then (i32.store offset=40 (local.get $header) (i32.const 3))))
     (i32.const 1))
 
@@ -872,6 +873,9 @@
           (then
             (call $observerRemoveAll (local.get $id) (i32.const 0))
             (call $observerDiscard (local.get $state))
+            ;; A rendering observer's targets and options
+            ;; (rendering-observer-registry.watpart).
+            (call $renderingRegistryRelease (local.get $id))
             (if (local.get $previous)
               (then (i32.store (local.get $previous) (i32.load (local.get $state))))
               (else (global.set $observerStates (i32.load (local.get $state)))))
@@ -885,3 +889,49 @@
 
   (data (i32.const 0x036e0100) "Invalid mutation observer options")
   (data (i32.const 0x036e0140) "Invalid observer state")
+  ;; MutationObserver.observe(target, options) (DOM): the options as the
+  ;; dictionary gives them, normalized as "observe" says (attributes is true
+  ;; when absent and attributeOldValue or attributeFilter is present;
+  ;; characterData likewise with characterDataOldValue), then
+  ;; observer_observe. An absent member and a null one are the same here.
+  ;; The attribute filter is the tokens of a sequence (each name followed by
+  ;; byte FF), present when $filterPresent is 1.
+  (func (export "mutation_observer_observe") (param $id i32) (param $handle i64) (param $childList i32)
+    (param $attributesPresent i32) (param $attributes i32) (param $characterDataPresent i32) (param $characterData i32)
+    (param $subtree i32) (param $attributeOldValue i32) (param $characterDataOldValue i32)
+    (param $filterPresent i32) (param $filterPointer i32) (param $filterLength i32) (param $filterCount i32)
+    (result i32)
+    (local $flags i32) (local $index i32)
+    (if (i32.eqz (local.get $attributesPresent))
+      (then (local.set $attributes (i32.or (local.get $attributeOldValue) (local.get $filterPresent)))))
+    (if (i32.eqz (local.get $characterDataPresent))
+      (then (local.set $characterData (local.get $characterDataOldValue))))
+    (local.set $flags (i32.or (i32.or
+      (select (global.get $OBSERVE_CHILD_LIST) (i32.const 0) (local.get $childList))
+      (select (global.get $OBSERVE_ATTRIBUTES) (i32.const 0) (local.get $attributes)))
+      (i32.or (i32.or
+        (select (global.get $OBSERVE_CHARACTER_DATA) (i32.const 0) (local.get $characterData))
+        (select (global.get $OBSERVE_SUBTREE) (i32.const 0) (local.get $subtree)))
+        (i32.or (i32.or
+          (select (global.get $OBSERVE_ATTRIBUTE_OLD_VALUE) (i32.const 0) (local.get $attributeOldValue))
+          (select (global.get $OBSERVE_CHARACTER_DATA_OLD_VALUE) (i32.const 0) (local.get $characterDataOldValue)))
+          (select (global.get $OBSERVE_ATTRIBUTE_FILTER) (i32.const 0) (local.get $filterPresent))))))
+    ;; observer_observe takes the names separated by line feeds.
+    (if (local.get $filterPresent)
+      (then
+        (block $done (loop $bytes
+          (br_if $done (i32.ge_u (local.get $index) (local.get $filterLength)))
+          (if (i32.eq (i32.load8_u (i32.add (local.get $filterPointer) (local.get $index))) (i32.const 0xff))
+            (then (i32.store8 (i32.add (local.get $filterPointer) (local.get $index)) (i32.const 10))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $bytes)))
+        (if (local.get $filterLength) (then (local.set $filterLength (i32.sub (local.get $filterLength) (i32.const 1)))))))
+    (call $observerObserve (local.get $id) (local.get $handle) (local.get $flags) (local.get $filterPointer) (local.get $filterLength)))
+  ;; MutationObserver.takeRecords: observer_take_records of the observer's
+  ;; owner, which the observer keeps.
+  (func (export "mutation_observer_take_records") (param $id i32) (result i64)
+    (local $state i32)
+    (call $beginOperation)
+    (local.set $state (call $observerStateRequire (local.get $id) (global.get $OBSERVER_MUTATION)))
+    (if (i32.eqz (local.get $state)) (then (return (i64.const 0))))
+    (call $observerTakeRecords (local.get $id) (i64.load offset=8 (local.get $state))))

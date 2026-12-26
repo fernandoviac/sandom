@@ -198,6 +198,35 @@ export function isDocumentTimeline(value) {
 
 const documentTimelines = new WeakMap();
 
+// The window's DocumentTimeline interface object for `document`: the
+// document's timeline is one of its instances, and `new DocumentTimeline()`
+// gives a timeline on the document's clock (Web Animations, §6.3). Sandom
+// runs a document timeline from origin time 0 only, so another origin time
+// throws.
+export function documentTimelineInterface(document) {
+  // The interface function takes the name DocumentTimeline, which inside it
+  // names the function itself.
+  const Timeline = DocumentTimeline;
+  const DocumentTimelineInterface = function DocumentTimeline(options = undefined) {
+    if (new.target === undefined) {
+      throw new TypeError("Failed to construct 'DocumentTimeline': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    }
+    const originTime = options?.originTime ?? 0;
+    if (typeof originTime !== "number" || !Number.isFinite(originTime)) {
+      throw new TypeError(`Failed to construct 'DocumentTimeline': The originTime ${String(originTime)} is not a finite number.`);
+    }
+    if (originTime !== 0) {
+      throw new DOMException(
+        `Failed to construct 'DocumentTimeline': Sandom runs a document timeline from origin time 0 only; the originTime is ${originTime}.`,
+        "NotSupportedError",
+      );
+    }
+    return new Timeline(document);
+  };
+  Object.defineProperty(DocumentTimelineInterface, "prototype", { value: Timeline.prototype, writable: false });
+  return DocumentTimelineInterface;
+}
+
 export function documentTimeline(document) {
   let timeline = documentTimelines.get(document);
   if (timeline === undefined) {

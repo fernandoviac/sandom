@@ -3,7 +3,8 @@
 //
 // - `performance`: `now()` and `timeOrigin` (High Resolution Time, §7.1 and
 //   §7.2), `toJSON()`, and User Timing's `mark()`, `measure()` and entry
-//   lists, with an entry buffer per document.
+//   lists, with an entry buffer per document; `PerformanceObserver` of
+//   those entries.
 // - `Date`, for an injected clock: the realm's `Date` whose current time is
 //   the time origin plus the document's time.
 // - The window's event constructors (src/dom/events.js): a construction
@@ -39,11 +40,17 @@ const COMBINE_SUBTRACT = layoutConstant("PERFORMANCE_COMBINE_SUBTRACT");
 export function installPageClock(target, document, windowNames) {
   const clock = fixDocumentClock(document);
   if (target === globalThis && clock.real) return;
+  const timeline = createPerformanceTimeline((task) => target.setTimeout(task, 0));
   Object.defineProperty(target, "performance", {
     configurable: true,
     enumerable: true,
     writable: true,
-    value: createPagePerformance(clock),
+    value: createPagePerformance(clock, timeline),
+  });
+  Object.defineProperty(target, "PerformanceObserver", {
+    configurable: true,
+    writable: true,
+    value: timeline.PerformanceObserver,
   });
   if (!clock.real && typeof target.Date === "function") {
     Object.defineProperty(target, "Date", {
@@ -149,8 +156,92 @@ function performanceEntry(name, entryType, startTime, duration, detail) {
   });
 }
 
-function createPagePerformance(clock) {
+// The observers of a window's performance timeline (Performance Timeline,
+// "The PerformanceObserver interface"): the window's User Timing entries,
+// mark and measure, are its supported entry types. A new entry goes to
+// each observer of its type, and the observer's callback runs in a task
+// that `queueTask` queues (the window's timer, at 0 ms). An observer of a
+// type that the window does not support observes nothing.
+const SUPPORTED_ENTRY_TYPES = Object.freeze(["mark", "measure"]);
+function createPerformanceTimeline(queueTask) {
+  const observers = new Set();
+  const entryList = (entries) => Object.freeze({
+    getEntries: () => [...entries],
+    getEntriesByType: (type) => entries.filter((entry) => entry.entryType === String(type)),
+    getEntriesByName: (name, type = undefined) =>
+      entries.filter((entry) => entry.name === String(name) && (type === undefined || entry.entryType === String(type))),
+  });
+  let queueEntry;
+  class PerformanceObserver {
+    static {
+      queueEntry = (observer, entry) => observer.#queue(entry);
+    }
+    #callback;
+    #types = new Set();
+    #buffer = [];
+    #queued = false;
+    constructor(callback) {
+      if (typeof callback !== "function") throw new TypeError("PerformanceObserver needs a callback function");
+      this.#callback = callback;
+    }
+    static get supportedEntryTypes() {
+      return SUPPORTED_ENTRY_TYPES;
+    }
+    observe(options = {}) {
+      const { entryTypes, type, buffered = false } = options ?? {};
+      if (entryTypes === undefined && type === undefined) {
+        throw new TypeError("PerformanceObserver.observe needs entryTypes or type");
+      }
+      if (entryTypes !== undefined && type !== undefined) {
+        throw new TypeError("PerformanceObserver.observe takes entryTypes or type, not both");
+      }
+      const types = entryTypes !== undefined ? [...entryTypes].map(String) : [String(type)];
+      if (entryTypes !== undefined) this.#types.clear();
+      for (const name of types) if (SUPPORTED_ENTRY_TYPES.includes(name)) this.#types.add(name);
+      if (this.#types.size === 0) return;
+      observers.add(this);
+      if (type !== undefined && buffered) {
+        for (const entry of timeline.entries()) if (entry.entryType === String(type)) this.#queue(entry);
+      }
+    }
+    disconnect() {
+      observers.delete(this);
+      this.#types.clear();
+      this.#buffer = [];
+    }
+    takeRecords() {
+      const records = this.#buffer;
+      this.#buffer = [];
+      return records;
+    }
+    #queue(entry) {
+      if (!this.#types.has(entry.entryType)) return;
+      this.#buffer.push(entry);
+      if (this.#queued) return;
+      this.#queued = true;
+      queueTask(() => {
+        this.#queued = false;
+        const records = this.takeRecords();
+        if (records.length === 0) return;
+        this.#callback.call(this, entryList(records), this);
+      });
+    }
+  }
+  Object.defineProperty(PerformanceObserver.prototype, Symbol.toStringTag, { value: "PerformanceObserver", configurable: true });
+  const timeline = {
+    PerformanceObserver,
+    entries: () => [],
+    // A new entry of the window's performance timeline.
+    add(entry) {
+      for (const observer of observers) queueEntry(observer, entry);
+    },
+  };
+  return timeline;
+}
+
+function createPagePerformance(clock, timeline) {
   const entries = [];
+  timeline.entries = () => entries;
   // filter: the PERFORMANCE_FILTER_* bits; none lists every entry.
   const listed = (filter, type = "", name = "") => {
     const count = core.status("frame_performance_list", ...core.valueListInput([filter, type, name, ...entryValues(entries)]));
@@ -179,6 +270,7 @@ function createPagePerformance(clock) {
       }
       const entry = performanceEntry(name, "mark", startTime, 0, markOptions?.detail ?? null);
       entries.push(entry);
+      timeline.add(entry);
       return entry;
     },
     measure(measureName, startOrMeasureOptions = undefined, endMark = undefined) {
@@ -211,6 +303,7 @@ function createPagePerformance(clock) {
       }
       const entry = performanceEntry(name, "measure", start, core.exports.frame_performance_combine(COMBINE_SUBTRACT, end, start), detail);
       entries.push(entry);
+      timeline.add(entry);
       return entry;
     },
     getEntries() {

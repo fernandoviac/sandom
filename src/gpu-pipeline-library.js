@@ -6,27 +6,36 @@
 // imports with the library's pipelines.
 import { createGpuBinding } from "./gpu-binding.js";
 import { composeShaderBytes } from "./shaders/compose.js";
-import { PIPELINE_LIBRARY_SHADERS, SHADER_CONSTANTS } from "./shaders/constants.js";
-import { instantiateRendererCore } from "./wasm/renderer-core-binary.js";
+import { GRADIENT_ACCESS_CONSTANTS, PIPELINE_LIBRARY_GLSL_SHADERS, PIPELINE_LIBRARY_SHADERS, SHADER_CONSTANTS } from "./shaders/constants.js";
+import { GPU_SHADER_FAMILY } from "./gpu-capabilities.js";
+import { rendererHelperCore } from "./wasm/renderer-helper-core.js";
 import { layoutConstant } from "./wasm/layout-table.js";
 
 const FORMATS = ["rgba8unorm", "rgba16float"];
 // The shader source rows of gpu-pipelines.watpart, by WAT name.
 const GPU_PIPELINE_SOURCE = Object.freeze(Object.fromEntries(["SIZE", "POINTER", "LENGTH"]
   .map((name) => [name, layoutConstant(`GPU_PIPELINE_SOURCE_${name}`)])));
+const GRADIENT_ACCESS = Object.freeze({
+  storage: layoutConstant("GPU_GRADIENT_ACCESS_STORAGE"),
+  dataTexture: layoutConstant("GPU_GRADIENT_ACCESS_DATA_TEXTURE"),
+});
 const decoder = new TextDecoder();
-let libraryCore;
 
 export async function createGpuPipelineLibrary(device, colorFormat) {
   const format = FORMATS.indexOf(colorFormat);
   if (format < 0) {
     throw new Error(`GPU pipeline library format ${colorFormat}: expected rgba8unorm or rgba16float`);
   }
-  const core = libraryCore ??= instantiateRendererCore().exports;
+  const core = rendererHelperCore();
   const gpu = createGpuBinding(core, device, { label: "pipeline library" });
-  const sources = PIPELINE_LIBRARY_SHADERS.map(([name, variant]) => ({
+  // Renderer-core selects the shader family and the gradient access from the
+  // capability record of the device.
+  const glsl = core.gpu_stream_shader_family(gpu.stream) === GPU_SHADER_FAMILY.glsl;
+  const gradientAccess = core.gpu_stream_gradient_access(gpu.stream) === GRADIENT_ACCESS.storage
+    ? GRADIENT_ACCESS_CONSTANTS.storage : GRADIENT_ACCESS_CONSTANTS.dataTexture;
+  const sources = (glsl ? PIPELINE_LIBRARY_GLSL_SHADERS : PIPELINE_LIBRARY_SHADERS).map(([name, variant]) => ({
     name,
-    ...composeShaderBytes(core, name, { ...SHADER_CONSTANTS, ...variant }),
+    ...composeShaderBytes(core, name, { ...SHADER_CONSTANTS, ...gradientAccess, ...variant }, glsl ? "glsl" : "wgsl"),
   }));
   const table = gpu.input(sources.length * GPU_PIPELINE_SOURCE.SIZE);
   sources.forEach((source, index) => {
@@ -38,8 +47,9 @@ export async function createGpuPipelineLibrary(device, colorFormat) {
 
   // createShaderModule never throws on invalid WGSL: the module is invalid,
   // every pipeline from it draws nothing, and only getCompilationInfo()
-  // reports the cause.
-  const reports = await Promise.all(sources.map((_, index) =>
+  // reports the cause. The WebGL 2 binding throws when a GLSL program does
+  // not compile or link.
+  const reports = glsl ? [] : await Promise.all(sources.map((_, index) =>
     gpu.resource(core.gpu_pipeline_library_module(state, index)).getCompilationInfo()
   ));
   const failures = [];
@@ -75,6 +85,14 @@ export async function createGpuPipelineLibrary(device, colorFormat) {
       destroyed = true;
       core.gpu_pipeline_library_destroy(state);
       gpu.close();
+    },
+    // After the loss or the destruction of the device: releases the
+    // library's native state without GPU work on the device.
+    abandon() {
+      if (destroyed) return;
+      destroyed = true;
+      core.gpu_pipeline_library_destroy(state);
+      gpu.abandon();
     },
   });
 }

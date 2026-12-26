@@ -75,6 +75,8 @@ const TRAP_SITE_NAMES = new Map([
   [39, "the allocator refused the explicit frame stack of a recursive call cycle; the tree nests deeper than memory holds"],
   [40, "the allocator refused a chunk of the clip arena; the page nests too many clipping boxes for memory"],
   [42, "paint damage named a node past the layout buffer's node capacity"],
+  [45, "the allocator refused the culled paint stores (the clip stack or the culled text store)"],
+  [46, "a clip pop without its push in the paint walk's command stream"],
 ]);
 
 // Trap site 15 carries the glyph in trap_value and the operation in

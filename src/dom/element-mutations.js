@@ -7,6 +7,7 @@ import {
   installOuterTextBindings,
   installFragmentMarkupBindings,
   installShadowMarkupBindings,
+  recordInstalledBinding,
 } from "./dom-bindings.generated.js";
 
 
@@ -21,6 +22,8 @@ Object.defineProperty(DOMImplementation.prototype, Symbol.toStringTag, {
   value: "DOMImplementation",
   configurable: true,
 });
+// Its members as the core serves them (the catalog DOMImplementationFields).
+recordInstalledBinding(DOMImplementation.prototype, "DOMImplementationFields");
 
 export function installMarkupBindings(prototypes, runtime) {
   installElementMarkupBindings({}, prototypes.element);

@@ -1,0 +1,558 @@
+;; SVG filter programs (Filter Effects 1; design/svg-rendering.md, "Filter
+;; programs"): the graph of an SVG <filter> element that a filter url() names,
+;; compiled to the stages of a filter program. Each stage is an entry of
+;; ENGINE_FILTER_FN_SVG_STAGE and ENGINE_FILTER_SVG_STAGE_ENTRIES - 1
+;; continuation entries of the element's filter block: its segment kind
+;; (ENGINE_SEGMENT_*), input slot, second input slot and output slot, then
+;; 22 f32 parameters in the element's user space. The engine maps them to the
+;; frame ($writeSvgStageSegment) and the raster plan runs them
+;; ($rasterFilterWriteStage).
+;;
+;; Slots: slot 0 is SourceGraphic, the group's content where the program
+;; starts (a source stage stores it). Each primitive writes a new slot; its
+;; `result` names it, and a primitive without `in` reads the previous
+;; primitive's slot. SourceAlpha is a colour matrix stage from slot 0. Each
+;; slot holds colour in sRGB or in linear light: a primitive whose
+;; color-interpolation-filters differs from its input's space reads a colour
+;; space stage of that input. The program ends in sRGB, clipped to the filter
+;; region.
+;;
+;; A graph that Sandom cannot draw fails the element with an error that names
+;; the url(), the reason and the primitive or attribute: another primitive, a
+;; primitive subregion, objectBoundingBox primitive units, an input that names no
+;; earlier result (BackgroundImage, BackgroundAlpha, FillPaint and StrokePaint
+;; among them), an attribute value outside the supported ones.
+  ;; Names: a table of (u16 offset, u8 length) rows, then the bytes.
+  (data (i32.const 0x36a1000) "\00\00\07\00\07\00\0d\00\14\00\08\00\1c\00\0e\00\2a\00\07\00\31\00\0b\00\3c\00\0c\00\48\00\07\00\4f\00\0b\00\5a\00\02\00\5c\00\03\00\5f\00\06\00\65\00\06\00\6b\00\04\00\6f\00\02\00\71\00\02\00\73\00\0c\00\7f\00\04\00\83\00\08\00\8b\00\02\00\8d\00\02\00\8f\00\02\00\91\00\02\00\93\00\06\00\99\00\0b\00\a4\00\0d\00\b1\00\1b\00\cc\00\0b\00\d7\00\0e\00\e5\00\01\00\e6\00\01\00\e7\00\05\00\ec\00\06\00\f2\00\08\00\fa\00\0d\00\07\01\0b\00\12\01\06\00\18\01\06\00\1e\01\04\00\22\01\02\00\24\01\03\00\27\01\04\00\2b\01\03\00\2e\01\0a\00\38\01\05\00\3d\01\06\00\43\01\04\00\47\01\09\00\50\01\04\00\54\01\0e\00\62\01\11\00\73\01\04\00\77\01\0f\00\86\01\10\00\96\01\20\00\b6\01\38\00\ee\01\23\00\11\02\69\00\7a\02\28\00\a2\02\3e\00\e0\02\30\00\10\03\05\00")
+  (data (i32.const 0x36a1400) "feFloodfeColorMatrixfeOffsetfeGaussianBlurfeBlendfeCompositefeMorphologyfeMergefeMergeNodeinin2resultvaluestypedxdystdDeviationmodeoperatork1k2k3k4radiusflood-colorflood-opacitycolor-interpolation-filtersfilterUnitsprimitiveUnitsxywidthheightedgeModeSourceGraphicSourceAlphamatrixnormaloverinoutatopxorarithmeticerodedilatesRGBlinearRGBautouserSpaceOnUseobjectBoundingBoxnoneThe SVG filter  cannot render: the primitive is not supported: the attribute has a value that Sandom does not support: the input names no earlier result: objectBoundingBox units need the bounding box of the element, which Sandom does not resolve for filters: a primitive subregion is not supported: the filter needs more than 254 results or 255 filter entries: the filter region needs a length in user units: black")
+  (global $svgFilterNameLength (mut i32) (i32.const 0))
+  (func $svgFilterName (param $index i32) (result i32)
+    (local $row i32)
+    (local.set $row (i32.add (i32.const 0x36a1000) (i32.shl (local.get $index) (i32.const 2))))
+    (global.set $svgFilterNameLength (i32.load8_u offset=2 (local.get $row)))
+    (i32.add (i32.const 0x36a1400) (i32.load16_u (local.get $row))))
+  (func $svgFilterAttr (param $node i32) (param $index i32) (result i32)
+    (local $name i32)
+    (local.set $name (call $svgFilterName (local.get $index)))
+    (call $findAttribute (local.get $node) (local.get $name) (global.get $svgFilterNameLength)))
+  ;; Whether attribute $attr's value, without surrounding whitespace, is name
+  ;; $index.
+  (func $svgFilterValueIs (param $attr i32) (param $index i32) (result i32)
+    (local $start i32) (local $end i32) (local $name i32)
+    (local.set $start (i32.load offset=36 (local.get $attr)))
+    (local.set $end (i32.add (local.get $start) (i32.load offset=40 (local.get $attr))))
+    (local.set $start (call $computedTrimStart (local.get $start) (local.get $end)))
+    (local.set $end (call $computedTrimEnd (local.get $start) (local.get $end)))
+    (local.set $name (call $svgFilterName (local.get $index)))
+    (call $stringsEqual (local.get $start) (i32.sub (local.get $end) (local.get $start)) (local.get $name) (global.get $svgFilterNameLength)))
+
+  ;; The compilation state.
+  (global $svgFilterUrl (mut i32) (i32.const 0))
+  (global $svgFilterUrlLength (mut i32) (i32.const 0))
+  (global $svgFilterStages (mut i32) (i32.const 0))
+  (global $svgFilterStageCount (mut i32) (i32.const 0))
+  (global $svgFilterSpaces (mut i32) (i32.const 0))
+  (global $svgFilterResults (mut i32) (i32.const 0))
+  (global $svgFilterResultCount (mut i32) (i32.const 0))
+  (global $svgFilterNextSlot (mut i32) (i32.const 0))
+  (global $svgFilterAlphaSlot (mut i32) (i32.const 0))
+  ;; 1 when the filter region is in objectBoundingBox units: its stages
+  ;; hold fractions of the element's bounding box, which paint maps.
+  (global $svgFilterRegionBox (mut i32) (i32.const 0))
+  (global $SVG_FILTER_STAGE_BYTES i32 (i32.const 96))
+  (global $SVG_FILTER_MAX_STAGES i32 (i32.const 85))
+  ;; The reason of a program or a filter list that exceeds the slots or
+  ;; the filter entries.
+  (global $SVG_FILTER_REASON_LIMIT i32 (i32.const 59))
+
+  ;; Fails the element: "The SVG filter <url> cannot render: <reason><detail>".
+  ;; Returns -1.
+  (func $svgFilterFail (param $reason i32) (param $detail i32) (param $detailLength i32) (result i32)
+    (local $output i32) (local $cursor i32) (local $name i32) (local $length i32)
+    (local.set $output (call $allocateTransient (i32.add (i32.add (global.get $svgFilterUrlLength) (local.get $detailLength)) (i32.const 160))))
+    (local.set $cursor (local.get $output))
+    (local.set $name (call $svgFilterName (i32.const 52)))
+    (memory.copy (local.get $cursor) (local.get $name) (global.get $svgFilterNameLength))
+    (local.set $cursor (i32.add (local.get $cursor) (global.get $svgFilterNameLength)))
+    (memory.copy (local.get $cursor) (global.get $svgFilterUrl) (global.get $svgFilterUrlLength))
+    (local.set $cursor (i32.add (local.get $cursor) (global.get $svgFilterUrlLength)))
+    (local.set $name (call $svgFilterName (i32.const 53)))
+    (memory.copy (local.get $cursor) (local.get $name) (global.get $svgFilterNameLength))
+    (local.set $cursor (i32.add (local.get $cursor) (global.get $svgFilterNameLength)))
+    (local.set $name (call $svgFilterName (local.get $reason)))
+    (local.set $length (global.get $svgFilterNameLength))
+    (memory.copy (local.get $cursor) (local.get $name) (local.get $length))
+    (local.set $cursor (i32.add (local.get $cursor) (local.get $length)))
+    (memory.copy (local.get $cursor) (local.get $detail) (local.get $detailLength))
+    (local.set $cursor (i32.add (local.get $cursor) (local.get $detailLength)))
+    (call $setErrorRaw (i32.const 9) (local.get $output) (i32.sub (local.get $cursor) (local.get $output)))
+    (i32.const -1))
+  ;; The failure of attribute $index of element $node: its name, "=", its
+  ;; value.
+  (func $svgFilterFailAttr (param $node i32) (param $index i32) (result i32)
+    (local $attr i32) (local $detail i32) (local $name i32) (local $nameLength i32) (local $valueLength i32)
+    (local.set $attr (call $svgFilterAttr (local.get $node) (local.get $index)))
+    (local.set $name (call $svgFilterName (local.get $index)))
+    (local.set $nameLength (global.get $svgFilterNameLength))
+    (local.set $valueLength (select (i32.load offset=40 (local.get $attr)) (i32.const 0) (local.get $attr)))
+    (local.set $detail (call $allocateTransient (i32.add (i32.add (local.get $nameLength) (local.get $valueLength)) (i32.const 3))))
+    (memory.copy (local.get $detail) (local.get $name) (local.get $nameLength))
+    (i32.store8 (i32.add (local.get $detail) (local.get $nameLength)) (i32.const 61))
+    (i32.store8 (i32.add (local.get $detail) (i32.add (local.get $nameLength) (i32.const 1))) (i32.const 34))
+    (if (local.get $attr) (then
+      (memory.copy (i32.add (local.get $detail) (i32.add (local.get $nameLength) (i32.const 2)))
+        (i32.load offset=36 (local.get $attr)) (local.get $valueLength))))
+    (i32.store8 (i32.add (local.get $detail) (i32.add (i32.add (local.get $nameLength) (local.get $valueLength)) (i32.const 2))) (i32.const 34))
+    (call $svgFilterFail (i32.const 55) (local.get $detail) (i32.add (i32.add (local.get $nameLength) (local.get $valueLength)) (i32.const 3))))
+  ;; The failure of element $node with reason $reason: the element's local
+  ;; name as the detail.
+  (func $svgFilterFailElement (param $reason i32) (param $node i32) (result i32)
+    (call $svgFilterFail (local.get $reason) (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))))
+
+  ;; The numbers of attribute $attr, separated by whitespace or a comma,
+  ;; into $out (f32): their count, or -1 when the value is not such a list or
+  ;; holds more than $max numbers.
+  (func $svgFilterNumbers (param $attr i32) (param $out i32) (param $max i32) (result i32)
+    (local $cursor i32) (local $end i32) (local $numberEnd i32) (local $count i32) (local $byte i32)
+    (local.set $cursor (i32.load offset=36 (local.get $attr)))
+    (local.set $end (i32.add (local.get $cursor) (i32.load offset=40 (local.get $attr))))
+    (block $done (loop $numbers
+      ;; Whitespace and at most one comma between numbers.
+      (local.set $cursor (call $computedTrimStart (local.get $cursor) (local.get $end)))
+      (if (i32.and (i32.gt_u (local.get $count) (i32.const 0)) (i32.lt_u (local.get $cursor) (local.get $end)))
+        (then (if (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 44)) (then
+          (local.set $cursor (call $computedTrimStart (i32.add (local.get $cursor) (i32.const 1)) (local.get $end)))
+          (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const -1))))))))
+      (br_if $done (i32.ge_u (local.get $cursor) (local.get $end)))
+      (if (i32.ge_u (local.get $count) (local.get $max)) (then (return (i32.const -1))))
+      (local.set $numberEnd (call $svgNumberEnd (local.get $cursor) (local.get $end)))
+      (if (i32.eqz (local.get $numberEnd)) (then (return (i32.const -1))))
+      (f32.store (i32.add (local.get $out) (i32.shl (local.get $count) (i32.const 2)))
+        (f32.demote_f64 (call $fieldParseFloat (local.get $cursor) (i32.sub (local.get $numberEnd) (local.get $cursor)))))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (local.set $cursor (local.get $numberEnd))
+      (if (i32.lt_u (local.get $cursor) (local.get $end)) (then
+        (local.set $byte (i32.load8_u (local.get $cursor)))
+        (if (i32.eqz (i32.or (i32.eq (local.get $byte) (i32.const 44))
+              (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9)))
+                (i32.or (i32.eq (local.get $byte) (i32.const 10)) (i32.eq (local.get $byte) (i32.const 13))))))
+          (then (return (i32.const -1))))))
+      (br $numbers)))
+    (local.get $count))
+  ;; One number of attribute $index of $node into $out: 1, 0 when the
+  ;; attribute is absent ($out keeps its value), -1 for another value.
+  (func $svgFilterNumber (param $node i32) (param $index i32) (param $out i32) (result i32)
+    (local $attr i32)
+    (local.set $attr (call $svgFilterAttr (local.get $node) (local.get $index)))
+    (if (i32.eqz (local.get $attr)) (then (return (i32.const 0))))
+    (if (i32.ne (call $svgFilterNumbers (local.get $attr) (local.get $out) (i32.const 1)) (i32.const 1)) (then (return (i32.const -1))))
+    (i32.const 1))
+
+  ;; The color-interpolation-filters of element $node: its attribute, else
+  ;; its ancestors' (the property inherits), else linearRGB, the initial
+  ;; value. 0 sRGB (and auto), 1 linear light.
+  (func $svgFilterSpace (param $node i32) (result i32)
+    (local $attr i32) (local $parent i32)
+    (block $done (loop $ancestors
+      (local.set $attr (call $svgFilterAttr (local.get $node) (i32.const 26)))
+      (if (local.get $attr) (then
+        (if (i32.or (call $svgFilterValueIs (local.get $attr) (i32.const 46))
+              (call $svgFilterValueIs (local.get $attr) (i32.const 48)))
+          (then (return (i32.const 0))))
+        (if (call $svgFilterValueIs (local.get $attr) (i32.const 47)) (then (return (i32.const 1))))
+        (return (i32.const -1))))
+      (local.set $parent (i32.load offset=16 (local.get $node)))
+      (br_if $done (i32.eqz (local.get $parent)))
+      (local.set $node (call $scopeNode (local.get $parent)))
+      (br_if $done (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+      (br $ancestors)))
+    (i32.const 1))
+
+  ;; A new slot, or -1 after the error when the program has 254.
+  (func $svgFilterSlot (result i32)
+    (if (i32.ge_u (global.get $svgFilterNextSlot) (i32.const 255))
+      (then (return (call $svgFilterFail (i32.const 59) (i32.const 0) (i32.const 0)))))
+    (global.set $svgFilterNextSlot (i32.add (global.get $svgFilterNextSlot) (i32.const 1)))
+    (i32.sub (global.get $svgFilterNextSlot) (i32.const 1)))
+  ;; Appends a stage of segment kind $kind; returns its parameters, or 0
+  ;; after the error when the filter block cannot hold it.
+  (func $svgFilterStage (param $kind i32) (param $in i32) (param $in2 i32) (param $out i32) (result i32)
+    (local $stage i32)
+    (if (i32.ge_u (global.get $svgFilterStageCount) (global.get $SVG_FILTER_MAX_STAGES))
+      (then (drop (call $svgFilterFail (i32.const 59) (i32.const 0) (i32.const 0))) (return (i32.const 0))))
+    (local.set $stage (i32.add (global.get $svgFilterStages) (i32.mul (global.get $svgFilterStageCount) (global.get $SVG_FILTER_STAGE_BYTES))))
+    (memory.fill (local.get $stage) (i32.const 0) (global.get $SVG_FILTER_STAGE_BYTES))
+    (i32.store8 (local.get $stage) (global.get $ENGINE_FILTER_FN_SVG_STAGE))
+    (i32.store8 (i32.add (local.get $stage) (global.get $ENGINE_FILTER_SVG_STAGE_OFFSET_KIND)) (local.get $kind))
+    (i32.store8 (i32.add (local.get $stage) (i32.add (global.get $ENGINE_FILTER_SVG_STAGE_OFFSET_KIND) (i32.const 1))) (local.get $in))
+    (i32.store8 (i32.add (local.get $stage) (i32.add (global.get $ENGINE_FILTER_SVG_STAGE_OFFSET_KIND) (i32.const 2))) (local.get $in2))
+    (i32.store8 (i32.add (local.get $stage) (i32.add (global.get $ENGINE_FILTER_SVG_STAGE_OFFSET_KIND) (i32.const 3))) (local.get $out))
+    (global.set $svgFilterStageCount (i32.add (global.get $svgFilterStageCount) (i32.const 1)))
+    (i32.add (local.get $stage) (global.get $ENGINE_FILTER_SVG_STAGE_OFFSET_PARAMETERS)))
+  ;; The slot that holds slot $slot's image in space $space: $slot, or a new
+  ;; slot of a colour space stage. -1 after an error.
+  (func $svgFilterInSpace (param $slot i32) (param $space i32) (result i32)
+    (local $out i32) (local $parameters i32)
+    (if (i32.eq (i32.load8_u (i32.add (global.get $svgFilterSpaces) (local.get $slot))) (local.get $space))
+      (then (return (local.get $slot))))
+    (local.set $out (call $svgFilterSlot))
+    (if (i32.lt_s (local.get $out) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_COLOR_SPACE) (local.get $slot) (i32.const 0) (local.get $out)))
+    (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+    (f32.store (local.get $parameters) (select (f32.const 1) (f32.const 2) (local.get $space)))
+    (i32.store8 (i32.add (global.get $svgFilterSpaces) (local.get $out)) (local.get $space))
+    (local.get $out))
+  ;; The slot of input attribute $index of primitive $node, in space
+  ;; $space: the previous primitive's slot $previous when the attribute is
+  ;; absent, slot 0 for SourceGraphic, the alpha of slot 0 for SourceAlpha,
+  ;; the slot that an earlier `result` of that name wrote. -1 after the
+  ;; error.
+  (func $svgFilterInput (param $node i32) (param $index i32) (param $previous i32) (param $space i32) (result i32)
+    (local $attr i32) (local $start i32) (local $end i32) (local $entry i32) (local $result i32) (local $parameters i32)
+    (local.set $attr (call $svgFilterAttr (local.get $node) (local.get $index)))
+    (if (i32.eqz (local.get $attr)) (then (return (call $svgFilterInSpace (local.get $previous) (local.get $space)))))
+    (if (call $svgFilterValueIs (local.get $attr) (i32.const 34))
+      (then (return (call $svgFilterInSpace (i32.const 0) (local.get $space)))))
+    (if (call $svgFilterValueIs (local.get $attr) (i32.const 35)) (then
+      (if (i32.eqz (global.get $svgFilterAlphaSlot)) (then
+        (global.set $svgFilterAlphaSlot (call $svgFilterSlot))
+        (if (i32.lt_s (global.get $svgFilterAlphaSlot) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_SLOT_MATRIX) (i32.const 0) (i32.const 0) (global.get $svgFilterAlphaSlot)))
+        (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+        ;; The alpha row (A' = A); the colour rows are 0.
+        (f32.store offset=72 (local.get $parameters) (f32.const 1))))
+      (return (call $svgFilterInSpace (global.get $svgFilterAlphaSlot) (local.get $space)))))
+    (local.set $start (call $computedTrimStart (i32.load offset=36 (local.get $attr))
+      (i32.add (i32.load offset=36 (local.get $attr)) (i32.load offset=40 (local.get $attr)))))
+    (local.set $end (call $computedTrimEnd (local.get $start)
+      (i32.add (i32.load offset=36 (local.get $attr)) (i32.load offset=40 (local.get $attr)))))
+    (local.set $result (global.get $svgFilterResultCount))
+    (block $found (loop $results
+      (br_if $found (i32.eqz (local.get $result)))
+      (local.set $result (i32.sub (local.get $result) (i32.const 1)))
+      (local.set $entry (i32.add (global.get $svgFilterResults) (i32.mul (local.get $result) (i32.const 12))))
+      (if (call $stringsEqual (local.get $start) (i32.sub (local.get $end) (local.get $start))
+            (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))
+        (then (return (call $svgFilterInSpace (i32.load offset=8 (local.get $entry)) (local.get $space)))))
+      (br $results)))
+    (call $svgFilterFail (i32.const 56) (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+  ;; Names slot $slot with primitive $node's `result`, when it has one.
+  (func $svgFilterNameResult (param $node i32) (param $slot i32)
+    (local $attr i32) (local $entry i32) (local $start i32) (local $end i32)
+    (local.set $attr (call $svgFilterAttr (local.get $node) (i32.const 11)))
+    (if (i32.eqz (local.get $attr)) (then (return)))
+    (local.set $start (call $computedTrimStart (i32.load offset=36 (local.get $attr))
+      (i32.add (i32.load offset=36 (local.get $attr)) (i32.load offset=40 (local.get $attr)))))
+    (local.set $end (call $computedTrimEnd (local.get $start)
+      (i32.add (i32.load offset=36 (local.get $attr)) (i32.load offset=40 (local.get $attr)))))
+    (if (i32.eq (local.get $start) (local.get $end)) (then (return)))
+    (local.set $entry (i32.add (global.get $svgFilterResults) (i32.mul (global.get $svgFilterResultCount) (i32.const 12))))
+    (i32.store (local.get $entry) (local.get $start))
+    (i32.store offset=4 (local.get $entry) (i32.sub (local.get $end) (local.get $start)))
+    (i32.store offset=8 (local.get $entry) (local.get $slot))
+    (global.set $svgFilterResultCount (i32.add (global.get $svgFilterResultCount) (i32.const 1))))
+
+  ;; One of the keyword names $first to $last that attribute $index of $node
+  ;; holds: its offset from $first, $default when the attribute is absent,
+  ;; -1 after the error for another value.
+  (func $svgFilterKeyword (param $node i32) (param $index i32) (param $first i32) (param $last i32) (param $default i32) (result i32)
+    (local $attr i32) (local $keyword i32)
+    (local.set $attr (call $svgFilterAttr (local.get $node) (local.get $index)))
+    (if (i32.eqz (local.get $attr)) (then (return (local.get $default))))
+    (local.set $keyword (local.get $first))
+    (block $done (loop $keywords
+      (br_if $done (i32.gt_u (local.get $keyword) (local.get $last)))
+      (if (call $svgFilterValueIs (local.get $attr) (local.get $keyword))
+        (then (return (i32.sub (local.get $keyword) (local.get $first)))))
+      (local.set $keyword (i32.add (local.get $keyword) (i32.const 1)))
+      (br $keywords)))
+    (call $svgFilterFailAttr (local.get $node) (local.get $index)))
+
+  ;; A fraction of the bounding box from attribute $index of $node into
+  ;; $out: a number, or a percentage over 100. 1, 0 when the attribute is
+  ;; absent ($out keeps its value), -1 for another value.
+  (func $svgFilterFraction (param $node i32) (param $index i32) (param $out i32) (result i32)
+    (local $attr i32) (local $cursor i32) (local $end i32) (local $numberEnd i32) (local $value f32)
+    (local.set $attr (call $svgFilterAttr (local.get $node) (local.get $index)))
+    (if (i32.eqz (local.get $attr)) (then (return (i32.const 0))))
+    (local.set $cursor (i32.load offset=36 (local.get $attr)))
+    (local.set $end (i32.add (local.get $cursor) (i32.load offset=40 (local.get $attr))))
+    (local.set $cursor (call $computedTrimStart (local.get $cursor) (local.get $end)))
+    (local.set $numberEnd (call $svgNumberEnd (local.get $cursor) (local.get $end)))
+    (if (i32.eqz (local.get $numberEnd)) (then (return (i32.const -1))))
+    (local.set $value (f32.demote_f64 (call $fieldParseFloat (local.get $cursor) (i32.sub (local.get $numberEnd) (local.get $cursor)))))
+    (if (i32.lt_u (local.get $numberEnd) (local.get $end)) (then
+      (if (i32.eq (i32.load8_u (local.get $numberEnd)) (i32.const 37)) (then
+        (local.set $value (f32.div (local.get $value) (f32.const 100)))
+        (local.set $numberEnd (i32.add (local.get $numberEnd) (i32.const 1)))))))
+    (if (i32.ne (call $computedTrimStart (local.get $numberEnd) (local.get $end)) (local.get $end)) (then (return (i32.const -1))))
+    (f32.store (local.get $out) (local.get $value))
+    (i32.const 1))
+
+  ;; The region of filter $filter (x, y, width, height) into $out: 1, or
+  ;; -1 after the error. In userSpaceOnUse units each of the four
+  ;; attributes is a number in user units. In objectBoundingBox units (the
+  ;; initial filterUnits) each is a number or a percentage of the
+  ;; element's bounding box, -10%, -10%, 120% and 120% when absent
+  ;; (Filter Effects 1 §5.3); $svgFilterRegionBox marks the fractions.
+  (func $svgFilterRegion (param $filter i32) (param $out i32) (result i32)
+    (local $index i32) (local $status i32) (local $units i32)
+    (local.set $units (call $svgFilterKeyword (local.get $filter) (i32.const 27) (i32.const 49) (i32.const 50) (i32.const 1)))
+    (if (i32.lt_s (local.get $units) (i32.const 0)) (then (return (i32.const -1))))
+    (global.set $svgFilterRegionBox (local.get $units))
+    (if (local.get $units) (then
+      (f32.store (local.get $out) (f32.const -0.1))
+      (f32.store offset=4 (local.get $out) (f32.const -0.1))
+      (f32.store offset=8 (local.get $out) (f32.const 1.2))
+      (f32.store offset=12 (local.get $out) (f32.const 1.2))
+      (local.set $index (i32.const 29))
+      (block $done (loop $fractions
+        (br_if $done (i32.gt_u (local.get $index) (i32.const 32)))
+        (if (i32.lt_s (call $svgFilterFraction (local.get $filter) (local.get $index)
+              (i32.add (local.get $out) (i32.shl (i32.sub (local.get $index) (i32.const 29)) (i32.const 2)))) (i32.const 0))
+          (then (return (call $svgFilterFailAttr (local.get $filter) (local.get $index)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $fractions)))
+      (return (i32.const 1))))
+    (local.set $index (i32.const 29))
+    (block $done (loop $attributes
+      (br_if $done (i32.gt_u (local.get $index) (i32.const 32)))
+      (local.set $status (call $svgFilterNumber (local.get $filter) (local.get $index)
+        (i32.add (local.get $out) (i32.shl (i32.sub (local.get $index) (i32.const 29)) (i32.const 2)))))
+      (if (i32.lt_s (local.get $status) (i32.const 1)) (then
+        (if (i32.eqz (local.get $status)) (then
+          (local.set $status (call $svgFilterName (local.get $index)))
+          (return (call $svgFilterFail (i32.const 60) (local.get $status) (global.get $svgFilterNameLength)))))
+        (return (call $svgFilterFailAttr (local.get $filter) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $attributes)))
+    (i32.const 1))
+
+  ;; Compiles the <filter> element $filter that the url() at $url ($length
+  ;; bytes) names: its stages at $svgFilterStages. Returns their count, or
+  ;; -1 after the error.
+  (func $svgFilterCompile (param $filter i32) (param $url i32) (param $length i32) (result i32)
+    (local $region i32) (local $child i32) (local $node i32) (local $primitive i32) (local $space i32)
+    (local $previous i32) (local $in i32) (local $in2 i32) (local $out i32) (local $parameters i32)
+    (local $count i32) (local $index i32) (local $merge i32) (local $mergeNode i32) (local $value i32)
+    (global.set $svgFilterUrl (local.get $url))
+    (global.set $svgFilterUrlLength (local.get $length))
+    (if (i32.eqz (global.get $svgFilterStages)) (then
+      (global.set $svgFilterStages (call $allocate (i32.mul (global.get $SVG_FILTER_MAX_STAGES) (global.get $SVG_FILTER_STAGE_BYTES))))
+      (global.set $svgFilterSpaces (call $allocate (i32.const 256)))
+      (global.set $svgFilterResults (call $allocate (i32.mul (i32.const 256) (i32.const 12))))))
+    (global.set $svgFilterStageCount (i32.const 0))
+    (global.set $svgFilterResultCount (i32.const 0))
+    (global.set $svgFilterNextSlot (i32.const 1))
+    (global.set $svgFilterAlphaSlot (i32.const 0))
+    (memory.fill (global.get $svgFilterSpaces) (i32.const 0) (i32.const 256))
+    (if (i32.ne (call $svgFilterKeyword (local.get $filter) (i32.const 28)
+          (i32.const 49) (i32.const 50) (i32.const 0)) (i32.const 0))
+      (then (return (call $svgFilterFailElement (i32.const 57) (local.get $filter)))))
+    (local.set $region (call $allocateTransient (i32.const 16)))
+    (if (i32.lt_s (call $svgFilterRegion (local.get $filter) (local.get $region)) (i32.const 0)) (then (return (i32.const -1))))
+    ;; The source stage stores the group's content as slot 0.
+    (if (i32.eqz (call $svgFilterStage (global.get $ENGINE_SEGMENT_SOURCE) (i32.const 0) (i32.const 0) (i32.const 0))) (then (return (i32.const -1))))
+    (local.set $child (i32.load offset=20 (local.get $filter)))
+    (block $primitives (loop $children
+      (br_if $primitives (i32.eqz (local.get $child)))
+      (local.set $node (call $scopeNode (local.get $child)))
+      (local.set $child (i32.load offset=32 (local.get $node)))
+      (br_if $children (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+      ;; The primitive: its index among feFlood to feMerge.
+      (local.set $primitive (i32.const 0))
+      (block $known (loop $names
+        (if (i32.gt_u (local.get $primitive) (i32.const 7))
+          (then (return (call $svgFilterFailElement (i32.const 54) (local.get $node)))))
+        (local.set $value (call $svgFilterName (local.get $primitive)))
+        (br_if $known (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+          (local.get $value) (global.get $svgFilterNameLength)))
+        (local.set $primitive (i32.add (local.get $primitive) (i32.const 1)))
+        (br $names)))
+      (local.set $index (i32.const 29))
+      (block $plain (loop $subregion
+        (br_if $plain (i32.gt_u (local.get $index) (i32.const 32)))
+        (if (call $svgFilterAttr (local.get $node) (local.get $index))
+          (then (return (call $svgFilterFailElement (i32.const 58) (local.get $node)))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $subregion)))
+      (local.set $space (call $svgFilterSpace (local.get $node)))
+      (if (i32.lt_s (local.get $space) (i32.const 0))
+        (then (return (call $svgFilterFailAttr (local.get $node) (i32.const 26)))))
+      (local.set $out (call $svgFilterSlot))
+      (if (i32.lt_s (local.get $out) (i32.const 0)) (then (return (i32.const -1))))
+      ;; feFlood: its colour and opacity over the filter region, in sRGB.
+      (if (i32.eq (local.get $primitive) (i32.const 0)) (then
+        (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_FLOOD) (i32.const 0) (i32.const 0) (local.get $out)))
+        (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+        (local.set $value (call $svgFilterAttr (local.get $node) (i32.const 24)))
+        (if (local.get $value)
+          (then (if (i32.eqz (call $contextParseColor (i32.load offset=36 (local.get $value)) (i32.load offset=40 (local.get $value))))
+            (then (return (call $svgFilterFailAttr (local.get $node) (i32.const 24))))))
+          (else (drop (call $contextParseColor (call $svgFilterName (i32.const 61)) (global.get $svgFilterNameLength)))))
+        (call $paintStoreColor (local.get $parameters) (call $colorResult))
+        (f32.store offset=16 (local.get $parameters) (f32.const 1))
+        (if (i32.lt_s (call $svgFilterNumber (local.get $node) (i32.const 25) (i32.add (local.get $parameters) (i32.const 16))) (i32.const 0))
+          (then (return (call $svgFilterFailAttr (local.get $node) (i32.const 25)))))
+        (f32.store offset=12 (local.get $parameters) (f32.mul (f32.load offset=12 (local.get $parameters))
+          (f32.min (f32.max (f32.load offset=16 (local.get $parameters)) (f32.const 0)) (f32.const 1))))
+        (memory.copy (i32.add (local.get $parameters) (i32.const 16)) (local.get $region) (i32.const 16))
+        (call $svgFilterRegionUnits (local.get $parameters))
+        (local.set $space (i32.const 0))))
+      ;; feColorMatrix type="matrix": its 20 values, row by row.
+      (if (i32.eq (local.get $primitive) (i32.const 1)) (then
+        (if (i32.lt_s (call $svgFilterKeyword (local.get $node) (i32.const 13) (i32.const 36) (i32.const 36) (i32.const 0)) (i32.const 0))
+          (then (return (i32.const -1))))
+        (local.set $in (call $svgFilterInput (local.get $node) (i32.const 9) (local.get $previous) (local.get $space)))
+        (if (i32.lt_s (local.get $in) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_SLOT_MATRIX) (local.get $in) (i32.const 0) (local.get $out)))
+        (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+        (local.set $value (call $svgFilterAttr (local.get $node) (i32.const 12)))
+        (if (local.get $value)
+          (then (if (i32.ne (call $svgFilterNumbers (local.get $value) (local.get $parameters) (i32.const 20)) (i32.const 20))
+            (then (return (call $svgFilterFailAttr (local.get $node) (i32.const 12))))))
+          (else
+            (f32.store (local.get $parameters) (f32.const 1)) (f32.store offset=24 (local.get $parameters) (f32.const 1))
+            (f32.store offset=48 (local.get $parameters) (f32.const 1)) (f32.store offset=72 (local.get $parameters) (f32.const 1))))))
+      ;; feOffset: dx and dy.
+      (if (i32.eq (local.get $primitive) (i32.const 2)) (then
+        (local.set $in (call $svgFilterInput (local.get $node) (i32.const 9) (local.get $previous) (local.get $space)))
+        (if (i32.lt_s (local.get $in) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_OFFSET) (local.get $in) (i32.const 0) (local.get $out)))
+        (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+        (if (i32.lt_s (call $svgFilterNumber (local.get $node) (i32.const 14) (local.get $parameters)) (i32.const 0))
+          (then (return (call $svgFilterFailAttr (local.get $node) (i32.const 14)))))
+        (if (i32.lt_s (call $svgFilterNumber (local.get $node) (i32.const 15) (i32.add (local.get $parameters) (i32.const 4))) (i32.const 0))
+          (then (return (call $svgFilterFailAttr (local.get $node) (i32.const 15)))))))
+      ;; feGaussianBlur: stdDeviation, one value for both axes or x and y;
+      ;; edgeMode none, its initial value.
+      (if (i32.eq (local.get $primitive) (i32.const 3)) (then
+        (if (i32.lt_s (call $svgFilterKeyword (local.get $node) (i32.const 33) (i32.const 51) (i32.const 51) (i32.const 0)) (i32.const 0))
+          (then (return (i32.const -1))))
+        (local.set $in (call $svgFilterInput (local.get $node) (i32.const 9) (local.get $previous) (local.get $space)))
+        (if (i32.lt_s (local.get $in) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_SLOT_BLUR) (local.get $in) (i32.const 0) (local.get $out)))
+        (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+        (local.set $value (call $svgFilterAttr (local.get $node) (i32.const 16)))
+        (if (local.get $value) (then
+          (local.set $count (call $svgFilterNumbers (local.get $value) (local.get $parameters) (i32.const 2)))
+          (if (i32.lt_s (local.get $count) (i32.const 1))
+            (then (return (call $svgFilterFailAttr (local.get $node) (i32.const 16)))))
+          (if (i32.eq (local.get $count) (i32.const 1))
+            (then (f32.store offset=4 (local.get $parameters) (f32.load (local.get $parameters)))))
+          (if (i32.or (f32.lt (f32.load (local.get $parameters)) (f32.const 0)) (f32.lt (f32.load offset=4 (local.get $parameters)) (f32.const 0)))
+            (then (return (call $svgFilterFailAttr (local.get $node) (i32.const 16)))))))))
+      ;; feBlend mode="normal" and feComposite: their input on their second
+      ;; input.
+      (if (i32.or (i32.eq (local.get $primitive) (i32.const 4)) (i32.eq (local.get $primitive) (i32.const 5))) (then
+        (local.set $in (call $svgFilterInput (local.get $node) (i32.const 9) (local.get $previous) (local.get $space)))
+        (if (i32.lt_s (local.get $in) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $in2 (call $svgFilterInput (local.get $node) (i32.const 10) (local.get $previous) (local.get $space)))
+        (if (i32.lt_s (local.get $in2) (i32.const 0)) (then (return (i32.const -1))))
+        (if (i32.eq (local.get $primitive) (i32.const 4))
+          (then
+            (if (i32.lt_s (call $svgFilterKeyword (local.get $node) (i32.const 17) (i32.const 37) (i32.const 37) (i32.const 0)) (i32.const 0))
+              (then (return (i32.const -1))))
+            (if (i32.eqz (call $svgFilterStage (global.get $ENGINE_SEGMENT_BLEND) (local.get $in) (local.get $in2) (local.get $out)))
+              (then (return (i32.const -1))))
+            (f32.store (i32.add (global.get $svgFilterStages)
+              (i32.add (i32.mul (i32.sub (global.get $svgFilterStageCount) (i32.const 1)) (global.get $SVG_FILTER_STAGE_BYTES))
+                (global.get $ENGINE_FILTER_SVG_STAGE_OFFSET_PARAMETERS))) (f32.const 1)))
+          (else
+            (local.set $value (call $svgFilterKeyword (local.get $node) (i32.const 18) (i32.const 38) (i32.const 43) (i32.const 0)))
+            (if (i32.lt_s (local.get $value) (i32.const 0)) (then (return (i32.const -1))))
+            (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_COMPOSITE) (local.get $in) (local.get $in2) (local.get $out)))
+            (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+            ;; over, in, out, atop, xor, arithmetic in the order of
+            ;; ENGINE_FILTER_COMPOSITE_*.
+            (f32.store (local.get $parameters) (f32.convert_i32_u (i32.add (local.get $value) (global.get $ENGINE_FILTER_COMPOSITE_OVER))))
+            (local.set $index (i32.const 19))
+            (block $ks (loop $k
+              (br_if $ks (i32.gt_u (local.get $index) (i32.const 22)))
+              (if (i32.lt_s (call $svgFilterNumber (local.get $node) (local.get $index)
+                    (i32.add (local.get $parameters) (i32.shl (i32.sub (local.get $index) (i32.const 18)) (i32.const 2)))) (i32.const 0))
+                (then (return (call $svgFilterFailAttr (local.get $node) (local.get $index)))))
+              (local.set $index (i32.add (local.get $index) (i32.const 1)))
+              (br $k)))))))
+      ;; feMorphology: its operator and radius, one value for both axes or x
+      ;; and y. A radius of 0 or less makes the result its input (Filter
+      ;; Effects 1, feMorphology).
+      (if (i32.eq (local.get $primitive) (i32.const 6)) (then
+        (local.set $value (call $svgFilterKeyword (local.get $node) (i32.const 18) (i32.const 44) (i32.const 45) (i32.const 0)))
+        (if (i32.lt_s (local.get $value) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $in (call $svgFilterInput (local.get $node) (i32.const 9) (local.get $previous) (local.get $space)))
+        (if (i32.lt_s (local.get $in) (i32.const 0)) (then (return (i32.const -1))))
+        (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_MORPHOLOGY) (local.get $in) (i32.const 0) (local.get $out)))
+        (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+        (f32.store (local.get $parameters) (f32.convert_i32_u (i32.add (local.get $value) (i32.const 1))))
+        (local.set $value (call $svgFilterAttr (local.get $node) (i32.const 23)))
+        (if (local.get $value) (then
+          (local.set $count (call $svgFilterNumbers (local.get $value) (i32.add (local.get $parameters) (i32.const 4)) (i32.const 2)))
+          (if (i32.lt_s (local.get $count) (i32.const 1))
+            (then (return (call $svgFilterFailAttr (local.get $node) (i32.const 23)))))
+          (if (i32.eq (local.get $count) (i32.const 1))
+            (then (f32.store offset=8 (local.get $parameters) (f32.load offset=4 (local.get $parameters)))))))
+        (if (i32.or (f32.le (f32.load offset=4 (local.get $parameters)) (f32.const 0)) (f32.le (f32.load offset=8 (local.get $parameters)) (f32.const 0)))
+          (then
+            ;; The stage passes its input through: an identity matrix.
+            (memory.fill (local.get $parameters) (i32.const 0) (i32.const 12))
+            (i32.store8 (i32.sub (local.get $parameters) (i32.const 4)) (global.get $ENGINE_SEGMENT_SLOT_MATRIX))
+            (f32.store (local.get $parameters) (f32.const 1)) (f32.store offset=24 (local.get $parameters) (f32.const 1))
+            (f32.store offset=48 (local.get $parameters) (f32.const 1)) (f32.store offset=72 (local.get $parameters) (f32.const 1))))))
+      ;; feMerge: each feMergeNode's input over the ones before it.
+      (if (i32.eq (local.get $primitive) (i32.const 7)) (then
+        (local.set $merge (i32.const -1))
+        (local.set $mergeNode (i32.load offset=20 (local.get $node)))
+        (block $nodes (loop $mergeNodes
+          (br_if $nodes (i32.eqz (local.get $mergeNode)))
+          (local.set $value (call $scopeNode (local.get $mergeNode)))
+          (local.set $mergeNode (i32.load offset=32 (local.get $value)))
+          (br_if $mergeNodes (i32.ne (i32.load (local.get $value)) (i32.const 1)))
+          (local.set $in2 (call $svgFilterName (i32.const 8)))
+          (if (i32.eqz (call $stringsEqual (i32.load offset=52 (local.get $value)) (i32.load offset=56 (local.get $value))
+                (local.get $in2) (global.get $svgFilterNameLength)))
+            (then (return (call $svgFilterFailElement (i32.const 54) (local.get $value)))))
+          (local.set $in (call $svgFilterInput (local.get $value) (i32.const 9) (local.get $previous) (local.get $space)))
+          (if (i32.lt_s (local.get $in) (i32.const 0)) (then (return (i32.const -1))))
+          (if (i32.lt_s (local.get $merge) (i32.const 0))
+            (then (local.set $merge (local.get $in)))
+            (else
+              (local.set $in2 (call $svgFilterSlot))
+              (if (i32.lt_s (local.get $in2) (i32.const 0)) (then (return (i32.const -1))))
+              (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_COMPOSITE) (local.get $in) (local.get $merge) (local.get $in2)))
+              (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+              (f32.store (local.get $parameters) (f32.convert_i32_u (global.get $ENGINE_FILTER_COMPOSITE_OVER)))
+              (i32.store8 (i32.add (global.get $svgFilterSpaces) (local.get $in2)) (local.get $space))
+              (local.set $merge (local.get $in2))))
+          (br $mergeNodes)))
+        ;; The result is the last composite's slot, a single node's input,
+        ;; or transparent black without nodes.
+        (local.set $parameters (call $svgFilterStage
+          (select (global.get $ENGINE_SEGMENT_FLOOD) (global.get $ENGINE_SEGMENT_SLOT_MATRIX) (i32.lt_s (local.get $merge) (i32.const 0)))
+          (select (i32.const 0) (local.get $merge) (i32.lt_s (local.get $merge) (i32.const 0))) (i32.const 0) (local.get $out)))
+        (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+        (if (i32.ge_s (local.get $merge) (i32.const 0)) (then
+          (f32.store (local.get $parameters) (f32.const 1)) (f32.store offset=24 (local.get $parameters) (f32.const 1))
+          (f32.store offset=48 (local.get $parameters) (f32.const 1)) (f32.store offset=72 (local.get $parameters) (f32.const 1))))
+        (if (i32.lt_s (local.get $merge) (i32.const 0)) (then
+          (memory.copy (i32.add (local.get $parameters) (i32.const 16)) (local.get $region) (i32.const 16))
+          (call $svgFilterRegionUnits (local.get $parameters))))))
+      (i32.store8 (i32.add (global.get $svgFilterSpaces) (local.get $out)) (local.get $space))
+      (call $svgFilterNameResult (local.get $node) (local.get $out))
+      (local.set $previous (local.get $out))
+      (br $children)))
+    ;; The result in sRGB, clipped to the filter region.
+    (local.set $in (call $svgFilterInSpace (local.get $previous) (i32.const 0)))
+    (if (i32.lt_s (local.get $in) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $out (call $svgFilterSlot))
+    (if (i32.lt_s (local.get $out) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $parameters (call $svgFilterStage (global.get $ENGINE_SEGMENT_CLIP) (local.get $in) (i32.const 0) (local.get $out)))
+    (if (i32.eqz (local.get $parameters)) (then (return (i32.const -1))))
+    (memory.copy (local.get $parameters) (local.get $region) (i32.const 16))
+    (call $svgFilterRegionUnits (local.get $parameters))
+    (global.get $svgFilterStageCount))
+  ;; Marks the region rectangle of a flood or clip stage with parameters
+  ;; at $parameters as bounding box fractions (its last parameter, 1), as
+  ;; $svgFilterRegionBox gives.
+  (func $svgFilterRegionUnits (param $parameters i32)
+    (f32.store offset=84 (local.get $parameters) (f32.convert_i32_u (global.get $svgFilterRegionBox))))

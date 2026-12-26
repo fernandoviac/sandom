@@ -36,6 +36,7 @@ const SVG_SHAPE_DISPLAY = {
   path: "svg-path",
   polygon: "svg-polygon",
   polyline: "svg-polyline",
+  image: "svg-image",
 };
 
 // The scene box kinds, box flags, host bits and display codes of the
@@ -159,7 +160,16 @@ function containerRows(core, indexOf, entries, typeMask) {
 // `viewportWidth` and `viewportHeight` set the viewport of the root's
 // document, which its lengths resolve against (SDDocument._setViewport);
 // without them the document keeps its viewport.
-export function serializeToScene(
+export function serializeToScene(root, options = {}) {
+  return sceneOfPublication(publishScene(root, options));
+}
+
+// The core's scene build and native publication of `root`, before any scene
+// node exists: a caller that needs the publication alone (the transition
+// planning of a read, render-surface.js _readTransitions) builds no nodes,
+// and sceneOfPublication builds them later. Same options as
+// serializeToScene.
+export function publishScene(
   root,
   {
     viewportWidth,
@@ -181,7 +191,6 @@ export function serializeToScene(
   const publicationRef = {
     core,
     handle: 0,
-    boxes: null,
     fontRegistry: ownerDocument?._sandomFontRegistry ?? null,
     documentURL: ownerDocument?.URL ?? null,
     documentHandle: ownerDocument?._coreHandle ?? 0n,
@@ -191,7 +200,7 @@ export function serializeToScene(
   // offsets: the core records them in the publication as this build reads
   // them (engine_record_publish), and publishes them from there.
   const scrollOwner = root._renderSurface?._scrollOwner ?? 0n;
-  let { boxes, expansions, rootContext } = core.sceneBuild(
+  let { boxes: decodeBoxes, expansions, rootContext } = core.sceneBuild(
     root._coreHandle,
     renderViewport !== null,
     publicationRef,
@@ -200,12 +209,16 @@ export function serializeToScene(
   // the next build. Drain the native request queue before publishing boxes.
   while (styleSystem && core.fontFamilyRequests(ownerDocument).length) {
     styleSystem.answerFontFamilyRequests();
-    ({ boxes, expansions, rootContext } = core.sceneBuild(
+    ({ boxes: decodeBoxes, expansions, rootContext } = core.sceneBuild(
       root._coreHandle,
       renderViewport !== null,
       publicationRef,
     ));
   }
+  // The style generation that the last build read: an answered family
+  // advances the generation, and the build after it holds the answer. A
+  // change after this point is one the scene does not show.
+  const styleGeneration = styleSystem?.generation ?? 0;
   const rootWriting = rootContext;
   // The query containers of this build: a synchronous layout hands each
   // size container's content-box size to the core, which restyles the
@@ -229,7 +242,7 @@ export function serializeToScene(
     );
   } catch (error) {
     if (!error?.fontFailure) throw error;
-    throw unboundFontError(core, boxes[error.sceneRow], error);
+    throw unboundFontError(core, decodeBoxes()[error.sceneRow], error);
   }
   // Every scene node of this build holds this reference, and the
   // publication it names must outlive them: a caller keeps `nodes` and
@@ -240,9 +253,33 @@ export function serializeToScene(
   // outlived its serialization object failed mid-frame with "Invalid
   // resource state" when the collector got there first.
   publicationRef.handle = publication;
-  publicationRef.boxes = boxes;
+  // The boxes decode at the first read (core.sceneBuild).
+  Object.defineProperty(publicationRef, "boxes", { get: decodeBoxes, enumerable: true });
   Object.freeze(publicationRef);
   publications.register(publicationRef, { core, publication }, publicationRef);
+  let released = false;
+  return {
+    root, renderViewport, get boxes() { return decodeBoxes(); }, expansions, rootWriting, scrollOwner, queryContainerEntries, canvasBackground,
+    styleGeneration,
+    publication,
+    publicationRef,
+    release() {
+      if (released) return;
+      released = true;
+      publications.unregister(publicationRef);
+      core.engineRecordRelease(publication);
+    },
+  };
+}
+
+// The scene of the publication `published` (publishScene): a scene node
+// for each of its boxes, as serializeToScene gives it. It reads the
+// document as publishScene left it: a caller builds it before the
+// document's style, resources or tree change.
+export function sceneOfPublication(published) {
+  const { root, renderViewport, boxes, expansions, rootWriting, scrollOwner, queryContainerEntries, canvasBackground,
+    publication, publicationRef } = published;
+  const core = root._domCore;
   // The rows this publication lowered anew; every other row took the
   // previous publication's bytes for its identity, so nothing the engine
   // reads of that node changed. The rows changed at their index (lowered
@@ -257,11 +294,6 @@ export function serializeToScene(
   // The rows of the ::before and ::after boxes that declare transitions,
   // by their animation target (pseudo-element-target.js).
   const pseudoIndexOf = new Map();
-  // The ::before and ::after boxes, each as its row and its originating
-  // element: the scene keeps the list, so a frame's layout-used
-  // pseudo-element capture reads those rows only, with the elements of
-  // this serialization.
-  const generatedBoxRows = [];
   let textBoxes = 0;
   // Capture each face's CSS family value for scene inspection.
   const faceCss = new Map();
@@ -381,8 +413,11 @@ export function serializeToScene(
         nodes[index] = textBox(box);
         break;
       case SCENE.BOX_LIST_MARKER: {
+        // The marker box of a list item is its ::marker, the target of the
+        // ::marker's animations.
         const node = textBox(box);
         if (box.host & SCENE.HOST_RESOURCE) generatedImage(node, box);
+        pseudoIndexOf.set(pseudoElementTarget(core.wrapperFor(box.handle), "::marker"), index);
         nodes[index] = node;
         break;
       }
@@ -462,7 +497,6 @@ export function serializeToScene(
           const pseudo = core.status("scene_box_pseudo_kind", box.kind);
           node.pseudoElement = PSEUDO_ELEMENT_NAMES[pseudo];
           pseudoIndexOf.set(pseudoElementTarget(element, node.pseudoElement), index);
-          generatedBoxRows.push({ row: index, element });
           if (box.flags & BOX_TRANSITIONS) node.transform = elementTransform(element, pseudo);
         }
         if (box.flags & BOX_BFC) node.bfc = true;
@@ -621,8 +655,7 @@ export function serializeToScene(
   }
 
   core.attachSceneResources(nodes, root._coreHandle);
-  recordSceneStyleGeneration(nodes, styleSystem?.generation ?? 0);
-  let released = false;
+  recordSceneStyleGeneration(nodes, published.styleGeneration);
   const serialized = {
     nodes,
     geometryBoxes: boxes,
@@ -632,7 +665,6 @@ export function serializeToScene(
     // Text geometry (carets, glyphs) is read back from the paint artifact;
     // a scene without text boxes has none to read.
     textBoxes,
-    generatedBoxRows,
     // Each size query container as its element handle and scene row, then
     // each scroll-state query container.
     queryContainers: containerRows(core, indexOf, queryContainerEntries, 3),
@@ -646,7 +678,7 @@ export function serializeToScene(
     // A DOM-backed box's scene node carries no style; the style system's
     // generation tells the persistent renderer when core records may have
     // changed.
-    styleGeneration: styleSystem?.generation ?? 0,
+    styleGeneration: published.styleGeneration,
     publication,
     // Sparse row lists are relative to this exact native predecessor, not
     // merely the last scene rendered by a surface. Revisions survive handle
@@ -656,12 +688,7 @@ export function serializeToScene(
     // The wrapper keeps the reference alive too, so a caller that holds
     // only the wrapper (a layout getter's envelope) keeps the publication.
     publicationRef,
-    release() {
-      if (released) return;
-      released = true;
-      publications.unregister(publicationRef);
-      core.engineRecordRelease(publication);
-    },
+    release: published.release,
   };
   return serialized;
 }

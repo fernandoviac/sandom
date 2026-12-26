@@ -24,7 +24,7 @@ function writePixels(exports, sandom, chrome, records = null) {
 }
 
 // Canonical RGBA pixel comparison — the SINGLE source of truth for both the
-// browser gallery (examples/layout-gallery.js) and the headless parity test
+// browser gallery (viewers/layout-gallery.js) and the headless parity test
 // (test/layout-flow/layout_pixel_test.js). Both import classifyDiff from here so the test
 // can never pass while the gallery shows a difference, or vice versa.
 //
@@ -82,7 +82,7 @@ export const STRUCT_FLOOR = 24;
 // sampler and Chrome's Canvas2D/CSS image scaler each rounding a
 // resampled pixel slightly differently, which STRUCT_FLOOR's 24 was
 // never sized for (it was measured against SDF corner-AA, a completely
-// different mechanism). Measured directly (examples/object-fit-demo.js's
+// different mechanism). Measured directly (viewers/object-fit-demo.js's
 // wide-box photo scene, 620x160, 5 modes): 62 scattered structural px,
 // maxΔ 47, ALL four resampled modes (fill/contain/cover/scale-down)
 // affected, the ONE mode with zero resampling (object-fit:none, a 1:1

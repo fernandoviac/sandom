@@ -402,9 +402,30 @@ function blank(text) {
   return text.replace(/[^\n\r\u2028\u2029]/g, " ");
 }
 
+// A character that continues a name (ECMAScript IdentifierPart).
+const NAME_PART = /[\p{ID_Continue}$\u200c\u200d]/u;
+
+// The start of the `export` keyword of the statement that exports the name
+// at `position`: the last `export` before it that is a whole word, not part
+// of a name such as esbuild's `__export`. -1 when there is none.
+function exportKeywordBefore(text, position) {
+  let start = text.lastIndexOf("export", position);
+  while (start !== -1) {
+    const before = start === 0 ? "" : text[start - 1];
+    const after = text[start + "export".length] ?? "";
+    if (!NAME_PART.test(before) && !NAME_PART.test(after)) return start;
+    if (start === 0) return -1;
+    start = text.lastIndexOf("export", start - 1);
+  }
+  return -1;
+}
+
 // Rewrites module `text`, which es-module-lexer parsed into `imports` and
 // `exports`, into the source of
-//   (function (module) { with (module.imports) { return async function () { … } } })
+//   (function (module) { with (module.imports) { return async function* () { … } } })
+// whose first step gives the export getters, with the module's function
+// declarations initialized (a module of an import cycle may call them
+// before this one runs), and whose second step runs the module.
 // Returns that `source`; `columnShift`, the length of the source before the
 // module's first character on its line; `requests`, the static imports and
 // re-exports in source order, as { specifier, bindings: [[local, imported]] }
@@ -443,7 +464,7 @@ export function moduleScriptFunction(text, imports, exports) {
 
   const statements = new Map();
   for (const entry of exports) {
-    const start = text.lastIndexOf("export", entry.s);
+    const start = exportKeywordBefore(text, entry.s);
     if (start === -1 || reexportStarts.has(start)) continue;
     if (!statements.has(start)) statements.set(start, []);
     statements.get(start).push(entry);
@@ -484,8 +505,8 @@ export function moduleScriptFunction(text, imports, exports) {
   body += text.slice(offset);
 
   const getters = [...localExports].map(([exported, local]) => `${JSON.stringify(exported)}: () => ${local}`);
-  const head = `(function (${MODULE}) { with (${MODULE}.imports) { return async function () { "use strict"; ` +
-    `${MODULE}.exports({ ${getters.join(", ")} }); `;
+  const head = `(function (${MODULE}) { with (${MODULE}.imports) { return async function* () { "use strict"; ` +
+    `${MODULE}.exports({ ${getters.join(", ")} }); yield; `;
   return {
     source: `${head}${body}\n} } })`,
     columnShift: head.length,

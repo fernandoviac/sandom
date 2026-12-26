@@ -20,12 +20,19 @@
 // pages lie in that space.
 
 import { serializeToScene } from "./serialize.js";
-import { layoutPageBoxesSync, layoutTextGeometrySync, layoutTreeBoxesSync } from "../scene-renderer.js";
+import { layoutPageBoxesSync, layoutTextGeometrySync, layoutTreeBoxesSync, startRangeFaceLoads } from "../scene-renderer.js";
 import { buildGeometry, currentGeometryRevisions, layoutRootOf } from "./geometry.js";
 import { boxesWithPageFragments, releaseBoxSnapshot } from "../dom-wasm/geometry-wire.js";
 import { pageAreaOffset } from "./page-stack.js";
 import { scheduleFocusFixup } from "./input-activation.js";
 import { nodeMember } from "./node-members.js";
+
+// Starts the loads of the unloaded faces that the last publication of
+// `document`'s tree requested: a publication that found no loaded face for
+// a text fails before its layout (scene-renderer.js, startRangeFaceLoads).
+export function startRequestedFaceLoads(document) {
+  (document._sandomSceneRendererRuntime?.startRangeFaceLoads ?? startRangeFaceLoads)();
+}
 
 export const DEFAULT_VIEWPORT_WIDTH = 1280;
 export const DEFAULT_VIEWPORT_HEIGHT = 720;
@@ -84,6 +91,10 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
   // of the change, whose effects the layout includes.
   scheduleFocusFixup(document);
   surface?._applyStyleChange();
+  // The style update also takes the linked sheets and @font-face rules of
+  // a change: the layout requests the faces that its text needs, and their
+  // loads start (scene-renderer.js, startRangeFaceLoads).
+  document._styleSystem?.reconcile();
   // Passes that a query container's changed size started: each settles
   // one level of nested containers (plans/css/PLAN-container-queries.md,
   // "The style and layout loop").
@@ -96,7 +107,8 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
     // continuous layout that frames share, or a getter's page layout.
     if (surfaceViewport !== undefined && !withText) {
       const held = page === null
-        ? surface._peekSyncLayout?.(style, viewport, resource, scroll)
+        ? surface._peekSyncLayout?.(style, viewport, resource, scroll) ??
+          surface._peekSyncLayoutAcrossStyle?.(style, viewport, resource, scroll)
         : surface._peekSyncPageLayout?.(style, viewport, resource, scroll, page.rulesKey);
       if (held) return held;
     }
@@ -120,6 +132,7 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
     // Resolving a previously unseen style or resource can invalidate records
     // already serialized earlier in the traversal. Rebuild those records.
     if (revisions.document !== style || revisions.resource !== resource) {
+      serialized.release();
       core.releaseSceneResources(serialized.nodes);
       continue;
     }
@@ -127,7 +140,6 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
       width: viewport.width,
       height: viewport.height,
       nodes: serialized.nodes,
-      generatedBoxRows: serialized.generatedBoxRows,
       imageSources: serialized.imageSources,
     };
     // The layout samples the surface's tracks at the surface's time: a
@@ -197,7 +209,9 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
       revisions.document !== (core.status("document_style_generation", document._coreHandle) >>> 0) ||
       revisions.resource !== (core.status("resource_revision") >>> 0)
     ) {
+      serialized.release();
       core.releaseSceneResources(serialized.nodes);
+      releaseBoxSnapshot(engineBoxes);
       if (textStore !== 0) core.status("geometry_text_store_release", textStore);
       continue;
     }
@@ -298,6 +312,27 @@ function union(rectangles) {
 // glyphs and caret stops, which the operations over glyphs read
 // (Range.getClientRects, caretPositionFromPoint;
 // core/dom/geometry-range.watpart).
+// Releases a layout of computeLayoutBoxes that no surface took: its text
+// store, publication, scene resources and box snapshot.
+function releaseLayout(core, layout) {
+  if (layout.textStore !== 0) core.status("geometry_text_store_release", layout.textStore);
+  layout.serialized.release();
+  core.releaseSceneResources(layout.serialized.nodes);
+  releaseBoxSnapshot(layout.boxes);
+}
+
+// Lays out the tree of the surface `root` for the surface's next frame: the
+// surface takes the layout when it can (computeLayoutBoxes offers it), and
+// a layout that it refuses is released here, not when the collector takes
+// its nodes, so the engine resource slots of later frames are the same in
+// every run.
+export function layOutForSurface(root) {
+  const layout = computeLayoutBoxes(root);
+  if (!layout.ownedBySurface) releaseLayout(root._domCore, layout);
+}
+
+// `callback` gets the geometry and the layout it is of ({ publication,
+// boxes, ... } of computeLayoutBoxes).
 export function withLiveGeometry(node, options, callback, withText = false) {
   const document = nodeMember(node, "ownerDocument");
   const core = document._domCore;
@@ -313,17 +348,14 @@ export function withLiveGeometry(node, options, callback, withText = false) {
       ? (layout.retainedGeometry ??= buildGeometry(layout))
       : buildGeometry(layout);
     core.status("geometry_live_ack", request, token, geometry.handle);
-    return callback(geometry);
+    return callback(geometry, layout);
   } finally {
     // A synchronous getter's own publication, box snapshot and geometry are
     // this call's alone: release them here, not at collection (a getter
     // per frame on a text page held megabytes per call until the next GC).
     if (layout !== null && !layout.ownedBySurface) {
-      if (layout.textStore !== 0) core.status("geometry_text_store_release", layout.textStore);
       geometry?.release();
-      layout.serialized.release();
-      core.releaseSceneResources(layout.serialized.nodes);
-      releaseBoxSnapshot(layout.boxes);
+      releaseLayout(core, layout);
     }
     core.status("geometry_live_abort", request);
   }

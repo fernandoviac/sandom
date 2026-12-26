@@ -932,12 +932,12 @@ export class DocumentSession {
         surfaces[index] = surface;
         createdSurface = true;
       }
-      if (selectedRoot !== null && typeof surface.setSelectedRoot !== "function") {
+      if (selectedRoot !== null && typeof surface.setSelectedRoots !== "function") {
         throw new TypeError(
-          `Placement ${placement.identifier} selects a subtree, and the surface of target ${target.identifier} has no setSelectedRoot().`,
+          `Placement ${placement.identifier} selects a subtree, and the surface of target ${target.identifier} has no setSelectedRoots().`,
         );
       }
-      surface.setSelectedRoot?.(selectedRoot);
+      surface.setSelectedRoots?.(selectedRoot === null ? null : [selectedRoot]);
       if (frameTransaction) surface._beginFrameTransaction?.(frameTransaction);
       const documentRevision = current.revision;
       const interactionRevision = frameTransaction?.instances.get(current)?.interactionRevision ??

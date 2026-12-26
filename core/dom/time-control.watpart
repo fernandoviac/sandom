@@ -1,0 +1,92 @@
+  ;; The time control of live documents (binding: src/dom/time-control.js;
+  ;; plans/PLAN-freeze-time.md): whether a frame holds a kind of time-driven
+  ;; work, the frame work that the held kinds keep from requesting a frame
+  ;; (FRAME_WORK_* of frame-loop.watpart), whether page timers wait, and the
+  ;; time of the control's clock.
+  ;;
+  ;; The kinds, as bits of the held set: the document clock, the page
+  ;; timers, the animation frame callbacks, and the frames (the rendering
+  ;; update and its presentation).
+  (global $TIME_KIND_CLOCK i32 (i32.const 1)) (; host ;)
+  (global $TIME_KIND_TIMERS i32 (i32.const 2)) (; host ;)
+  (global $TIME_KIND_ANIMATION_FRAMES i32 (i32.const 4)) (; host ;)
+  (global $TIME_KIND_FRAMES i32 (i32.const 8)) (; host ;)
+
+  ;; Whether a frame holds `kind`: `held` holds it, and the frame is not a
+  ;; step's (`step` 0 or 1), which runs every kind once.
+  (func $timeControlHolds (export "time_control_holds") (param $held i32) (param $kind i32) (param $step i32) (result i32)
+    (i32.and (i32.eqz (local.get $step)) (i32.ne (i32.and (local.get $held) (local.get $kind)) (i32.const 0))))
+
+  ;; The frame work facts that the held kinds keep from requesting a frame.
+  ;; A held clock does not move, so the work that waits for time (the caret,
+  ;; the scroll bars, a scroll interaction, the timers) requests no frame
+  ;; that would come at the same time; held frames request none for a
+  ;; change, which accumulates until their release.
+  (func (export "time_control_held_work") (param $held i32) (result i32)
+    (local $motion i32)
+    (local $work i32)
+    (local.set $motion (i32.or (i32.or (global.get $FRAME_WORK_CARET) (global.get $FRAME_WORK_SCROLLBAR))
+      (i32.or (global.get $FRAME_WORK_SCROLL_INTERACTION) (global.get $FRAME_WORK_TIMERS))))
+    (if (call $timeControlHolds (local.get $held) (global.get $TIME_KIND_ANIMATION_FRAMES) (i32.const 0))
+      (then (local.set $work (i32.or (local.get $work) (global.get $FRAME_WORK_ANIMATION_FRAME)))))
+    (if (call $timeControlHolds (local.get $held) (global.get $TIME_KIND_TIMERS) (i32.const 0))
+      (then (local.set $work (i32.or (local.get $work) (global.get $FRAME_WORK_TIMERS)))))
+    (if (call $timeControlHolds (local.get $held) (global.get $TIME_KIND_CLOCK) (i32.const 0))
+      (then (local.set $work (i32.or (local.get $work) (local.get $motion)))))
+    (if (call $timeControlHolds (local.get $held) (global.get $TIME_KIND_FRAMES) (i32.const 0))
+      (then (local.set $work (i32.or (local.get $work)
+        (i32.or (i32.or (global.get $FRAME_WORK_DIRTY) (global.get $FRAME_WORK_FOLLOW))
+          (i32.or (local.get $motion) (i32.or (global.get $FRAME_WORK_SCROLL_END) (global.get $FRAME_WORK_SNAP_CHECK))))))))
+    (local.get $work))
+
+  ;; Whether the page timers wait (src/dom/document-timers.js): at stage 0,
+  ;; whether a due timer waits instead of entering the task queue (held
+  ;; timers); at stage 1, whether the timers ask for no frame (held timers,
+  ;; or a held clock, under which no timer becomes due). `stepping` is 1
+  ;; while a step's frame runs the timers.
+  (func (export "time_control_timers_wait") (param $held i32) (param $stage i32) (param $stepping i32) (result i32)
+    (i32.or (call $timeControlHolds (local.get $held) (global.get $TIME_KIND_TIMERS) (local.get $stepping))
+      (i32.and (i32.eq (local.get $stage) (i32.const 1))
+        (call $timeControlHolds (local.get $held) (global.get $TIME_KIND_CLOCK) (local.get $stepping)))))
+
+  ;; The clock's time: while held (`clockHeld` 1), the time of the hold;
+  ;; otherwise the host time less the held intervals, never below the last
+  ;; time it gave.
+  (func (export "time_control_now") (param $clockHeld i32) (param $heldTime f64) (param $hostTime f64) (param $offset f64) (param $lastTime f64) (result f64)
+    (if (result f64) (local.get $clockHeld)
+      (then (local.get $heldTime))
+      (else (f64.max (local.get $lastTime) (f64.sub (local.get $hostTime) (local.get $offset))))))
+
+  ;; The frame count of the clock after it delivered a frame at `time`: a
+  ;; frame at a later time than the last counted one (`lastTime`) is the
+  ;; next frame of the document; frames of a held clock come at one time
+  ;; and count once.
+  (func (export "time_control_frame_count") (param $count f64) (param $lastTime f64) (param $time f64) (result f64)
+    (select (f64.add (local.get $count) (f64.const 1)) (local.get $count) (f64.gt (local.get $time) (local.get $lastTime))))
+
+  ;; The offset of a released clock: it continues from the time of its
+  ;; hold, so the held interval does not exist for the document.
+  (func (export "time_control_release_offset") (param $hostTime f64) (param $heldTime f64) (result f64)
+    (f64.sub (local.get $hostTime) (local.get $heldTime)))
+
+  ;; The held clock's time after a step of `frameInterval` milliseconds; a
+  ;; clock that runs (`clockHeld` 0) keeps its time. Answers NaN when no
+  ;; kind is held (`held` 0): a step needs a held kind.
+  (func (export "time_control_step") (param $held i32) (param $clockHeld i32) (param $heldTime f64) (param $frameInterval f64) (result f64)
+    (if (i32.eqz (local.get $held)) (then (return (f64.const nan))))
+    (if (result f64) (local.get $clockHeld)
+      (then (f64.add (local.get $heldTime) (local.get $frameInterval)))
+      (else (local.get $heldTime))))
+
+  ;; The clock's time for a step to `time`, such as a timer's due time or
+  ;; the end of an animation: a held clock (`clockHeld` 1) moves to `time`,
+  ;; or stays at `now` when `time` is not after it, so the step runs the
+  ;; work due by then; a running clock steps at `now` to a time it reached.
+  ;; Answers NaN when no kind is held (`held` 0), or when the clock runs
+  ;; and `time` is after `now`: it comes as the clock runs.
+  (func (export "time_control_step_to") (param $held i32) (param $clockHeld i32) (param $now f64) (param $time f64) (result f64)
+    (if (i32.eqz (local.get $held)) (then (return (f64.const nan))))
+    (if (local.get $clockHeld) (then (return (f64.max (local.get $now) (local.get $time)))))
+    (if (result f64) (f64.le (local.get $time) (local.get $now))
+      (then (local.get $now))
+      (else (f64.const nan))))

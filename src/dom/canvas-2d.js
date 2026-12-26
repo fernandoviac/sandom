@@ -37,7 +37,8 @@ import * as canvas2dBinary from "../wasm/canvas-2d-binary.js";
 import {
   BITMAP_FORMAT,
   BITMAP_FORMATS,
-  bytesPerPixel,
+  bitmapRenderSource,
+  blankCommandList,
   COMMAND_SIZE,
   copyBitmapTexture,
   createBitmapTexture,
@@ -55,6 +56,8 @@ import { defaultPngCodec } from "../png-codec.js";
 import { imageCanvasSource } from "./images.js";
 import { buildDisplayP3Profile } from "../output/icc-profile.js";
 import { createDefaultGpuDeviceSync, getDefaultGpu } from "../gpu-thread.js";
+import { gpuDeviceCapabilities } from "../gpu-capabilities.js";
+import { documentScripts } from "./scripts.js";
 import { layoutConstant, moduleLayoutConstants } from "../wasm/layout-table.js";
 import * as outputFormatsBinary from "../wasm/output-formats-binary.js";
 import { callOutputFormats, encodeText } from "../output/format-policy.js";
@@ -892,31 +895,6 @@ const patternSources = new FinalizationRegistry(releaseSource);
 // opaque response, an ImageBitmap of either).
 const taintingPaints = new WeakSet();
 
-// The source of a canvas whose bitmap is blank: one without a context, or
-// a WebGPU canvas without a current texture. It is transparent black.
-function blankSource(width, height) {
-  const empty = new Uint8Array(0);
-  return {
-    kind: "commands",
-    width,
-    height,
-    opaque: false,
-    format: BITMAP_FORMAT,
-    list: {
-      bytes: empty,
-      geometry: empty,
-      clips: empty,
-      masks: empty,
-      maskGeometry: empty,
-      paints: empty,
-      sources: [],
-      payloads: [],
-      fonts: [],
-    },
-    references: 0,
-  };
-}
-
 const IMAGE_SOURCE_TYPE =
   "(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)";
 
@@ -1008,11 +986,17 @@ export function resolveImageSource(member, value, use, device = null) {
     const image = imageCanvasSource(value);
     if (image.state === "broken") return BROKEN_IMAGE;
     if (image.state !== "complete") return null;
+    // A complete image whose canvas entry failed (an SVG image that did
+    // not raster) cannot be drawn: the canvas reports why.
+    if (image.failure !== undefined) {
+      throw new Error(`${member}: ${image.failure.message}`, { cause: image.failure });
+    }
     return {
       source: { kind: "image", image: image.entry, references: 0 },
       width: image.width,
       height: image.height,
-      opaque: image.entry.descriptor.alphaMode === "opaque",
+      // The drawing of an SVG image in a recorded document has no pixels.
+      opaque: image.entry.descriptor?.alphaMode === "opaque",
       originClean: !image.opaque,
       naturalDimensions: image.naturalDimensions,
     };
@@ -1023,7 +1007,7 @@ export function resolveImageSource(member, value, use, device = null) {
 }
 
 function blankImage(width, height) {
-  return { source: blankSource(width, height), width, height, opaque: false, originClean: true, naturalDimensions: true };
+  return { source: blankCommandList(width, height), width, height, opaque: false, originClean: true, naturalDimensions: true };
 }
 
 // The image of a canvas element: its 2D context's bitmap, its WebGPU
@@ -1053,7 +1037,13 @@ async function sessionDevice(document) {
   if (document?._preferredCanvasDevice) return document._preferredCanvasDevice;
   const adapter = await getDefaultGpu()?.requestAdapter();
   if (document?._preferredCanvasDevice) return document._preferredCanvasDevice;
-  if (!adapter) throw new Error("Canvas 2D toBlob: WebGPU has no adapter on this host");
+  // Without a WebGPU adapter, the runtime's shared WebGL 2 device.
+  if (!adapter) {
+    const runtime = document?._sandomSceneRendererRuntime ?? await import("../scene-renderer.js");
+    const device = await runtime.canvasGraphicsDevice();
+    if (document) document._preferredCanvasDevice ??= device;
+    return document?._preferredCanvasDevice ?? device;
+  }
   const device = await adapter.requestDevice();
   if (document?._preferredCanvasDevice) {
     device.destroy();
@@ -1131,6 +1121,11 @@ export class CanvasRenderingContext2D {
   #fontIndices = new Map();
   #bitmap = null;
   #clearBitmap = true;
+  // Whether the command list holds every draw since the bitmap was blank:
+  // false once a flush discards drawn commands (#keepsCommands).
+  #listFromBlank = true;
+  // The command bytes that the last flush of a kept list drew.
+  #keptLength = -1;
   #dirty = false;
   #snapshot = null;
   #shutdown = false;
@@ -1198,6 +1193,7 @@ export class CanvasRenderingContext2D {
         return bitmapDevice();
       },
       captureForRender: (targetDevice) => this.#captureForRender(targetDevice),
+      recordCommands: () => this.#recordCommands(),
     });
     this.#updateResource(true);
   }
@@ -1228,7 +1224,33 @@ export class CanvasRenderingContext2D {
 
   isContextLost() {
     void this.#core;
-    return false;
+    return this.#contextLost;
+  }
+
+  // HTML's context loss of a 2D context (the WebGL 2 context of the
+  // bitmap's device): the bitmap is gone and the canvas fires contextlost;
+  // unless the page cancels it, the restoration resets the context and
+  // the canvas fires contextrestored.
+  #contextLost = false;
+  #followContextLoss(device) {
+    if (typeof device.whenUsable !== "function") return;
+    device.lost.then((information) => {
+      if (information.reason === "destroyed" || this.#shutdown || this.#bitmap?.device !== device) return;
+      this.#contextLost = true;
+      this.#bitmap = null;
+      this.#snapshot = null;
+      const scripts = documentScripts(this.#canvas.ownerDocument);
+      scripts.queueTask(() => {
+        const event = scripts.fire(this.#canvas, "contextlost", { cancelable: true });
+        if (event.defaultPrevented) return;
+        device.whenUsable().then(() => scripts.queueTask(() => {
+          if (this.#shutdown) return;
+          this.reset();
+          this.#contextLost = false;
+          scripts.fire(this.#canvas, "contextrestored");
+        }), () => {});
+      });
+    });
   }
 
   // -------------------------------------------------------------- state
@@ -1248,6 +1270,7 @@ export class CanvasRenderingContext2D {
     this.#paints.clear();
     this.#filters.clear();
     this.#clearBitmap = true;
+    this.#listFromBlank = true;
     this.#recorded();
   }
 
@@ -1727,6 +1750,7 @@ export class CanvasRenderingContext2D {
     requireArguments("fillRect", 4, arguments.length);
     this.#stagePaint(STYLE_FILL);
     this.#stageFilter(STYLE_FILL);
+    this.#dropCoveredCommands(Number(x), Number(y), Number(width), Number(height), 1);
     this.#record(this.#core.fill_rect(Number(x), Number(y), Number(width), Number(height)));
   }
 
@@ -1739,7 +1763,19 @@ export class CanvasRenderingContext2D {
 
   clearRect(x, y, width, height) {
     requireArguments("clearRect", 4, arguments.length);
+    this.#dropCoveredCommands(Number(x), Number(y), Number(width), Number(height), 0);
     this.#record(this.#core.clear_rect(Number(x), Number(y), Number(width), Number(height)));
+  }
+
+  // A kept command list (#keepsCommands) drops the commands that a clear
+  // (`fill` 0) or an opaque fill (`fill` 1) of the whole bitmap hides, so
+  // its length follows what shows (canvas-2d.md, "Recorded command
+  // lists"). The list then starts from the blank bitmap again.
+  #dropCoveredCommands(x, y, width, height, fill) {
+    if (!this.#keepsCommands() || this.#core.command_count() === 0) return;
+    if (this.#core.covers_bitmap(x, y, width, height, this.#canvas.width, this.#canvas.height, fill) !== 1) return;
+    this.#discardCommands();
+    this.#clearBitmap = true;
   }
 
   // -------------------------------------------------------- pixel data
@@ -1791,10 +1827,9 @@ export class CanvasRenderingContext2D {
       regionView.getUint32(IMAGE_DATA_REGION_WIDTH, true), true, regionView.getUint32(IMAGE_DATA_REGION_HEIGHT, true));
     const imageData = new ImageData(IMAGE_DATA_CONSTRUCTION, shape.width, shape.height,
       allocateImageData(shape, pixelFormat), settings.colorSpace ?? this.#settings.colorSpace, pixelFormat);
-    if (intersects === 0) return imageData;
-    const document = this.#canvas.ownerDocument;
-    const device = this.#bitmap?.device ?? document?._preferredCanvasDevice ?? createDefaultGpuDeviceSync();
-    if (document) document._preferredCanvasDevice ??= device;
+    // A lost context has no bitmap: its pixels read as transparent black.
+    if (intersects === 0 || this.#contextLost) return imageData;
+    const device = this.#readDevice(`${INTERFACE}.getImageData`);
     this.#flush(device);
     let result;
     readCanvasImageData(device, this.#bitmap.texture, region, this.#settings.colorSpace, !this.#settings.alpha, imageData, {
@@ -2450,6 +2485,7 @@ export class CanvasRenderingContext2D {
   }
 
   #discardCommands() {
+    this.#keptLength = -1;
     this.#core.commands_clear();
     for (const source of this.#sources) releaseSource(source);
     this.#sources = [];
@@ -2494,13 +2530,14 @@ export class CanvasRenderingContext2D {
   }
 
   // A source for drawImage() and exports. Existing bitmaps flush and copy
-  // synchronously; a canvas without a bitmap supplies its command list.
+  // synchronously; a canvas without a bitmap, or one that keeps its whole
+  // command list, supplies its command list.
   #snapshotForCopy() {
     if (this.#snapshot !== null) return this.#snapshot;
     const width = this.#canvas.width;
     const height = this.#canvas.height;
     let snapshot;
-    if (this.#bitmap !== null) {
+    if (this.#bitmap !== null && !this.#keepsCommands()) {
       const { device } = this.#bitmap;
       this.#flush(device);
       const bitmap = this.#bitmap;
@@ -2542,9 +2579,66 @@ export class CanvasRenderingContext2D {
     return snapshot;
   }
 
+  // Whether this canvas keeps its whole command list through flushes: its
+  // document records command lists (canvas-2d.md, "Recorded command
+  // lists"), and the list holds every draw since the bitmap was blank.
+  #keepsCommands() {
+    return this.#listFromBlank && (this.#canvas.ownerDocument?._rasterPlanRecorders?.size ?? 0) > 0;
+  }
+
+  // The canvas's drawing as a command list for a recorder: the snapshot
+  // that drawImage() takes of it, or null for a canvas that draws nothing
+  // (a side of 0, a lost context, or after shutdown). A canvas that drew
+  // before its document recorded holds no list of that drawing: its list
+  // starts again from its pixels, read back as an 8-bit ImageData and put
+  // at 0, 0 (canvas-2d.md, "Recorded command lists"). The bitmap keeps its
+  // pixels until the next draw redraws the list.
+  #recordCommands() {
+    if (this.#shutdown || this.#contextLost || this.#canvas.width === 0 || this.#canvas.height === 0) return null;
+    if (!this.#listFromBlank) {
+      const pixels = this.getImageData(0, 0, this.#canvas.width, this.#canvas.height);
+      this.#discardCommands();
+      this.#dropSnapshot();
+      this.#listFromBlank = true;
+      this.putImageData(pixels, 0, 0);
+      this.#keptLength = this.#commandList().bytes.length;
+    }
+    return this.#snapshotForCopy();
+  }
+
+  // The device of a synchronous pixel read (`member`): the bitmap's, the
+  // document's preferred device, or a new device of the host's GPU, which
+  // becomes the document's. A host without a GPU fails the read
+  // (canvas-2d.md, "Synchronous pixel reads").
+  #readDevice(member) {
+    const document = this.#canvas.ownerDocument;
+    let device = this.#bitmap?.device ?? document?._preferredCanvasDevice ?? null;
+    if (device === null) {
+      try {
+        device = createDefaultGpuDeviceSync();
+      } catch (error) {
+        if (error?.name !== "NotSupportedError") throw error;
+        throw new DOMException(`${member}: ${this.#canvasName()} reads its pixels from a GPU bitmap, and this host ` +
+          `gives no GPU device (${error.message}). Run the page on a host with a GPU adapter, or do not read the ` +
+          "canvas's pixels.", "NotSupportedError");
+      }
+    }
+    if (document) document._preferredCanvasDevice ??= device;
+    return device;
+  }
+
+  // The canvas in an error message: its id, else its resource identifier.
+  #canvasName() {
+    const id = this.#canvas.id;
+    return typeof id === "string" && id !== "" ? `canvas #${id}` : `canvas ${this.paintSource.sourceIdentifier}`;
+  }
+
   // A bitmap keeps its device. Consumers on another device read its source
-  // through the GPU-thread transfer boundary.
+  // through the GPU-thread transfer boundary. A canvas that keeps its
+  // command list draws the whole list into the blank bitmap and keeps it.
   #flush(device) {
+    // A lost context draws nothing until its restoration resets it.
+    if (this.#contextLost) return;
     const width = this.#canvas.width;
     const height = this.#canvas.height;
     device = this.#bitmap?.device ?? device;
@@ -2552,9 +2646,9 @@ export class CanvasRenderingContext2D {
       this.#retireBitmap();
     }
     if (this.#bitmap === null) {
-      const limit = device.limits.maxTextureDimension2D;
+      const limit = gpuDeviceCapabilities(device).maxTextureSize;
       if (width > limit || height > limit) {
-        throw new RangeError(`Canvas 2D bitmap ${width}x${height} exceeds maxTextureDimension2D ${limit}`);
+        throw new RangeError(`Canvas 2D bitmap ${width}x${height} exceeds the maximum texture size ${limit} of its device`);
       }
       this.#bitmap = {
         device,
@@ -2563,10 +2657,10 @@ export class CanvasRenderingContext2D {
         texture: createBitmapTexture(device, width, height, this.#format),
       };
       this.#clearBitmap = true;
+      this.#followContextLoss(device);
     }
     this.#dirty = false;
     const list = this.#commandList();
-    if (list.bytes.length === 0 && !this.#clearBitmap) return;
     const target = {
       texture: this.#bitmap.texture,
       width,
@@ -2574,59 +2668,39 @@ export class CanvasRenderingContext2D {
       opaque: !this.#settings.alpha,
       colorSpace: this.#settings.colorSpace,
     };
-    const clear = this.#clearBitmap;
+    if (this.#keepsCommands()) {
+      if (list.bytes.length === this.#keptLength && !this.#clearBitmap) return;
+      this.#clearBitmap = false;
+      this.#keptLength = list.bytes.length;
+      rasterizeCommands(device, target, list, true);
+      return;
+    }
+    // The recorder detached: the bitmap holds the kept list up to
+    // #keptLength. Draw the whole list from blank once, then drop it.
+    const endsKeptList = this.#keptLength >= 0;
+    if (list.bytes.length === 0 && !this.#clearBitmap && !endsKeptList) return;
+    const clear = this.#clearBitmap || endsKeptList;
     this.#clearBitmap = false;
     rasterizeCommands(device, target, list, clear);
+    if (list.bytes.length !== 0) this.#listFromBlank = false;
     this.#discardCommands();
   }
 
   #captureForRender(targetDevice) {
     const width = this.#canvas.width;
     const height = this.#canvas.height;
-    const absent = this.#shutdown || width === 0 || height === 0;
+    const absent = this.#shutdown || this.#contextLost || width === 0 || height === 0;
     let source = null;
     if (!absent) {
-      if (targetDevice === null) {
-        throw new Error(
-          "Canvas 2D paints only through the WebGPU renderer: the WebGL 2 renderer cannot sample the bitmap texture without a readback",
-        );
-      }
       this.#flush(targetDevice);
-      source = Object.freeze({
-        kind: "gpu-texture",
-        width,
-        height,
+      source = bitmapRenderSource({
         device: this.#bitmap.device,
         texture: this.#bitmap.texture,
+        width,
+        height,
         format: this.#format,
-        descriptor: Object.freeze({
-          width,
-          height,
-          rowStride: width * bytesPerPixel(this.#format),
-          channelLayout: "rgba",
-          // A float16 bitmap holds half floats, also outside [0, 1].
-          sampleType: this.#settings.colorType === "float16" ? "float16" : "uint8",
-          bitsPerSample: this.#settings.colorType === "float16" ? 16 : 8,
-          colorEncoding: Object.freeze({
-            // The bitmap holds encoded components of the canvas's color
-            // space; paint converts them into its working space.
-            primaries: this.#settings.colorSpace,
-            transferFunction: "srgb",
-            whitePoint: "D65",
-            referenceWhiteLuminance: 203,
-          }),
-          alphaMode: "premultiplied",
-          canvasToneMapping: "standard",
-          metadata: Object.freeze({}),
-        }),
-        toneMapping: "standard",
-        // An opaque canvas is an opaque layer in Chrome: drawn to whole
-        // pixels, its quad is composited without blending, so the stored
-        // texel, alpha included, replaces the backdrop (measured on the
-        // pinned Chrome 2026-10-12: stored [15, 60, 100, 128] over a white
-        // page screenshots as [30, 120, 199, 128]). src/rasterize.js,
-        // IMAGE_VARIANT_CONTENTS_OPAQUE.
-        contentsOpaque: !this.#settings.alpha,
+        colorSpace: this.#settings.colorSpace,
+        opaque: !this.#settings.alpha,
       });
     }
     const revision = this.paintSource.revision;
@@ -2676,6 +2750,7 @@ export class CanvasRenderingContext2D {
     this.#filters.clear();
     this.#retireBitmap();
     this.#clearBitmap = true;
+    this.#listFromBlank = true;
     this.#dirty = false;
     this.#updateResource(true);
     if (request.sizeChanged) this.#canvas._notifyCanvasSize();
@@ -2698,6 +2773,7 @@ export class CanvasRenderingContext2D {
     this.#dropSnapshot();
     this.#retireBitmap();
     this.#clearBitmap = true;
+    this.#listFromBlank = true;
     this.#dirty = false;
     this.#updateResource(true);
     this.#canvas._notifyCanvasPaint();
@@ -2708,7 +2784,7 @@ export class CanvasRenderingContext2D {
   // a canvas without a bitmap takes its bitmap on that device first, so
   // that later copies there draw only the commands after this one.
   #image(device = null) {
-    if (device !== null && this.#bitmap === null && !this.#shutdown) {
+    if (device !== null && this.#bitmap === null && !this.#shutdown && !this.#keepsCommands()) {
       this.#dropSnapshot();
       this.#flush(device);
     }
@@ -2783,9 +2859,7 @@ export class CanvasRenderingContext2D {
     if (checked === EXPORT_EMPTY) return "data:,";
     const width = this.#canvas.width;
     const height = this.#canvas.height;
-    const document = this.#canvas.ownerDocument;
-    const device = this.#bitmap?.device ?? document?._preferredCanvasDevice ?? createDefaultGpuDeviceSync();
-    if (document) document._preferredCanvasDevice ??= device;
+    const device = this.#readDevice("HTMLCanvasElement.toDataURL");
     this.#flush(device);
     let bytes;
     encodeTexture(device, this.#bitmap.texture, width, height, !this.#settings.alpha, this.#settings.colorSpace, encoding, {

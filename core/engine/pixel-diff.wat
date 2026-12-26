@@ -26,9 +26,9 @@
   (import "math" "sin" (func $sin (param f64) (result f64)))
   (memory (export "memory") 1)
 
-  (global $INPUT i32 (i32.const 4096))
+  (global $INPUT i32 (i32.const 4096)) (; host ;)
   (global $scratch (mut i32) (i32.const 4096))
-  (global $TEXT i32 (i32.const 1024))
+  (global $TEXT i32 (i32.const 1024)) (; host ;)
   (global $textLength (mut i32) (i32.const 0))
 
   (global $identical (mut f64) (f64.const 0))

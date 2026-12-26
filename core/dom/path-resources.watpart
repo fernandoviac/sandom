@@ -36,14 +36,17 @@
   ;; and its bounds are those of its centerline. A stroke is supplied once
   ;; its metric entry gave the four f64 bounds of its outline at 104, its
   ;; geometry box ($renderer_engine_svgPathStrokeBox); the other kinds are
-  ;; supplied when they are made.
+  ;; supplied when they are made. u32 @136 is 1 for a stroke whose outline
+  ;; Skia does not resolve into its fill, as its metric entry found
+  ;; ($svgPathCompleteMetric): its draws take device coverage rasters
+  ;; wherever a raster can hold them ($svgPathDeviceIndex).
   ;;
   ;; Entries are released (path-collection.watpart): u32 @92 is the
   ;; collection epoch that last found the entry in use, u32 @96 its state
   ;; (SVG_PATH_ENTRY_PINNED, SVG_PATH_ENTRY_FREE), and u32 @100 the
   ;; generation of its index, which changes when a released index names a
   ;; new entry. A freed index waits on $svgPathFreeList for its next entry.
-  (global $SVG_PATH_ENTRY_SIZE i32 (i32.const 136))
+  (global $SVG_PATH_ENTRY_SIZE i32 (i32.const 144))
   (global $SVG_PATH_ENTRY_PINNED i32 (i32.const 1))
   (global $SVG_PATH_ENTRY_FREE i32 (i32.const 2))
   (global $svgPathFreeList (mut i32) (i32.const 0))
@@ -140,8 +143,8 @@
   (func $svgPathEntryFor (param $path i32) (param $length i32) (param $request i32) (param $stroke i32) (result i32)
     (local $fillRule i32) (local $width f32) (local $cap i32) (local $join i32) (local $miterLimit f32)
     (local $dashes i32) (local $dashCount i32) (local $dashPhase f32) (local $index i32) (local $entry i32)
-    (local $grown i32) (local $dash i32) (local $copy i32) (local $slot i32) (local $mark i32)
-    (local $reused i32) (local $generation i32)
+    (local $grown i32) (local $dash i32) (local $slot i32) (local $mark i32)
+    (local $reused i32)
     ;; Path data with an error registers its valid prefix, so a drawing,
     ;; its bounds and its hit test all follow SVG 2 error handling.
     (local.set $length (call $svgPathValidLength (local.get $path) (local.get $length)))
@@ -213,8 +216,27 @@
         (local.set $index (global.get $svgPathEntryCount))
         (global.set $svgPathEntryCount (i32.add (local.get $index) (i32.const 1)))
         (memory.fill (call $svgPathEntry (local.get $index)) (i32.const 0) (global.get $SVG_PATH_ENTRY_SIZE))))
+    ;; An entry that cannot be measured gives its index back.
+    (if (i32.eqz (call $svgPathEntryWrite (local.get $index) (local.get $path) (local.get $length) (local.get $fillRule)
+          (local.get $stroke) (local.get $width) (local.get $cap) (local.get $join) (local.get $miterLimit)
+          (local.get $dashes) (local.get $dashCount) (local.get $dashPhase))) (then
+      (call $svgPathFreeListPush (local.get $index))
+      (return (i32.const -1))))
+    (call $svgPathIndexAdd (local.get $index))
+    (local.get $index))
+
+  ;; Writes entry $index: a copy of the $length bytes of valid path data at
+  ;; $path, the fill rule, the stroke kind and the stroke, with the f32
+  ;; dashes at $dashes, which the entry owns. A released index keeps its
+  ;; generation word; the rest starts empty. Every entry measures its
+  ;; bounds here ($svgPathMeasure). Returns 1; 0 with the error, the path
+  ;; and the dashes freed and the entry free, for a path that cannot be
+  ;; measured.
+  (func $svgPathEntryWrite (param $index i32) (param $path i32) (param $length i32) (param $fillRule i32)
+    (param $stroke i32) (param $width f32) (param $cap i32) (param $join i32) (param $miterLimit f32)
+    (param $dashes i32) (param $dashCount i32) (param $dashPhase f32) (result i32)
+    (local $entry i32) (local $copy i32) (local $generation i32)
     (local.set $entry (call $svgPathEntry (local.get $index)))
-    ;; A released index keeps its generation word; the rest starts empty.
     (local.set $generation (i32.load offset=100 (local.get $entry)))
     (memory.fill (local.get $entry) (i32.const 0) (global.get $SVG_PATH_ENTRY_SIZE))
     (i32.store offset=100 (local.get $entry) (local.get $generation))
@@ -232,18 +254,14 @@
     (i32.store offset=32 (local.get $entry) (local.get $dashes))
     (i32.store offset=36 (local.get $entry) (local.get $dashCount))
     (f32.store offset=40 (local.get $entry) (local.get $dashPhase))
-    ;; Every entry measures its bounds here ($svgPathMeasure). An entry
-    ;; that cannot be measured gives its index back.
     (if (i32.eqz (call $svgPathMeasure (local.get $entry))) (then
       (call $free (local.get $copy))
       (call $free (local.get $dashes))
       (i32.store (local.get $entry) (i32.const 0))
       (i32.store offset=32 (local.get $entry) (i32.const 0))
       (i32.store offset=96 (local.get $entry) (global.get $SVG_PATH_ENTRY_FREE))
-      (call $svgPathFreeListPush (local.get $index))
-      (return (i32.const -1))))
-    (call $svgPathIndexAdd (local.get $index))
-    (local.get $index))
+      (return (i32.const 0))))
+    (i32.const 1))
 
   ;; Puts released index $index on the free list.
   (func $svgPathFreeListPush (param $index i32)

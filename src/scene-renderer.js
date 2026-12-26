@@ -6,6 +6,8 @@
 
 const engineWriteClaims = new WeakMap();
 
+import { gpuDeviceCapabilities } from "./gpu-capabilities.js";
+import { isWebgl2Device } from "./webgl2-device.js";
 import { hostNow } from "./host-clock.js";
 import { loadEngine } from "./wasm/loader.js";
 import { createImageResourceBinding } from "./image-resource-binding.js";
@@ -17,13 +19,14 @@ import {
 const domMeasurementKey = Symbol.for("sandom.domCore.measurement");
 import {
   createRenderContext,
+  sharedWebgl2Device,
   releaseSharedWebgl2State,
   releaseSharedWebgpuStates,
   render,
 } from "./rasterize.js";
 import { rasterPlanFailure, releaseRasterPlan } from "./raster-plan.js";
 import { createAnimationController } from "./animations.js";
-import { createAtlasRuntime, emptyGlyphPhaseMilliseconds, initializeAtlasRuntime as initializeDefaultAtlasRuntime } from "./atlas.js";
+import { createAtlasRuntime, defaultAtlasRuntime, emptyGlyphPhaseMilliseconds, initializeAtlasRuntime as initializeDefaultAtlasRuntime } from "./atlas.js";
 import { GlyphResourceManager } from "./glyph-resource-manager.js";
 import { createColorGlyphCache } from "./color-glyph-cache.js";
 export {
@@ -328,6 +331,20 @@ function canvasSourcesHold(recorded, imageSources) {
   return true;
 }
 
+// A GPUDevice, or a WebGL 2 device (src/webgl2-device.js).
+function isGraphicsDevice(device) {
+  return isWebgl2Device(device) ||
+    (typeof device?.createBuffer === "function" && typeof device?.queue?.submit === "function");
+}
+
+// The state owner of the render contexts on a host's `device`
+// (src/rasterize.js): a GPUDevice is the owner's WebGPU device, and a WebGL 2
+// device the owner's WebGL 2 device.
+function deviceStateOwner(device) {
+  if (isWebgl2Device(device)) return { webgl2Device: Promise.resolve(device), hostWebgl2Device: device };
+  return { webgpuDevice: device };
+}
+
 export async function createSceneRendererRuntime({
   harfbuzzBytes = null,
   msdfgenBytes = null,
@@ -384,44 +401,44 @@ export async function createSceneRendererRuntime({
     fontWeightInCssUnits,
   } = fontRegistry;
   const { decodeImage, imageMimeType } = codecRuntime;
-  if (
-    graphicsDevice !== null &&
-    (typeof graphicsDevice?.createBuffer !== "function" ||
-      typeof graphicsDevice?.queue?.submit !== "function")
-  ) {
-    throw new TypeError("graphicsDevice must be a GPUDevice");
+  if (graphicsDevice !== null && !isGraphicsDevice(graphicsDevice)) {
+    throw new TypeError("graphicsDevice must be a GPUDevice or a WebGL 2 device (src/webgl2-device.js)");
   }
-  const graphicsStateOwner = graphicsDevice === null
-    ? {}
-    : { webgpuDevice: graphicsDevice };
+  const graphicsStateOwner = graphicsDevice === null ? {} : deviceStateOwner(graphicsDevice);
   // Adopts a host's GPU device for every surface, presenter and canvas of
   // this runtime: one device for the realm, which the host owns. Only
   // before the runtime's first render context: its pipelines, atlases and
   // textures belong to the device that context started on.
   function useGraphicsDevice(device) {
-    if (typeof device?.createBuffer !== "function" || typeof device?.queue?.submit !== "function") {
-      throw new TypeError(`useGraphicsDevice takes a GPUDevice; it received ${device}`);
+    if (!isGraphicsDevice(device)) {
+      throw new TypeError(`useGraphicsDevice takes a GPUDevice or a WebGL 2 device; it received ${device}`);
     }
-    if (graphicsStateOwner.webgpuDevice === device) return;
-    if (graphicsStateOwner.webgpuDevice !== undefined || graphicsStateOwner.webgpu?.size || graphicsStateOwner.webgl2) {
+    if (hostGraphicsDevice() === device) return;
+    if (hasGraphicsDevice()) {
       throw new Error(
         "useGraphicsDevice: this Sandom runtime already renders on " +
-          (graphicsStateOwner.webgpuDevice !== undefined ? "another host device" : "a device it requested at its first frame") +
+          (hostGraphicsDevice() !== null ? "another host device" : "a device it requested at its first frame") +
           "; call useGraphicsDevice once, before the first surface renders",
       );
     }
     graphicsDevice = device;
-    graphicsStateOwner.webgpuDevice = device;
+    Object.assign(graphicsStateOwner, deviceStateOwner(device));
   }
   // True once the runtime has its device: a host's (useGraphicsDevice) or the
   // one its first render context requested.
   function hasGraphicsDevice() {
     return graphicsStateOwner.webgpuDevice !== undefined || Boolean(graphicsStateOwner.webgpu?.size) ||
-      Boolean(graphicsStateOwner.webgl2);
+      graphicsStateOwner.webgl2Device !== undefined;
   }
   // The device the host gave the runtime (useGraphicsDevice), or null.
   function hostGraphicsDevice() {
-    return graphicsStateOwner.webgpuDevice ?? null;
+    return graphicsStateOwner.webgpuDevice ?? graphicsStateOwner.hostWebgl2Device ?? null;
+  }
+  // The device of a Canvas 2D of this runtime that no render surface gave a
+  // device to, on a host without a WebGPU adapter: the host's device, or the
+  // runtime's shared WebGL 2 device.
+  async function canvasGraphicsDevice() {
+    return hostGraphicsDevice() ?? await sharedWebgl2Device(graphicsStateOwner);
   }
   // Engine layout-buffer occupancy. Persistent renderers created through
   // this runtime share ONE engine; a renderer's incremental node diff is
@@ -456,7 +473,7 @@ export async function createSceneRendererRuntime({
       releaseRasterPlan(retained.rasterPlan);
     }
     if (retained.textResources.glyphLease !== preservedTextResources?.glyphLease) {
-      retained.textResources.glyphLease.release();
+      retained.textResources.glyphLease?.release();
     }
     releaseBoxSnapshot(retained.boxes);
     releaseAuthoredSceneInput(retained.nodes, preservedNodes);
@@ -577,24 +594,32 @@ export async function createSceneRendererRuntime({
   // White render background, shared by sandom render AND the Chrome SVG raster, so
   // the two pixel buffers compare against the same backdrop.
   const RENDER_BG = { r: 1, g: 1, b: 1, a: 1 };
-  // A WebGPU frame generates its glyph atlases on its own device, which
-  // its raster reads them from. WebGL2 has no compute shaders: its frames
-  // and frames without a render context generate them on the CPU.
+  // A frame with a GPU device names it and its capability bits: renderer-
+  // core generates glyph atlases on the device when it has compute, and on
+  // the processor otherwise. Frames without a device generate on the
+  // processor.
   const cpuGlyphGenerationBackend = Object.freeze({ kind: "cpu" });
-  const webGpuGlyphGenerationBackends = new WeakMap();
+  const gpuGlyphGenerationBackends = new WeakMap();
   function glyphGenerationBackend(renderContext) {
-    if (renderContext?.kind !== "webgpu") return cpuGlyphGenerationBackend;
-    let backend = webGpuGlyphGenerationBackends.get(renderContext.device);
+    if (!renderContext?.device) return cpuGlyphGenerationBackend;
+    let backend = gpuGlyphGenerationBackends.get(renderContext.device);
     if (!backend) {
-      backend = Object.freeze({ kind: "webgpu", device: renderContext.device });
-      webGpuGlyphGenerationBackends.set(renderContext.device, backend);
+      backend = Object.freeze({
+        kind: "gpu", device: renderContext.device,
+        capabilities: gpuDeviceCapabilities(renderContext.device).capabilities,
+      });
+      gpuGlyphGenerationBackends.set(renderContext.device, backend);
     }
     return backend;
   }
 
   // The font registry supplies complete font bytes. A host resolver can read
   // installed fonts synchronously before Sandom enters synchronous layout.
-  const fontBytesByPointer = new Map();
+  // A copy of a registered file, by its engine pointer, holds the font index
+  // it was read for and that slot's generation (font_slot_generation): the
+  // engine frees a file with the last instance on it, so the copy stands
+  // while that slot keeps its generation.
+  const fontBytesByPointer = new Map(); // pointer -> { bytes, fontIndex, generation }
   // Tokens retain host identity values. Native records own their visibility,
   // ordering, default coordinates and release transitions.
   const fontIdentityTokens = new Map([[null, 0], [undefined, 0]]);
@@ -609,11 +634,27 @@ export async function createSceneRendererRuntime({
     return token;
   }
 
-  function fontIdentityForDocument(fontIndex, document) {
-    core.status("font_registration_read", fontRegistry.fontCatalogHandle, fontIndex, document);
+  // The family name of each registry fallback family key ("fallback:Noto
+  // Sans Arabic" -> "Noto Sans Arabic"), which the registry does not hold.
+  const fallbackFamilyNames = new Map();
+
+  // The registration of engine instance `fontIndex` in `document`:
+  // `family` is the registry's family key, `familyName` the name of the
+  // family that the key resolved to (the font-family of an @font-face rule,
+  // the family of a system font resolver, the bundled family of a generic
+  // family, the family of a fallback face), and `faceIdentity` the face's
+  // file. `families`: the family keys of the font-family value of the text
+  // that drew with the instance, in authored order; families that share
+  // the file name the one the text resolved (font_registration_read).
+  function fontIdentityForDocument(fontIndex, document, families = []) {
+    const tokens = Uint32Array.from(families, fontIdentityToken);
+    core.status("font_registration_read", fontRegistry.fontCatalogHandle, fontIndex, document,
+      ...(tokens.length === 0 ? [0, 0] : core.byteInput(new Uint8Array(tokens.buffer))));
     const record = core.output("font_registration_read");
+    const family = fontIdentityValues[record.getUint32(FONT_REGISTRATION.FAMILY, true)];
     return Object.freeze({
-      family: fontIdentityValues[record.getUint32(FONT_REGISTRATION.FAMILY, true)],
+      family,
+      familyName: fallbackFamilyNames.get(family) ?? fontRegistry.familyName(family),
       faceIdentity: fontIdentityValues[record.getUint32(FONT_REGISTRATION.IDENTITY, true)],
       faceIndex: record.getUint32(FONT_REGISTRATION.FACE_INDEX, true),
       style: ["normal", "italic"][record.getUint32(FONT_REGISTRATION.ITALIC, true)],
@@ -685,12 +726,11 @@ export async function createSceneRendererRuntime({
   function registeredFontBytes(fontIndex) {
     const entry = FONT_TABLE_BASE + fontIndex * FONT_TABLE_ENTRY_SIZE;
     const pointer = view.getUint32(entry + FONT_TABLE_OFFSET_BYTES, true);
-    let bytes = fontBytesByPointer.get(pointer);
-    if (!bytes) {
-      bytes = new Uint8Array(engine.memory.buffer, pointer,
-        view.getUint32(entry + FONT_TABLE_OFFSET_LENGTH, true)).slice();
-      fontBytesByPointer.set(pointer, bytes);
-    }
+    const cached = fontBytesByPointer.get(pointer);
+    if (cached !== undefined && engine.exports.font_slot_generation(cached.fontIndex) === cached.generation) return cached.bytes;
+    const bytes = new Uint8Array(engine.memory.buffer, pointer,
+      view.getUint32(entry + FONT_TABLE_OFFSET_LENGTH, true)).slice();
+    fontBytesByPointer.set(pointer, { bytes, fontIndex, generation: engine.exports.font_slot_generation(fontIndex) });
     return bytes;
   }
 
@@ -798,7 +838,9 @@ export async function createSceneRendererRuntime({
   // DOM records carry native font indices. Direct authored scenes resolve
   // each distinct face once within this scene, with separate dimensions.
   function resolveFontIndices(nodes) {
-    if (nodes._corePublication) return nodes;
+    // A node with a native row takes no request (font-requests.watpart,
+    // mode 0): a scene of such nodes alone has none to plan.
+    if (nodes._corePublication || nodes.every((node) => node?._coreBox !== undefined)) return nodes;
     const plan = createFontRequestPlan(core, nodes, 0);
     try {
       if (plan.requests.length === 0) return nodes;
@@ -958,13 +1000,17 @@ export async function createSceneRendererRuntime({
   // style of the request. A failed load answers FONT_STACK_UNLOADED, and
   // shaping skips the face, as Chrome skips a face that fails to load; the
   // font resource of the rule keeps the failure (resourceDiagnostics).
+  // The engine of a shared runtime keeps the requests of a document whose
+  // frame failed before it answered them; the registry removed that
+  // document's faces since. Such a request answers FONT_STACK_UNLOADED, and
+  // no text of a later document names the face.
   function answerRangeFaces(count) {
     const requests = Array.from({ length: count }, (_, index) => ({
       face: engine.exports.font_range_request_face(index),
       style: engine.exports.font_range_request_style(index),
     }));
     return Promise.all(requests.map(({ face }) =>
-      fontRegistry.loadDeclaredFace(face).then(() => true, () => false)
+      fontRegistry.faceRemoved(face) ? false : fontRegistry.loadDeclaredFace(face).then(() => true, () => false)
     )).then((loaded) => {
       for (const [index, { face, style }] of requests.entries()) {
         core.status("font_range_settle", face, style, loaded[index] ? 1 : 0);
@@ -972,9 +1018,27 @@ export async function createSceneRendererRuntime({
     });
   }
 
+  // A synchronous layout (a geometry read) cannot wait for a face: it lays
+  // the text out with the faces that are loaded, and the unloaded
+  // unicode-range faces that it requested start to load, as a browser's
+  // forced layout starts them (CSS Font Loading 3, 2.2: the user agent
+  // loads a face that it needs to draw text). The requests leave the
+  // engine (font_range_requests_clear): the next layout that needs a face
+  // requests it again, and a frame answers it (answerRangeFaces). A failed
+  // load stays with the face's font resource.
+  function startRangeFaceLoads() {
+    const count = engine.exports.font_range_request_count();
+    for (let index = 0; index < count; index++) {
+      const face = engine.exports.font_range_request_face(index);
+      if (!fontRegistry.faceRemoved(face)) fontRegistry.loadDeclaredFace(face).catch(() => {});
+    }
+    engine.exports.font_range_requests_clear();
+  }
+
   function registerFallbackFaces(requests, faces) {
     for (const [index, { family, style, weight }] of requests.entries()) {
       const face = faces[index];
+      fallbackFamilyNames.set(`fallback:${face.family}`, face.family);
       const fontIndex = registerFontBytes(`fallback:${face.family}`, weight, 100, {
         bytes: face.bytes, faceIndex: face.faceIndex,
         faceIdentity: face.finalURL, finalURL: face.finalURL,
@@ -1039,7 +1103,9 @@ export async function createSceneRendererRuntime({
   // The rasters that submitted their frame and wait for its pixels.
   let svgRastersAwaitingPixels = 0;
   let svgRasterChain = Promise.resolve();
-  function rasterizeSvgImage(svgImage, locator, density, viewport, svgImageTimings = null) {
+  // With a recorder, the turn makes the drawing frame of the image
+  // document instead of its pixels (svgImageDrawing).
+  function rasterizeSvgImage(svgImage, locator, density, viewport, svgImageTimings = null, recorder = null) {
     let endTurn;
     const turnEnded = new Promise((resolve) => {
       endTurn = resolve;
@@ -1059,6 +1125,7 @@ export async function createSceneRendererRuntime({
         svgImageTimings,
         svgRastersAwaitingPixels,
         submitted,
+        recorder,
       )
     );
     // A failed raster also ends its turn: it must not fail the images
@@ -1091,7 +1158,11 @@ export async function createSceneRendererRuntime({
   // has the viewport times `density`.
   // overlappedRasterCount: the rasters that waited for their pixels when
   // this raster started. submitted: called when this raster's frame goes
-  // to the GPU (rasterizeSvgImage).
+  // to the GPU (rasterizeSvgImage). recorder: null for pixels, or the
+  // onRasterPlan of a render surface: the render then plans the image
+  // document on a plan-only context and gives the recorder its drawing
+  // frame, and the result holds the recorder's drawing (`drawing`) and
+  // the bitmap size (`width`, `height`) instead of pixels.
   async function rasterizeSvgImageNow(
     svgImage,
     locator,
@@ -1100,6 +1171,7 @@ export async function createSceneRendererRuntime({
     svgImageTimings,
     overlappedRasterCount,
     submitted,
+    recorder = null,
   ) {
     const startedAt = hostNow();
     let stageStartedAt = startedAt;
@@ -1162,44 +1234,59 @@ export async function createSceneRendererRuntime({
       throw new Error(`Invalid SVG image viewport at ${locator}: ${width}x${height}`);
     }
     const generationBefore = runtime.sharedSvgPathAtlas.generationCount;
-    const scene = {
-      width,
-      height,
-      ...await decorate(serializeToScene(root, {
-        viewportWidth: width,
-        viewportHeight: height,
-      }), runtime),
-    };
-    now = hostNow();
-    stages.decorationMilliseconds = now - stageStartedAt -
-      stages.pathPreparationMilliseconds;
-    stageStartedAt = now;
-    const renderPathTimings = {
-      preparationMilliseconds: 0,
-      atlasMilliseconds: 0,
-    };
-    const result = await runtime.renderScenePixels(scene, density, {
-      background: { r: 0, g: 0, b: 0, a: 0 },
-      svgPathStageTimings: renderPathTimings,
-      onSubmitted: () => {
-        // Count before the next raster adds paths to the shared atlas.
-        stages.pathGenerationCount =
-          runtime.sharedSvgPathAtlas.generationCount - generationBefore;
-        submitted();
-      },
+    // The raster ends the serialization's use: its publication and its
+    // scene resources go back after it, not when the collector takes the
+    // nodes, so the engine resource slots that the next frame takes are the
+    // same in every run.
+    const serialized = serializeToScene(root, {
+      viewportWidth: width,
+      viewportHeight: height,
     });
-    now = hostNow();
-    stages.pathPreparationMilliseconds += renderPathTimings.preparationMilliseconds;
-    stages.atlasMilliseconds = renderPathTimings.atlasMilliseconds;
-    stages.rasterMilliseconds = result.performance.rasterMilliseconds -
-      stages.atlasMilliseconds;
-    stages.scenePreparationMilliseconds = now - stageStartedAt -
-      result.performance.rasterMilliseconds -
-      renderPathTimings.preparationMilliseconds;
-    releaseBoxSnapshot(result.boxes);
-    stages.totalMilliseconds = hostNow() - startedAt;
-    svgImageTimings?.push(Object.freeze(stages));
-    return result;
+    try {
+      const scene = {
+        width,
+        height,
+        ...await decorate(serialized, runtime),
+      };
+      now = hostNow();
+      stages.decorationMilliseconds = now - stageStartedAt -
+        stages.pathPreparationMilliseconds;
+      stageStartedAt = now;
+      const renderPathTimings = {
+        preparationMilliseconds: 0,
+        atlasMilliseconds: 0,
+      };
+      const result = await runtime.renderScenePixels(scene, density, {
+        background: { r: 0, g: 0, b: 0, a: 0 },
+        svgPathStageTimings: renderPathTimings,
+        onSubmitted: () => {
+          // Count before the next raster adds paths to the shared atlas.
+          stages.pathGenerationCount =
+            runtime.sharedSvgPathAtlas.generationCount - generationBefore;
+          submitted();
+        },
+        ...(recorder === null ? {} : {
+          graphicsBackend: "plan",
+          onRasterPlan: recorder,
+          drawing: Object.freeze({ source: locator }),
+        }),
+      });
+      now = hostNow();
+      stages.pathPreparationMilliseconds += renderPathTimings.preparationMilliseconds;
+      stages.atlasMilliseconds = renderPathTimings.atlasMilliseconds;
+      stages.rasterMilliseconds = result.performance.rasterMilliseconds -
+        stages.atlasMilliseconds;
+      stages.scenePreparationMilliseconds = now - stageStartedAt -
+        result.performance.rasterMilliseconds -
+        renderPathTimings.preparationMilliseconds;
+      releaseBoxSnapshot(result.boxes);
+      stages.totalMilliseconds = hostNow() - startedAt;
+      svgImageTimings?.push(Object.freeze(stages));
+      return result;
+    } finally {
+      serialized.release();
+      root._domCore.releaseSceneResources(serialized.nodes);
+    }
   }
 
   // width and height: the pixels; naturalWidth and naturalHeight: the size
@@ -1280,10 +1367,11 @@ export async function createSceneRendererRuntime({
   // which the native join commits; defaultSized and naturalRatio tell the
   // engine to size an image without natural dimensions by the default
   // sizing algorithm. The frame that draws the image rasters it at its
-  // own scale (selectSvgImageRasters). `svg` keeps the decode and the
-  // rasters by density and viewport, which every entry of the image
-  // shares, so a frame at a scale drawn before selects its raster again
-  // without rastering.
+  // own scale (selectSvgImageRasters). `svg` keeps the decode, the rasters
+  // by density and viewport, and the drawings by recorder, density and
+  // viewport (svgImageDrawing), which every entry of the image shares, so
+  // a frame at a scale drawn before selects its raster or its drawing
+  // again without a new render.
   function svgImageEntry(decoded, locator) {
     const viewport = svgImageViewport(decoded, null);
     return {
@@ -1293,7 +1381,9 @@ export async function createSceneRendererRuntime({
       naturalHeight: core.exports.image_svg_natural(decoded.naturalHeight),
       defaultSized: decoded.defaultSized,
       naturalRatio: decoded.naturalRatio ?? 0,
-      svg: Object.freeze({ decoded, locator, density: null, viewport: null, rasters: new Map() }),
+      svg: Object.freeze({
+        decoded, locator, density: null, viewport: null, rasters: new Map(), drawings: new WeakMap(),
+      }),
     };
   }
 
@@ -1311,7 +1401,7 @@ export async function createSceneRendererRuntime({
   // kept or made. A raster in progress is shared; a failed raster is not
   // kept.
   function svgImageRaster(entry, density, viewport, svgImageTimings = null) {
-    const { decoded, locator, rasters } = entry.svg;
+    const { decoded, locator, rasters, drawings } = entry.svg;
     const key = `${density}:${viewport.width}x${viewport.height}`;
     let raster = rasters.get(key);
     if (raster === undefined) {
@@ -1323,7 +1413,7 @@ export async function createSceneRendererRuntime({
         );
         rastered.defaultSized = decoded.defaultSized;
         rastered.naturalRatio = decoded.naturalRatio ?? 0;
-        rastered.svg = Object.freeze({ decoded, locator, density, viewport, rasters });
+        rastered.svg = Object.freeze({ decoded, locator, density, viewport, rasters, drawings });
         return rastered;
       });
       rasters.set(key, raster);
@@ -1332,6 +1422,46 @@ export async function createSceneRendererRuntime({
       });
     }
     return raster;
+  }
+
+  // The drawing of an SVG image at `density` and `viewport` for the
+  // recorder `recorder` (the onRasterPlan of a render surface), kept or
+  // made: { width, height, drawing }, the bitmap size of the image
+  // document's drawing frame and the value that the recorder returned for
+  // that frame (design/svg-rendering.md, "SVG images"). A drawing in
+  // progress is shared; a failed drawing is not kept.
+  function svgImageDrawing(entry, density, viewport, recorder, svgImageTimings = null) {
+    const { decoded, locator, drawings } = entry.svg;
+    let recorded = drawings.get(recorder);
+    if (recorded === undefined) drawings.set(recorder, recorded = new Map());
+    const key = `${density}:${viewport.width}x${viewport.height}`;
+    let drawing = recorded.get(key);
+    if (drawing === undefined) {
+      drawing = rasterizeSvgImage(decoded, locator, density, viewport, svgImageTimings, recorder)
+        .then(({ width, height, drawing }) => Object.freeze({ width, height, drawing }));
+      recorded.set(key, drawing);
+      drawing.catch(() => {
+        if (recorded.get(key) === drawing) recorded.delete(key);
+      });
+    }
+    return drawing;
+  }
+
+  // The entry of an SVG image that a frame on a plan-only render context
+  // draws at `density` and `viewport`: the bitmap size of its drawing
+  // (`drawn`, svgImageDrawing) and no pixels. The raster plan reserves the
+  // image from that size; the recorder's renderer draws the drawing.
+  function svgImageDrawingEntry(entry, density, viewport, drawn) {
+    const { decoded, locator, rasters, drawings } = entry.svg;
+    return {
+      width: drawn.width,
+      height: drawn.height,
+      naturalWidth: entry.naturalWidth,
+      naturalHeight: entry.naturalHeight,
+      defaultSized: entry.defaultSized,
+      naturalRatio: entry.naturalRatio,
+      svg: Object.freeze({ decoded, locator, density, viewport, rasters, drawings }),
+    };
   }
 
   // The images and color glyph bitmap slots that the engine's last
@@ -1380,28 +1510,41 @@ export async function createSceneRendererRuntime({
   // replaces the one at the same index, as a color glyph bitmap of another
   // size does; the GPU texture follows the entry. The rasters to make start
   // at once and take turns (rasterizeSvgImage).
-  async function selectSvgImageRasters(drawnImages, density, svgImageTimings) {
+  //
+  // A frame with a recorder (onRasterPlan) also gives each such index the
+  // drawing of its variant (svgImageDrawing), and returns the drawings by
+  // image index. Without `drawsPixels` (a plan-only render context), the
+  // entry of each index is the drawing's entry without pixels
+  // (svgImageDrawingEntry), and no raster is made.
+  async function selectSvgImageRasters(drawnImages, density, svgImageTimings, recorder = null, drawsPixels = true) {
     const selections = [];
+    const drawn = [];
     for (const { imageIndex, baseIndex, concrete } of drawnImages) {
       const base = imagePixelsByIndex.get(baseIndex);
       if (base?.svg === undefined) continue;
       const current = imagePixelsByIndex.get(imageIndex);
       const viewport = svgImageViewport(base.svg.decoded, base.defaultSized ? concrete : null);
+      const drawing = recorder === null ? null : svgImageDrawing(base, density, viewport, recorder, svgImageTimings);
+      if (drawing !== null) drawn.push({ imageIndex, drawing });
       if (
         current?.svg?.decoded === base.svg.decoded && current.svg.density === density &&
-        current.svg.viewport.width === viewport.width && current.svg.viewport.height === viewport.height
+        current.svg.viewport.width === viewport.width && current.svg.viewport.height === viewport.height &&
+        (!drawsPixels || current.descriptor !== undefined)
       ) continue;
       selections.push({
         imageIndex,
         baseIndex,
         decoded: base.svg.decoded,
         current,
-        selected: svgImageRaster(base, density, viewport, svgImageTimings),
+        selected: drawsPixels
+          ? svgImageRaster(base, density, viewport, svgImageTimings)
+          : drawing.then((made) => svgImageDrawingEntry(base, density, viewport, made)),
       });
     }
-    const selected = await Promise.all(
-      selections.map((selection) => selection.selected),
-    );
+    const [selected, drawings] = await Promise.all([
+      Promise.all(selections.map((selection) => selection.selected)),
+      Promise.all(drawn.map(({ drawing }) => drawing)),
+    ]);
     // An index whose entry changed during the rasters, or whose base no
     // longer holds the decode (a release), keeps that change.
     selections.forEach(({ imageIndex, baseIndex, decoded, current }, index) => {
@@ -1410,16 +1553,35 @@ export async function createSceneRendererRuntime({
         imagePixelsByIndex.get(baseIndex)?.svg?.decoded === decoded
       ) imagePixelsByIndex.set(imageIndex, selected[index]);
     });
+    return new Map(drawn.map(({ imageIndex }, index) => [imageIndex, drawings[index].drawing]));
   }
 
   // A canvas reads the pixels of an image outside a frame: an SVG image
   // without a raster rasters at its natural size (the default object size
   // for an image without natural dimensions), at the density of the last
-  // frame, or at 1 before the first frame.
-  async function canvasImagePixels(resource) {
+  // frame, or at 1 before the first frame. In a document whose render
+  // surface has a recorder (`recorder`, the surface's onRasterPlan), the
+  // SVG image gives its drawing at that size instead: an entry of its
+  // bitmap size, its locator (`source`) and the recorder's `drawing`,
+  // without pixels (canvas-2d.md, "Recorded command lists"). The entry at
+  // the image's index can be a frame's raster or a plan-only frame's
+  // drawing entry (selectSvgImageRasters): each holds the image's decode.
+  async function canvasImagePixels(resource, recorder = null) {
     const entry = await canvasImageEntry(resource);
-    if (entry?.svg?.density !== null || entry === null) return entry;
-    return await svgImageRaster(entry, svgImageDensity ?? 1, svgImageViewport(entry.svg.decoded, null));
+    if (entry === null || entry.svg === undefined) return entry;
+    if (recorder === null && entry.descriptor !== undefined) return entry;
+    const viewport = svgImageViewport(entry.svg.decoded, null);
+    const density = svgImageDensity ?? 1;
+    if (recorder === null) return await svgImageRaster(entry, density, viewport);
+    const { width, height, drawing } = await svgImageDrawing(entry, density, viewport, recorder);
+    return Object.freeze({
+      width,
+      height,
+      naturalWidth: entry.naturalWidth,
+      naturalHeight: entry.naturalHeight,
+      source: entry.svg.locator,
+      drawing,
+    });
   }
 
   // Chromium's broken image icon (src/broken-image-icon.js), which the
@@ -1579,10 +1741,11 @@ export async function createSceneRendererRuntime({
   // COLR glyphs of axis-aligned, unscaled text draw from RGBA atlas pages
   // (src/color-glyph-cache.js); setColorGlyphCacheEnabled(false) keeps
   // their commands, the pixels the cache reproduces.
+  const colorGlyphPathAtlas = new SvgPathAtlas({ coverageMode: svgImageRasterMode });
   const colorGlyphCache = createColorGlyphCache({
     engine,
     graphicsStateOwner,
-    pathAtlas: new SvgPathAtlas({ coverageMode: svgImageRasterMode }),
+    pathAtlas: colorGlyphPathAtlas,
     svgPathEnsures,
     bindPathRasterAtlas,
     restorePathRasterAtlas,
@@ -1593,8 +1756,10 @@ export async function createSceneRendererRuntime({
   // engine's path slot names a registered font and a glyph; the core writes
   // its outline at the shaping scale as a `d` string in font units, y down
   // (svg_path_definition) — the box the engine measured for the slot's
-  // CMD_SVG_PATH dest rect.
-  const colorGlyphPathDefs = new Map(); // pathIndex -> { key, def }
+  // CMD_SVG_PATH dest rect. The slot's key (font index and glyph) and the
+  // generation of its font slot (color_glyph_path_generation) name the
+  // outline: a freed font slot that holds another font names another one.
+  const colorGlyphPathDefs = new Map(); // pathIndex -> { key, generation, def }
   // Relative agreement of the engine's layer box with the atlas bounds.
   // Both measure the same f32 outline coordinates; the engine stores its
   // box (curve extrema included) in f32, so a curve extremum may round
@@ -1605,8 +1770,9 @@ export async function createSceneRendererRuntime({
     const { pathDef, fillRule } = core.svgPathDefinition(pathIndex);
     const slot = pathIndex - COLOR_GLYPH_PATH_INDEX_BASE;
     const key = engine.exports.color_glyph_path_key(slot);
+    const generation = engine.exports.color_glyph_path_generation(slot);
     const cached = colorGlyphPathDefs.get(pathIndex);
-    if (cached?.key === key) return cached.def;
+    if (cached?.key === key && cached.generation === generation) return cached.def;
     const def = { pathDef, fillRule };
     // The command places the atlas entry's bounds on the engine's box: the
     // two measure the same outline, so they agree to the rounding of the
@@ -1630,7 +1796,7 @@ export async function createSceneRendererRuntime({
         );
       }
     }
-    colorGlyphPathDefs.set(pathIndex, { key, def });
+    colorGlyphPathDefs.set(pathIndex, { key, generation, def });
     return def;
   }
 
@@ -1757,8 +1923,7 @@ export async function createSceneRendererRuntime({
   // Native request rows already include draw transforms, clip masks and
   // density: they are every path entry the frame draws, so the frame begins
   // here and the atlas may free the entries it leaves unused.
-  async function buildSvgPathRenderResources(requestSnapshot, definitionOf = null) {
-    const requests = nativePathRequests(requestSnapshot, definitionOf);
+  async function buildSvgPathRenderResources(requests) {
     if (requests.length) {
       sharedSvgPathAtlas.beginFrame();
       await sharedSvgPathAtlas.ensurePaths(requests);
@@ -2628,10 +2793,17 @@ export async function createSceneRendererRuntime({
     // The caller declares tracks over the rows just written, before they
     // are sampled (render-surface's _declareUnrenderedEffects).
     prepareEngine?.();
+    // The engine's animation table is shared: the tracks of the controller
+    // that last acquired it stay live, with node indices of that
+    // controller's scene. A scene without its own controller (the geometry
+    // of a detached element) takes the table with no owner, so no track of
+    // another scene samples into its rows.
+    if (engineWriteOwner === null) engine.exports.animation_acquire(0);
     engineWriteOwner?.resample(sampleTimeMilliseconds);
     if (page === null) prepareLayoutSvgGeometry(nodes.length, scene.width, scene.height);
     if (!emitPaintCommands) {
       engine.exports.layout(nodes.length, scene.width, scene.height);
+      startRangeFaceLoads();
       return { view: null, bytesWritten: 0, nodes, globalPreparation, paging: null };
     }
     engine.exports.set_paint_artifact_capture(captureNodeMarkers ? 1 : 0);
@@ -2660,12 +2832,107 @@ export async function createSceneRendererRuntime({
       engine.exports.set_query_emit(0);
       engine.exports.set_query_text_geometry(0);
     }
+    startRangeFaceLoads();
     if (discardCommands) {
       return { view: null, bytesWritten, nodes, globalPreparation, paging };
     }
     const commandBase = engine.exports.command_buffer_base();
     const copy = engine.memory.buffer.slice(commandBase, commandBase + bytesWritten);
     return { view: new DataView(copy), bytesWritten, nodes, globalPreparation, paging };
+  }
+
+  // How a write of `scene` under `owner` publishes its rows over
+  // `previous`, the owner's last preparation (retainedPreparations): the
+  // engine holds that preparation's rows under the owner's claim when the
+  // scene names the same rows (`changed`, the indices whose rows changed,
+  // with a publication provenance that follows the previous one). Returns
+  //   sparse         the retained frame patches the changed rows in place
+  //                  and emits again only the command blocks they reach;
+  //   patched        the changed rows are published as patches, then the
+  //                  write lays out and emits in full (the layout is
+  //                  incremental by row generation);
+  //   pageRowsHeld   another page of the same rows publishes nothing;
+  //   scrollOnlyRows every changed row changed only its scroll offsets;
+  //   previousResourcesHold  the previous preparation's resources, scale,
+  //                  size, capture modes and page are this write's.
+  // A row that changes the index space or a row's normalization, or a
+  // child list, refuses both.
+  function retainedRowWrite({
+    previous, scene, changed, owner, resourceRevision, fontRevision, deviceScale, resolveResource, glyphResourceManager,
+    captureNodeMarkers, capturePaintArtifact, page, retainedPreparationAllowed, forceGenerationNodeIndices,
+    scrollOnlyNodeIndices,
+  }) {
+    const provenanceMatches = scene.changedRows == null ||
+      (scene.publicationRevision !== undefined &&
+        (scene.publicationRevision === previous?.publicationRevision ||
+          (scene.previousPublicationRevision !== undefined &&
+            scene.previousPublicationRevision !== 0n &&
+            scene.previousPublicationRevision ===
+              previous?.publicationRevision)));
+    // The previous preparation's commands, glyph atlases, image and path
+    // resources and text geometry describe this frame too when its
+    // resources, scale, size, capture modes and page are this frame's: a
+    // frame whose commands the engine keeps (sparse, or a replayed
+    // emission) reuses them. Its rows depend on all of these but the page.
+    const previousRowInputsHold = !!previous?.valid &&
+      previous.resourceRevision === resourceRevision &&
+      previous.fontRevision === fontRevision &&
+      previous.svgPathAtlasRevision === (previous.svgPathAtlas?.revision ?? 0) &&
+      previous.resolveResource === resolveResource &&
+      previous.deviceScale === deviceScale &&
+      previous.glyphResourceManager === glyphResourceManager &&
+      previous.width === scene.width && previous.height === scene.height &&
+      !capturePaintArtifact &&
+      previous.captureNodeMarkers === captureNodeMarkers &&
+      canvasSourcesHold(previous.imageSourceRevisions, scene.imageSources);
+    const previousResourcesHold = previousRowInputsHold &&
+      previous.page?.height === page?.height &&
+      previous.page?.index === page?.index;
+    // The engine holds the previous preparation's rows under this owner's
+    // claim, and the scene names the same rows.
+    const previousRowsHeld = !!previous && retainedPreparationAllowed &&
+      changed !== null && provenanceMatches &&
+      engineWriteOwner === owner &&
+      previous.writeClaim === engineWriteClaims.get(engine.memory) &&
+      previous.coreWriteRevision === core.engineFrameRevision &&
+      previous.nodes.length === scene.nodes.length;
+    let sparse = page === null && previousResourcesHold && previousRowsHeld;
+    const pageRowsHeld = page !== null && previousRowInputsHold &&
+      previousRowsHeld && changed.size === 0;
+    let patched = sparse && !previous.globalPreparation && changed.size > 0;
+    if (sparse && changed.size) {
+      if (previous.globalPreparation) sparse = false;
+      for (const index of changed) {
+        const node = scene.nodes[index];
+        const old = previous.nodes[index];
+        if (
+          needsGlobalPreparation(node) || needsGlobalPreparation(old) ||
+          (node.children?.length ?? 0) !== (old.children?.length ?? 0) ||
+          node.children?.[0] !== old.children?.[0] ||
+          (!usesCoreRecord(node) &&
+            node.children?.some((child, childIndex) => child !== old.children[childIndex]))
+        ) {
+          sparse = false;
+          patched = false;
+          break;
+        }
+      }
+    }
+    // Rows that changed only their scroll offsets keep their generation
+    // (engine_record_finish's scroll-only flag). The offsets feed the
+    // post-layout scroll pass alone, so emit_commands replays the retained
+    // commands and rebuilds only the scroll table instead of walking the
+    // paint tree. The retained-frame transaction is not attempted for
+    // them: its row comparison refuses a changed scroll offset, and the
+    // abandoned transaction leaves the command buffer marked clobbered,
+    // which forbids that replay.
+    const scrollOnlyRows = patched && scrollOnlyNodeIndices !== null &&
+      [...changed].every((index) =>
+        scrollOnlyNodeIndices.has(index) &&
+        !forceGenerationNodeIndices?.has(index)
+      );
+    if (scrollOnlyRows) sparse = false;
+    return { sparse, patched, pageRowsHeld, scrollOnlyRows, previousResourcesHold };
   }
 
   // Native snapshots include SVG source bounds transformed into CSS pixels.
@@ -2724,7 +2991,6 @@ export async function createSceneRendererRuntime({
   function finishAnalyticalWrite(scene, { owner, inherited }, written) {
     const boxes = readSceneBoxes(scene);
     owner?.captureComputedSamples?.();
-    owner?.captureComputedPseudos?.(scene.nodes, boxes, scene.generatedBoxRows);
     owner?.captureComputedGeometry?.(boxes);
     owner?.captureLiveValues();
     // The write above dropped the claim (every engine write does). This
@@ -2854,12 +3120,12 @@ export async function createSceneRendererRuntime({
   // (canvas_text_measure): the TextMetrics values, the align factor and
   // the alphabetic baseline. The engine shapes canvas text as it shapes
   // CSS text: font stack, fallback faces, bidi levels over all the nodes,
-  // features. One face object stands for a font index for the runtime's
-  // life.
+  // features. One face object stands for a font index while its slot keeps
+  // its generation (font_slot_generation).
   const canvasTextFaces = new Map();
   function canvasTextFace(fontIndex) {
     let described = canvasTextFaces.get(fontIndex);
-    if (described !== undefined && described.bytes !== registeredFontBytes(fontIndex)) described = undefined;
+    if (described !== undefined && described.generation !== engine.exports.font_slot_generation(fontIndex)) described = undefined;
     if (described !== undefined) return described;
     const entry = FONT_TABLE_BASE + fontIndex * FONT_TABLE_ENTRY_SIZE;
     const fontView = new DataView(engine.memory.buffer);
@@ -2867,6 +3133,7 @@ export async function createSceneRendererRuntime({
     const weight = fontView.getUint16(entry + FONT_TABLE_OFFSET_WEIGHT, true);
     described = Object.freeze({
       fontIndex,
+      generation: engine.exports.font_slot_generation(fontIndex),
       bytes: registeredFontBytes(fontIndex),
       faceIndex: fontIdentityForDocument(fontIndex, 0n).faceIndex,
       weight,
@@ -3346,6 +3613,19 @@ export async function createSceneRendererRuntime({
     // The document whose faces name the engine font instances of the list.
     const sceneDocument = scene.nodes.find((node) => node._corePublication !== undefined)
       ?._corePublication.documentHandle ?? 0n;
+    // The family keys of each font-family value of the scene's texts.
+    const familiesOfValue = new Map();
+    const documentWrapper = sceneDocument === 0n ? null : core.wrapperFor(sceneDocument);
+    const textFamilies = (node) => {
+      const value = node?._coreFontCss;
+      if (value === undefined) return [];
+      let families = familiesOfValue.get(value);
+      if (families === undefined) {
+        families = fontRegistry.availableFontStackKeys(value, { document: documentWrapper });
+        familiesOfValue.set(value, families);
+      }
+      return families;
+    };
     const emitted = await runExclusiveEngineOperation(async () => {
       const result = await emitSceneCommands(scene, {
         captureNodeMarkers: true,
@@ -3502,7 +3782,7 @@ export async function createSceneRendererRuntime({
               CMD_TEXT_STYLE_MASK) === 1
             ? "italic"
             : "normal",
-          font: fontIdentityForDocument(fontIndex, sceneDocument),
+          font: fontIdentityForDocument(fontIndex, sceneDocument, textFamilies(scene.nodes[currentNodeIndex])),
           color: [0, 4, 8, 12].map((offset) =>
             emitted.view.getFloat32(byteOffset + CMD_TEXT_OFFSET_COLOR + offset, true)
           ),
@@ -3695,6 +3975,7 @@ export async function createSceneRendererRuntime({
       };
     }
     renderContexts.set(key, entry);
+    entry.ctx.requireTargetFits?.();
     entry.renders++;
 
     while (renderContexts.size > MAX_RENDER_CONTEXTS) {
@@ -3728,6 +4009,7 @@ export async function createSceneRendererRuntime({
   // exists so a long-lived embedder can reclaim GPU memory deliberately
   // rather than waiting for the process to exit.
   async function releaseRenderContexts() {
+    releasePlanInputPrevious();
     for (const entry of renderContexts.values()) {
       await entry.queue;
       await destroyRenderContext(entry.ctx);
@@ -3874,31 +4156,50 @@ export async function createSceneRendererRuntime({
       // The engine decides every break; the frame reports whether a later
       // page follows. null paints the continuous document.
       page = null,
-      // The scene index of the root whose subtree the raster draws, or
+      // The scene indices of the roots whose subtrees the raster draws, or
       // null for the whole scene. Layout and emission still cover the whole
-      // scene; raster_commands_select copies the subtree's commands and the
+      // scene; raster_commands_select copies the subtrees' commands and the
       // groups around them, and the plan rasters only those.
-      selectedSceneIndex = null,
+      selectedSceneIndices = null,
       // The paint group index of the layer that the raster draws, with all
-      // it holds, or null. It excludes selectedSceneIndex.
+      // it holds, or null. It excludes selectedSceneIndices.
       selectedLayer = null,
       // With node markers captured: the result carries the emission's text
       // geometry capture (`textCapture`, geometry_text_capture), which the
       // caller releases (geometry_text_release).
       textCapture: textCaptureRequested = false,
       // Called with { plan, commands } views after the raster plan is
-      // prepared; the views are valid only during the call.
+      // prepared; the views are valid only during the call. The frame
+      // with a recorder also gives it the drawing frame of each SVG image
+      // variant that it draws (svgImageDrawing), and `drawings`, the
+      // recorder's drawing of each such variant by image index.
       onRasterPlan = null,
+      // { source }: this render is the drawing frame of the image document
+      // at `source` (rasterizeSvgImageNow). The frame that onRasterPlan
+      // receives carries it as `drawing` (null for another frame), and
+      // the result holds what onRasterPlan returned as `drawing`.
+      drawing = null,
       ...rasterOptions
     } = renderOptions;
     // A frame whose raster plan another renderer draws (onRasterPlan) plans
-    // no device coverage draw: that renderer draws every path from its
-    // field. The
-    // setting is the core's, so each render states its own.
-    core.exports.svg_path_device_coverage_set(onRasterPlan === null ? 1 : 0);
+    // no device coverage draw: that renderer resolves the device draws
+    // itself (renderPlanInputs). The setting is the core's, so each render
+    // states its own.
+    const deviceCoverage = onRasterPlan === null ? 1 : 0;
+    core.exports.svg_path_device_coverage_set(deviceCoverage);
+    // A frame of the plan-only context that goes to a recorder (a Glint
+    // server) is drawn by another renderer from its streams alone: that
+    // renderer generates its own glyph and path atlases and prepares its
+    // own raster plan. This renderer then generates no glyph or path texels
+    // and prepares no raster plan: the recorder gets the frame's streams
+    // (frame_command_image_resources lists the images that its commands
+    // draw). The color glyph cache still
+    // prepares the frame (gpu_color_prepare writes the commands' cache
+    // slots); its pages draw only in a local render (imagesFor).
+    const streamFrame = onRasterPlan !== null && renderContext?.kind === "plan";
     const textOperationsRequired = captureTextGeometry;
     // A selection reads the node markers to find the subtree's commands.
-    const captureNodeMarkers = capturePaintArtifact || textOperationsRequired || selectedSceneIndex !== null;
+    const captureNodeMarkers = capturePaintArtifact || textOperationsRequired || selectedSceneIndices !== null;
     // Only coordinate inspection requires bytes with current sticky offsets.
     validateLayoutNodeCapacity(layoutNodeCapacity);
     // A canvas that reads an SVG image rasters it at the device scale of
@@ -3949,92 +4250,12 @@ export async function createSceneRendererRuntime({
         ...[...changed].flatMap((index) => [index, `${index}`]),
       ]), changed.size);
     }
-    const provenanceMatches = scene.changedRows == null ||
-      (scene.publicationRevision !== undefined &&
-        (scene.publicationRevision === previous?.publicationRevision ||
-          (scene.previousPublicationRevision !== undefined &&
-            scene.previousPublicationRevision !== 0n &&
-            scene.previousPublicationRevision ===
-              previous?.publicationRevision)));
-    // The previous preparation's commands, glyph atlases, image and path
-    // resources and text geometry describe this frame too when its
-    // resources, scale, size, capture modes and page are this frame's: a
-    // frame whose commands the engine keeps (sparse, or a replayed
-    // emission) reuses them. Its rows depend on all of these but the page.
-    const previousRowInputsHold = !!previous?.valid &&
-      previous.resourceRevision === resourceRevision &&
-      previous.fontRevision === fontRevision &&
-      previous.svgPathAtlasRevision === (previous.svgPathAtlas?.revision ?? 0) &&
-      previous.resolveResource === resolveResource &&
-      previous.deviceScale === deviceScale &&
-      previous.glyphResourceManager === glyphResourceManager &&
-      previous.width === scene.width && previous.height === scene.height &&
-      !capturePaintArtifact &&
-      previous.captureNodeMarkers === captureNodeMarkers &&
-      canvasSourcesHold(previous.imageSourceRevisions, scene.imageSources);
-    const previousResourcesHold = previousRowInputsHold &&
-      previous.page?.height === page?.height &&
-      previous.page?.index === page?.index;
-    // The engine holds the previous preparation's rows under this owner's
-    // claim, and the scene names the same rows.
-    const previousRowsHeld = !!previous && retainedPreparationAllowed &&
-      changed !== null && provenanceMatches &&
-      engineWriteOwner === renderWriteOwner &&
-      previous.writeClaim === engineWriteClaims.get(engine.memory) &&
-      previous.coreWriteRevision === core.engineFrameRevision &&
-      previous.nodes.length === scene.nodes.length;
-    let sparse = page === null && previousResourcesHold && previousRowsHeld;
-    // Another page of the same rows publishes nothing: the frame lays the
-    // held rows out and paints them for its page.
-    const pageRowsHeld = page !== null && previousRowInputsHold &&
-      previousRowsHeld && changed.size === 0;
+    let { sparse, patched, pageRowsHeld, scrollOnlyRows, previousResourcesHold } = retainedRowWrite({
+      previous, scene, changed, owner: renderWriteOwner, resourceRevision, fontRevision,
+      deviceScale, resolveResource, glyphResourceManager, captureNodeMarkers, capturePaintArtifact, page,
+      retainedPreparationAllowed, forceGenerationNodeIndices, scrollOnlyNodeIndices,
+    });
     if (previous) previous.valid = false;
-    // The engine holds the previous preparation's rows under this owner's
-    // claim. Two ways to avoid publishing every row again:
-    // - sparse: the retained frame patches opacity groups in place and
-    //   emits again, and splices in, the command blocks that read another
-    //   changed paint field; no layout, no emission walk. A text row takes
-    //   it only while the write keeps its prepared run;
-    // - patched: the changed rows are published as patches, then the frame
-    //   lays out and emits in full. The layout is incremental by row
-    //   generation and the emission walk is cheap; the full publication
-    //   was the cost. Text rows are allowed (the write re-prepares text
-    //   for a changed run, and refuses more than
-    //   SPARSE_TEXT_REPREPARATION_LIMIT of them); rows that change the index
-    //   space or a row's normalization are not.
-    let patched = sparse && !previous.globalPreparation && changed.size > 0;
-    if (sparse && changed.size) {
-      if (previous.globalPreparation) sparse = false;
-      for (const index of changed) {
-        const node = scene.nodes[index];
-        const old = previous.nodes[index];
-        if (
-          needsGlobalPreparation(node) || needsGlobalPreparation(old) ||
-          (node.children?.length ?? 0) !== (old.children?.length ?? 0) ||
-          node.children?.[0] !== old.children?.[0] ||
-          (!usesCoreRecord(node) &&
-            node.children?.some((child, childIndex) => child !== old.children[childIndex]))
-        ) {
-          sparse = false;
-          patched = false;
-          break;
-        }
-      }
-    }
-    // Rows that changed only their scroll offsets keep their generation
-    // (engine_record_finish's scroll-only flag). The offsets feed the
-    // post-layout scroll pass alone, so emit_commands replays the retained
-    // commands and rebuilds only the scroll table instead of walking the
-    // paint tree. The retained-frame transaction is not attempted for
-    // them: its row comparison refuses a changed scroll offset, and the
-    // abandoned transaction leaves the command buffer marked clobbered,
-    // which forbids that replay.
-    const scrollOnlyRows = patched && scrollOnlyNodeIndices !== null &&
-      [...changed].every((index) =>
-        scrollOnlyNodeIndices.has(index) &&
-        !forceGenerationNodeIndices?.has(index)
-      );
-    if (scrollOnlyRows) sparse = false;
     let visitedNodeCount = 0;
     // Engine rows this frame published: every row for a full write, the
     // changed rows for a patch (the surface's rowsChanged work counter).
@@ -4308,8 +4529,12 @@ export async function createSceneRendererRuntime({
     // takes the base after the emission, never a constant.
     const commandBase = engine.exports.command_buffer_base();
     engine.exports.glyph_request_collect_paths(commandBase, bytes, deviceScale);
+    // A retained frame that emitted blocks again wrote their glyphs, and a
+    // moved paint spliced the glyph buffer (engine-paint.watpart
+    // $retainedTextGlyphsPlace): its glyph bytes are new even though its
+    // glyph requests hold.
     const textPublication = captureTextRequestPublication(renderWriteOwner, previous?.textResources,
-      retainedCommands || commandRevision === previous?.commandRevision,
+      (retainedCommands && commandBlocksEmitted === 0) || commandRevision === previous?.commandRevision,
       glyphResourceManager, glyphGenerationBackend(renderContext));
     const writeClaim = engineWriteClaims.get(engine.memory);
     const coreWriteRevision = core.engineFrameRevision;
@@ -4363,8 +4588,15 @@ export async function createSceneRendererRuntime({
     }
     // The damage tracks the document, not the selection: a selected frame,
     // and the first frame after one, rasterizes every tile.
-    const selected = selectedSceneIndex !== null || selectedLayer !== null;
+    const selected = selectedSceneIndices !== null || selectedLayer !== null;
     if (selected || previous?.selected) {
+      rasterOptions.dirtyTiles = null;
+    }
+    // A frame without device coverage (a recorded one) draws its thin and
+    // non-scaling strokes from their fields, which no document damage
+    // names: a frame whose device coverage differs from the last one's
+    // rasterizes every tile.
+    if (previous && previous.deviceCoverage !== deviceCoverage) {
       rasterOptions.dirtyTiles = null;
     }
     if (retainedCommands && rasterOptions.dirtyTiles === undefined) {
@@ -4404,7 +4636,7 @@ export async function createSceneRendererRuntime({
       ? currentTextBatch.copyRuns()
       : [];
     // A preparation reads the laid-out engine rows here, before the raster
-    // awaits (examples/animation-playground-sandom.js keeps its result).
+    // awaits (viewers/animation-playground-sandom.js keeps its result).
     preparation.inspect?.();
     // The scan writes the index of each image size into the commands, so
     // the snapshot below copies them with those indices.
@@ -4486,24 +4718,39 @@ export async function createSceneRendererRuntime({
       ? scrollbarParts(boxes, engine.exports.layout_compute_total())
       : scrollbarParts;
     await prepareColorGlyphBitmaps(drawnResources.slots, deviceScale);
-    await selectSvgImageRasters(drawnResources.images, Math.max(1, deviceScale), svgImageTimings);
+    // A plan-only render context draws no pixels: its SVG images need only
+    // their drawings.
+    const drawings = await selectSvgImageRasters(drawnResources.images, Math.max(1, deviceScale), svgImageTimings,
+      onRasterPlan, renderContext.kind !== "plan" || onRasterPlan === null);
     let colorGlyphFrame = null;
     synchronizeImageRasterResources();
     let rasterPlan = null;
     let rasterPlanConfiguration = null;
     // The scrollbar rows this frame paints (RASTER_PLAN_SCROLLBAR_ROW_SIZE).
     let frameScrollbarRows = new Float32Array(0);
-    const reusedTextResources = textPublication.glyphLease?.active === true;
-    const textResources = reusedTextResources ? textPublication : {
+    const reusedTextResources = !streamFrame && textPublication.glyphLease?.active === true;
+    const textResources = streamFrame || reusedTextResources ? textPublication : {
       ...textPublication,
       glyphLease: await textPublication.glyphResourceManager.acquirePublication(
         textPublication.requestSnapshot, { generationBackend: textPublication.generationBackend, atlasRuntime },
       ),
     };
-    if (!reusedTextResources) textResources.glyphPerformance = textResources.glyphLease.glyphPerformance;
+    if (!reusedTextResources && !streamFrame) textResources.glyphPerformance = textResources.glyphLease.glyphPerformance;
     if (!reusedCommands) releaseRetainedPreparation(renderWriteOwner, textResources, nodes);
     const { glyphBuffer, glyphLease } = textResources;
-    const glyphPerformance = reusedTextResources
+    const glyphPerformance = streamFrame
+      ? {
+        requestedGlyphCount: 0,
+        cacheHitGlyphCount: 0,
+        generatedGlyphCount: 0,
+        outputTexelCount: 0,
+        generatedGlyphs: [],
+        generationBackend: "none",
+        directAtlasPopulation: false,
+        phaseMilliseconds: emptyGlyphPhaseMilliseconds(),
+        totalMilliseconds: 0,
+      }
+      : reusedTextResources
       ? {
         ...textResources.glyphPerformance,
         requestedGlyphCount: 0,
@@ -4527,6 +4774,12 @@ export async function createSceneRendererRuntime({
     // runtime adds to.
     let preparedWork = null;
     let result;
+    // What onRasterPlan returned for a drawing frame.
+    let recordedDrawing;
+    // The commands that the raster plan of a selected frame
+    // (selectedSceneIndices, selectedLayer) plans: raster_commands_select's
+    // copy, { base, bytes }; null when the plan is of the whole stream.
+    let plannedSelection = null;
     let renderFailed = false;
     let renderFailure;
     try {
@@ -4553,9 +4806,11 @@ export async function createSceneRendererRuntime({
       const atlasStartedAt = svgPathStageTimings && !reusedCommands
         ? hostNow()
         : 0;
-      svgPathAtlas = reusedCommands
+      svgPathAtlas = streamFrame
+        ? null
+        : reusedCommands
         ? previous.svgPathAtlas
-        : await buildSvgPathRenderResources(textPublication.requestSnapshot);
+        : await buildSvgPathRenderResources(nativePathRequests(textPublication.requestSnapshot));
       if (svgPathStageTimings && !reusedCommands) {
         svgPathStageTimings.atlasMilliseconds +=
           hostNow() - atlasStartedAt;
@@ -4665,6 +4920,38 @@ export async function createSceneRendererRuntime({
         }
       }
       try {
+        // A selected frame plans, and gives a recorder, the selection's
+        // commands alone: raster_commands_select's copy of the stream.
+        if (selected) {
+          const selectedEngineIndices = (selectedSceneIndices ?? []).map((sceneIndex) => {
+            const engineIndex = engineIndexOfSceneNode(nodes, sceneIndex);
+            if (engineIndex < 0) throw new RangeError(`Scene row ${sceneIndex} has no engine node: it is not laid out.`);
+            return engineIndex;
+          });
+          const selectedBytes = withFrameCommandRows(selectedEngineIndices, (roots, rootCount) => engine.exports.raster_commands_select(
+            engineCommandBase,
+            bytes,
+            nodes.length,
+            roots,
+            rootCount,
+            selectedLayer ?? -1,
+          ));
+          if (selectedBytes < 0) {
+            const value = engine.exports.raster_commands_select_failure_value();
+            throw new Error([
+              null,
+              `raster_commands_select cannot size the command at byte ${value} of ${bytes}`,
+              `raster_commands_select found engine node ${value} with its children before it`,
+              `raster_commands_select cannot allocate ${value} bytes`,
+              value < 0 ? "raster_commands_select received no root" : `raster_commands_select received root ${value} outside ${nodes.length} engine nodes`,
+              `raster_commands_select found ${value} groups open at the end of the stream`,
+              `raster_commands_select found a pop at byte ${value} that closes no open clip or group`,
+              `Layer ${selectedLayer} is outside the frame's ${value} paint groups.`,
+            ][engine.exports.raster_commands_select_failure()]);
+          }
+          plannedSelection = { base: engine.exports.raster_commands_selected_base(), bytes: selectedBytes };
+        }
+        if (!streamFrame) {
         glyphLease.bindRasterResources();
         bindPathRasterAtlas(svgPathAtlas);
         rasterPlan = (() => {
@@ -4755,38 +5042,8 @@ export async function createSceneRendererRuntime({
             );
             return previous.rasterPlan;
           }
-          let planCommandBase = engineCommandBase;
-          let planBytes = bytes;
-          if (selected) {
-            let selectedEngineIndex = -1;
-            if (selectedSceneIndex !== null) {
-              selectedEngineIndex = engineIndexOfSceneNode(nodes, selectedSceneIndex);
-              if (selectedEngineIndex < 0) {
-                throw new RangeError(`Scene row ${selectedSceneIndex} has no engine node: it is not laid out.`);
-              }
-            }
-            planBytes = engine.exports.raster_commands_select(
-              engineCommandBase,
-              bytes,
-              nodes.length,
-              selectedEngineIndex,
-              selectedLayer ?? -1,
-            );
-            if (planBytes < 0) {
-              const value = engine.exports.raster_commands_select_failure_value();
-              throw new Error([
-                null,
-                `raster_commands_select cannot size the command at byte ${value} of ${bytes}`,
-                `raster_commands_select found engine node ${value} with its children before it`,
-                `raster_commands_select cannot allocate ${value} bytes`,
-                `raster_commands_select received root ${value} outside ${nodes.length} engine nodes`,
-                `raster_commands_select found ${value} groups open at the end of the stream`,
-                `raster_commands_select found a pop at byte ${value} that closes no open clip or group`,
-                `Layer ${selectedLayer} is outside the frame's ${value} paint groups.`,
-              ][engine.exports.raster_commands_select_failure()]);
-            }
-            planCommandBase = engine.exports.raster_commands_selected_base();
-          }
+          const planCommandBase = plannedSelection?.base ?? engineCommandBase;
+          const planBytes = plannedSelection?.bytes ?? bytes;
           const plan = engine.exports.raster_plan_prepare(
             planCommandBase,
             planBytes,
@@ -4827,17 +5084,21 @@ export async function createSceneRendererRuntime({
           }
           return { memory: engine.memory, plan, exports: engine.exports };
         })();
+        }
       } finally {
         if (scrollbarTable !== 0) engine.exports.abi_free(scrollbarTable);
       }
       if (onRasterPlan !== null) {
-        const planBytes = new DataView(engine.memory.buffer)
+        const planBytes = rasterPlan === null ? 0 : new DataView(engine.memory.buffer)
           .getUint32(rasterPlan.plan + RASTER_PLAN_HEADER_TOTAL, true);
-        onRasterPlan({
-          plan: new Uint8Array(engine.memory.buffer, rasterPlan.plan, planBytes),
+        recordedDrawing = onRasterPlan({
+          // The raster plan, or null for a stream frame (streamFrame).
+          plan: rasterPlan === null ? null : new Uint8Array(engine.memory.buffer, rasterPlan.plan, planBytes),
           // The inputs raster_plan_prepare builds the plan from, in its
-          // stream order.
-          commands: new Uint8Array(engine.memory.buffer, engineCommandBase, bytes),
+          // stream order: for a selected frame, the selection's commands.
+          commands: plannedSelection === null
+            ? new Uint8Array(engine.memory.buffer, engineCommandBase, bytes)
+            : new Uint8Array(engine.memory.buffer, plannedSelection.base, plannedSelection.bytes),
           glyphs: glyphBuffer,
           scrollTable: new Uint8Array(scrollTable.buffer, scrollTable.byteOffset, scrollTable.byteLength),
           gradientStops: gradientStopPool,
@@ -4858,13 +5119,23 @@ export async function createSceneRendererRuntime({
             },
             background: rasterOptions.background ?? RENDER_BG,
             textThickening: rasterOptions.textThickening ?? { lightInk: 0, darkInk: 0 },
+            // The page shown and the page count of a paged surface; 0 and
+            // 0 for a continuous one.
+            page: { index: pageIndex, count: pageCount },
           },
           // The image entries by image index, and the renderer core that
           // holds the engine's fonts and paths.
           images,
           exports: engine.exports,
           memory: engine.memory,
+          drawing,
+          drawings,
         });
+        if (drawing !== null && recordedDrawing === undefined) {
+          throw new Error(`The recorder (onRasterPlan) returned undefined for the drawing frame of the SVG image ` +
+            `${drawing.source}; a recorder returns its drawing of each frame whose \`drawing\` is not null, and a ` +
+            "function that wraps a recorder returns what the recorder returns");
+        }
       }
       // Scroll offsets come from the frame snapshot above. Gradient bytes are
       // already owned by the retained raster plan. The work counters are
@@ -4935,14 +5206,14 @@ export async function createSceneRendererRuntime({
       releaseRasterPlan(rasterPlan);
     }
     if (!reusedCommands && (!result || renderWriteOwner === null)) {
-      glyphLease.release();
+      glyphLease?.release();
     }
     if (!result) releaseBoxSnapshot(boxes);
     try {
       preparation.cleanup?.();
     } catch (error) {
       if (!reusedCommands && result && renderWriteOwner !== null) {
-        glyphLease.release();
+        glyphLease?.release();
       }
       if (result) releaseBoxSnapshot(boxes);
       throw error;
@@ -4952,7 +5223,7 @@ export async function createSceneRendererRuntime({
       // Keep the independently copied request atlases, not source-revision
       // pins: another surface must be able to acquire newly needed glyphs
       // while this surface is idle with a retained command snapshot.
-      glyphLease.releaseSourcePins();
+      glyphLease?.releaseSourcePins();
       if (reusedCommands && !retainedBoxes) {
         releaseBoxSnapshot(previous.boxes);
       }
@@ -4974,6 +5245,7 @@ export async function createSceneRendererRuntime({
         page,
         rasterPlan,
         rasterPlanConfiguration,
+        deviceCoverage,
         selected,
         scrollbarRows: frameScrollbarRows,
         commandRevision,
@@ -5119,6 +5391,7 @@ export async function createSceneRendererRuntime({
       dirtyRects: result.dirtyRects,
       pixelRegions: result.pixelRegions ?? [],
       readbackByteLength: result.readbackByteLength,
+      ...(drawing === null ? {} : { drawing: recordedDrawing }),
     };
   }
 
@@ -5213,16 +5486,12 @@ export async function createSceneRendererRuntime({
       throw new Error("The frame surface's animations need the engine of its document's core: render a document " +
         "with the scene renderer runtime of its core (createSandomDOM({ sceneRendererRuntime }))");
     }
-    if (
-      selectedGraphicsDevice !== null &&
-      (typeof selectedGraphicsDevice?.createBuffer !== "function" ||
-        typeof selectedGraphicsDevice?.queue?.submit !== "function")
-    ) {
-      throw new TypeError("graphicsDevice must be a GPUDevice");
+    if (selectedGraphicsDevice !== null && !isGraphicsDevice(selectedGraphicsDevice)) {
+      throw new TypeError("graphicsDevice must be a GPUDevice or a WebGL 2 device (src/webgl2-device.js)");
     }
     const rendererGraphicsStateOwner = selectedGraphicsDevice === graphicsDevice
       ? graphicsStateOwner
-      : { webgpuDevice: selectedGraphicsDevice };
+      : deviceStateOwner(selectedGraphicsDevice);
     // Visible-region rasterization: the CSS-px rectangle of the scene
     // the raster target covers; null covers the full scene. Owned here
     // because the render context's physical size follows it.
@@ -5284,11 +5553,22 @@ export async function createSceneRendererRuntime({
     }
     async function renderFrameNow(scene, renderOptions, readback) {
       if (shutDown) throw new Error("persistent scene renderer is shut down");
+      // The loss of the WebGL 2 context ends the render context: once the
+      // device is restored, a new render context renders the frame in full.
+      // A failed restoration rejects with the device's failure.
+      if (context.contextLost) {
+        await context.device.whenUsable();
+        await context.destroy();
+        await rebuildContext();
+      }
       if (scene.width !== width || scene.height !== height) {
         throw new RangeError(
           `persistent scene renderer expected ${width}x${height}, got ${scene.width}x${scene.height}`,
         );
       }
+      // A target that the device's textures cannot hold fails before the
+      // frame writes anything.
+      context.requireTargetFits?.();
       // The transitions below are declared before this frame writes its
       // rows, at this scene's node indices, and a declaration reads its
       // node's row. The node tables must hold the scene first. A scene over
@@ -5414,7 +5694,6 @@ export async function createSceneRendererRuntime({
         },
         sampledLayout(boxes) {
           animations.captureComputedSamples();
-          animations.captureComputedPseudos(scene.nodes, boxes, scene.generatedBoxRows);
           animations.captureComputedGeometry(boxes);
           // The rows are this frame's, laid out: an interrupting transition
           // reads its start from these values after another renderer's
@@ -5508,9 +5787,7 @@ export async function createSceneRendererRuntime({
         }
       },
       // The resolved raster backend ("webgpu" | "webgl2"), null until the
-      // context is ready. Presentation consumers branch on this: only the
-      // webgpu backend can return a GPU texture image; the webgl2 backend
-      // always reads back pixels.
+      // context is ready. Both return a texture image with its device.
       get graphicsBackend() {
         return context?.kind ?? null;
       },
@@ -5530,10 +5807,10 @@ export async function createSceneRendererRuntime({
         frameComparison = null;
         if (context.kind === "webgpu") await context.detachComparison();
       },
-      // The GPUDevice the webgpu backend renders on; null for webgl2 and
-      // until the context is ready.
+      // The device the renderer renders on: a GPUDevice, or a WebGL 2 device
+      // (src/webgl2-device.js); null until the context is ready.
       get graphicsDevice() {
-        return context?.kind === "webgpu" ? context.device : null;
+        return context?.device ?? null;
       },
       // The token this renderer claims the engine's layout buffer with.
       // A synchronous layout getter over the tree this renderer renders
@@ -5677,9 +5954,58 @@ export async function createSceneRendererRuntime({
     });
   }
 
+  // The resources that the runtime's engine holds, read from the live
+  // engine: the live engine fonts (font_live_count) and the font slots in
+  // use or freed (font_table_count), the color glyph cache and path slots,
+  // the gradient stop sets of the color glyph programs, the plan images
+  // (setPlanImage), the glyph manager's entries, font contents, font records
+  // and atlases, and the raster plan's font atlas bindings. A runtime that
+  // plays clip after clip returns to the same counts after each clip: its
+  // client releases what it installed (releaseRetiredGlyphAtlases destroys
+  // the atlases of the fonts it released).
+  function resourceCounts() {
+    const glyphs = defaultGlyphResourceManager === null ? null : defaultGlyphResourceManager.snapshot();
+    return Object.freeze({
+      fonts: engine.exports.font_live_count(),
+      fontSlots: engine.exports.font_table_count(),
+      colorGlyphSlots: engine.exports.color_glyph_cache_count(),
+      colorGlyphPaths: engine.exports.color_glyph_path_count(),
+      stopSets: engine.exports.color_glyph_stop_set_count(),
+      planImages: imagePixelsByIndex.size,
+      glyphEntries: glyphs === null ? 0 : glyphs.entryCount,
+      glyphFonts: glyphs === null ? 0 : glyphs.fontContentCount,
+      glyphFontRecords: glyphs === null ? 0 : glyphs.fontRecordCount,
+      glyphAtlases: glyphs === null ? 0 : glyphs.atlasCount,
+      atlasBindings: engine.exports.raster_font_atlas_binding_count(),
+    });
+  }
+
+  // The glyph, path and color glyph atlases that the runtime draws from:
+  // their kind, entries, the permille of their area that the entries fill,
+  // and their size in texels (WasmAtlas.summary). An atlas without an
+  // entry has no handle yet and no summary.
+  function atlasSummaries() {
+    const summaries = [];
+    const add = (kind, atlas) => {
+      const summary = atlas.summary();
+      if (summary !== null) summaries.push(Object.freeze({ kind, ...summary }));
+    };
+    if (defaultGlyphResourceManager !== null) for (const atlas of defaultGlyphResourceManager.atlases()) add("glyph", atlas);
+    add("path", sharedSvgPathAtlas);
+    add("color glyph", colorGlyphPathAtlas);
+    return summaries;
+  }
+
+  // Destroys the glyph atlases of the font records that the engine retired
+  // as their fonts' last registrations were released.
+  function releaseRetiredGlyphAtlases() {
+    if (defaultGlyphResourceManager !== null) defaultGlyphResourceManager.disposeRetired();
+  }
+
   // The image entries of plan inputs that another core prepared
   // (renderPlanInputs), at that core's image indices; null releases one.
   function setPlanImage(imageIndex, entry) {
+    planInputResources++;
     if (entry === null) {
       imagePixelsByIndex.delete(imageIndex);
       engine.exports.raster_resource_table_release(RASTER_RESOURCE_IMAGE, imageIndex);
@@ -5688,21 +6014,120 @@ export async function createSceneRendererRuntime({
     imagePixelsByIndex.set(imageIndex, entry);
   }
 
+  // The recorded definitions that this core holds as plan entries
+  // (svg_path_plan_define), by SVG path index.
+  const planPathDefinitions = new Map();
+
+  // The path requests of the device coverage draws of a frame of plan
+  // inputs. The core that recorded the frame planned every path from its
+  // field (svg_path_device_coverage_set 0); this core takes the device
+  // draws of a local render (core/dom/path-device-coverage.watpart): it
+  // holds the definition of each SVG path that the frame requests, resolves
+  // each CMD_SVG_PATH at the frame's device scale, and gives a request for
+  // each device draw, whose raster the atlas makes from the definition.
+  function planDevicePathRequests(frame, requests) {
+    for (const { pathIndex } of requests) {
+      if (pathIndex >= COLOR_GLYPH_PATH_INDEX_BASE) continue;
+      const definition = frame.pathDefinition(pathIndex);
+      if (planPathDefinitions.get(pathIndex) === definition) continue;
+      if (planPathDefinitions.has(pathIndex)) planInputResources++;
+      core.svgPathPlanDefine(pathIndex, definition.pathDef, definition.fillRule, definition.stroke);
+      planPathDefinitions.set(pathIndex, definition);
+    }
+    core.exports.svg_path_device_coverage_set(1);
+    const count = core.status("svg_path_plan_devices", frame.pointer(0), frame.length(0), frame.configuration.deviceScale);
+    const devices = new Uint32Array(core.outputBytes("svg_path_plan_devices").buffer, 0, count);
+    return Array.from(devices, (pathIndex) => ({ ...core.svgPathDefinition(pathIndex), screenSize: 0, coverage: 0 }));
+  }
+
   // Prepares and draws one frame of plan inputs that another core
-  // prepared. The frame's streams, in the engine's records, are in this
-  // runtime's core: `frame.pointer(stream)` and `frame.length(stream)`
-  // give each one in stream order (commands, glyphs, scroll table,
-  // gradient stops, scrollbar rows, resource requests); the glyph buffer
-  // is already in the engine. `frame.pathDefinition(pathIndex)` gives the
+  // prepared. `frame.decode()` puts the frame's streams, in the engine's
+  // records, in this runtime's core, its glyphs in the engine's glyph
+  // buffer, when the frame's turn comes; then `frame.pointer(stream)` and
+  // `frame.length(stream)` give each stream in stream order (commands,
+  // glyphs, scroll table, gradient stops, scrollbar rows, resource
+  // requests), and `frame.commandRevision` its command revision. `frame.pathDefinition(pathIndex)` gives the
   // definition of each SVG path that came with the frame. `readback` selects the render's
   // pixel readback, as for render(). The render context is the runtime's
   // context of the frame's raster size.
+  // The damage of plan inputs: each frame's plan stays until the next, which
+  // compares its records with it (raster_plan_damage) and draws only the
+  // tiles that can differ over the context's last image. The raster
+  // retention reuses that image only for this owner, with the same
+  // resource revision: an image or a replaced path definition changes the
+  // pixels that equal records draw, so it draws the whole frame.
+  const planInputOwner = {};
+  const PLAN_INPUT_TILE_SIZE = 64;
+  let planInputResources = 1;
+  // { renderContext, plan, scroll, resources, visible }, or null.
+  let planInputPrevious = null;
+  function releasePlanInputPrevious() {
+    if (planInputPrevious === null) return;
+    releaseRasterPlan({ memory: engine.memory, plan: planInputPrevious.plan, exports: engine.exports });
+    planInputPrevious = null;
+  }
+  // The tiles of `plan` that can differ from the last frame drawn on
+  // `renderContext`, or null for every tile.
+  function planInputDamage(renderContext, plan, scroll, colorGlyphs, visible) {
+    const previous = planInputPrevious;
+    if (previous === null || previous.renderContext !== renderContext || previous.resources !== planInputResources ||
+      previous.visible.x !== visible.x || previous.visible.y !== visible.y ||
+      previous.visible.width !== visible.width || previous.visible.height !== visible.height ||
+      colorGlyphs || previous.scroll.length !== scroll.length || !previous.scroll.every((byte, index) => byte === scroll[index])) {
+      return null;
+    }
+    const { width, height } = renderContext;
+    const count = Math.ceil(width / PLAN_INPUT_TILE_SIZE) * Math.ceil(height / PLAN_INPUT_TILE_SIZE);
+    const tiles = engine.exports.abi_malloc(count);
+    if (tiles === 0) throw new Error(`plan input damage allocation rejected ${count} tile bytes`);
+    try {
+      if (engine.exports.raster_plan_damage(previous.plan, plan, tiles, PLAN_INPUT_TILE_SIZE) === 0) return null;
+      return new Uint8Array(engine.memory.buffer, tiles, count).slice();
+    } finally {
+      engine.exports.abi_free(tiles);
+    }
+  }
+
+  // `frame.tile`, when present, is a rectangle of the frame's visible
+  // rectangle (CSS px from its origin, { x, y, width, height }): the render
+  // draws only it, on a target of its device pixels, for a frame larger
+  // than the GPU's largest texture. Without it the render draws the whole
+  // visible rectangle.
+  //
+  // Frames of plan inputs decode and render one at a time: a frame holds
+  // the engine's glyph buffer and its glyph rows across the awaits of its
+  // render, so the frame of a second player of the runtime (two Glint clips
+  // of one page) decodes after the first frame drew.
+  let planInputTurn = Promise.resolve();
   function renderPlanInputs(frame) {
-    return withRenderContext(frame.configuration.width, frame.configuration.height,
-      (renderContext) => renderPlanInputsIn(renderContext, frame));
+    const { width, height } = planInputTarget(frame);
+    const turn = planInputTurn.then(() => withRenderContext(width, height, (renderContext) => renderPlanInputsIn(renderContext, frame)));
+    planInputTurn = turn.catch(() => {});
+    return turn;
+  }
+
+  // The visible rectangle and the target size of a frame of plan inputs.
+  function planInputTarget(frame) {
+    const { configuration } = frame;
+    const tile = frame.tile ?? null;
+    if (tile === null) {
+      return { visible: configuration.visibleRectangle, width: configuration.width, height: configuration.height };
+    }
+    const visible = configuration.visibleRectangle;
+    if (!(tile.width > 0 && tile.height > 0 && tile.x >= 0 && tile.y >= 0 &&
+      tile.x + tile.width <= visible.width && tile.y + tile.height <= visible.height)) {
+      throw new RangeError(`The tile ${JSON.stringify(tile)} lies outside the frame's visible rectangle of ${visible.width} × ${visible.height} px; ` +
+        "a tile is a nonempty part of it, from its origin");
+    }
+    return {
+      visible: { x: visible.x + tile.x, y: visible.y + tile.y, width: tile.width, height: tile.height },
+      width: Math.round(tile.width * configuration.deviceScale),
+      height: Math.round(tile.height * configuration.deviceScale),
+    };
   }
 
   async function renderPlanInputsIn(renderContext, frame) {
+    frame.decode();
     const { configuration, commandRevision } = frame;
     const bytes = (stream) => new Uint8Array(engine.memory.buffer, frame.pointer(stream), frame.length(stream));
     const requestSnapshot = bytes(5).slice();
@@ -5716,7 +6141,9 @@ export async function createSceneRendererRuntime({
     try {
       colorGlyphFrame = colorGlyphCache.prepare(bytes(0), frame.length(0), configuration.deviceScale);
       synchronizeImageRasterResources();
-      const svgPathAtlas = await buildSvgPathRenderResources(requestSnapshot, frame.pathDefinition);
+      const pathRequests = nativePathRequests(requestSnapshot, frame.pathDefinition);
+      pathRequests.push(...planDevicePathRequests(frame, pathRequests));
+      const svgPathAtlas = await buildSvgPathRenderResources(pathRequests);
       const images = colorGlyphFrame === null
         ? imagePixelsByIndex
         : await colorGlyphCache.imagesFor(colorGlyphFrame, renderContext, imagePixelsByIndex);
@@ -5728,10 +6155,10 @@ export async function createSceneRendererRuntime({
       }
       glyphLease.bindRasterResources();
       bindPathRasterAtlas(svgPathAtlas);
-      const visible = configuration.visibleRectangle;
+      const { visible, width, height } = planInputTarget(frame);
       plan = engine.exports.raster_plan_prepare(
         frame.pointer(0), frame.length(0), commandRevision,
-        configuration.width, configuration.height, configuration.deviceScale, configuration.renderMode,
+        width, height, configuration.deviceScale, configuration.renderMode,
         frame.length(1), frame.pointer(2), frame.length(2), frame.pointer(3), frame.length(3),
         visible.x, visible.y, visible.width, visible.height,
         scrollbarTable, scrollbarBytes / RASTER_PLAN_SCROLLBAR_ROW_SIZE,
@@ -5739,9 +6166,14 @@ export async function createSceneRendererRuntime({
       if (plan === 0) {
         throw rasterPlanFailure(engine.exports, `plan inputs of ${frame.length(0)} command bytes at revision ${commandRevision}`);
       }
-      return await render(renderContext, {
+      const scroll = bytes(2).slice();
+      const dirtyTiles = planInputDamage(renderContext, plan, scroll, colorGlyphFrame !== null, visible);
+      const result = await render(renderContext, {
         background: configuration.background,
         textThickening: configuration.textThickening,
+        commandRetention: { owner: planInputOwner, revision: commandRevision, resourceRevision: planInputResources, ranges: [] },
+        dirtyTiles,
+        tileSize: PLAN_INPUT_TILE_SIZE,
         glyphBuffer: bytes(1),
         images,
         scrollTable: new Float32Array(engine.memory.buffer.slice(frame.pointer(2), frame.pointer(2) + frame.length(2))),
@@ -5754,6 +6186,10 @@ export async function createSceneRendererRuntime({
         },
         readback: frame.readback,
       });
+      releasePlanInputPrevious();
+      planInputPrevious = { renderContext, plan, scroll, resources: planInputResources, visible };
+      plan = 0;
+      return result;
     } finally {
       if (plan !== 0) releaseRasterPlan({ memory: engine.memory, plan, exports: engine.exports });
       if (scrollbarTable !== 0) engine.exports.abi_free(scrollbarTable);
@@ -5772,6 +6208,9 @@ export async function createSceneRendererRuntime({
   return Object.freeze({
     core,
     engineCounters,
+    resourceCounts,
+    atlasSummaries,
+    releaseRetiredGlyphAtlases,
     setColorGlyphCacheEnabled,
     __debugEngine,
     RENDER_BG,
@@ -5786,6 +6225,7 @@ export async function createSceneRendererRuntime({
     layoutTreeBoxesSync,
     layoutPageBoxesSync,
     layoutTextGeometrySync,
+    startRangeFaceLoads,
     releaseTextBatch,
     registerDecodedImage,
     canvasImageEntry: canvasImagePixels,
@@ -5800,6 +6240,7 @@ export async function createSceneRendererRuntime({
     useGraphicsDevice,
     hasGraphicsDevice,
     hostGraphicsDevice,
+    canvasGraphicsDevice,
     getDefaultGlyphResourceManager,
     shutdownDefaultGlyphResourceManager,
     setPlanImage,
@@ -5822,12 +6263,15 @@ export async function createSceneRendererRuntime({
 }
 
 // The default atlas runtime serves the glyph resource managers that a
-// canvas and the GPU compositor make without a scene runtime of their own.
+// canvas and the GPU compositor make without a scene runtime of their own,
+// and the default scene renderer runtime: both work on the engine of the
+// shared DOM core.
 await initializeDefaultAtlasRuntime();
 
 const defaultSceneRendererRuntime = await createSceneRendererRuntime({
   core: sharedDomCore,
   fontRegistry: defaultFontRegistry,
+  atlasRuntime: defaultAtlasRuntime,
 });
 
 // The image side of the default renderer: a document without its own
@@ -5858,6 +6302,7 @@ export const layoutPageBoxesSync = (...arguments_) =>
   defaultSceneRendererRuntime.layoutPageBoxesSync(...arguments_);
 export const layoutTextGeometrySync = (...arguments_) =>
   defaultSceneRendererRuntime.layoutTextGeometrySync(...arguments_);
+export const startRangeFaceLoads = () => defaultSceneRendererRuntime.startRangeFaceLoads();
 export const releaseTextBatch = (...arguments_) =>
   defaultSceneRendererRuntime.releaseTextBatch(...arguments_);
 export const layoutCanvasTextSync = (...arguments_) =>
@@ -5882,6 +6327,7 @@ export const useGraphicsDevice = (device) =>
   defaultSceneRendererRuntime.useGraphicsDevice(device);
 export const hasGraphicsDevice = () => defaultSceneRendererRuntime.hasGraphicsDevice();
 export const hostGraphicsDevice = () => defaultSceneRendererRuntime.hostGraphicsDevice();
+export const canvasGraphicsDevice = () => defaultSceneRendererRuntime.canvasGraphicsDevice();
 export async function createSandomRuntime(options = {}) {
   return await __createSandomRuntimeFromPrepared(
     await prepareSandomRuntimeOptions(options),

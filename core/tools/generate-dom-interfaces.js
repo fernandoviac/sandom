@@ -16,12 +16,6 @@ const OPERATION_CLASSES = Object.freeze([
   "frame",
   "internal",
 ]);
-// DOM static data lives at 0x03600000 (design/memory-map.md).
-const METADATA_ERROR_ADDRESS = 0x036b0000;
-const METADATA_ERROR = "Interface description allocation exhausted";
-// The module's maximum memory is 4096 pages; allocator rounding and the
-// existing heap also have to fit. Runtime allocation performs the final check.
-const METADATA_MAXIMUM = 0x08000000;
 
 function requireDescription(condition, message) {
   if (!condition) {
@@ -1189,7 +1183,6 @@ export function assertDomInterfaces(description) {
   text(abi.output.lifetime, "output lifetime");
   text(abi.error.lifetime, "error lifetime");
   const signatures = new Map([
-    ["abi_describe", [[], "beginOperation", "standard", ["0", "1"]]],
     ["xml_parse_document", [["i64", "i32", "i32"], "beginOperation", "none", [
       "0",
       "1",
@@ -1351,6 +1344,11 @@ export function assertDomInterfaces(description) {
     ({ interface: interfaceName, members }))], abi.operations, abi.authoringBatch);
 }
 
+// The values that a native argument { host } takes from the host: its
+// conversion is the host value's own.
+export const HOST_ARGUMENTS = Object.freeze(["local-now", "activation-clock", "animation-surface", "animation-clock",
+  "animation-rows-owned", "font-catalog"]);
+
 // The core value type that each conversion of a native argument passes:
 // a string passes a pointer and a length.
 export const NATIVE_ARGUMENT_TYPES = Object.freeze({
@@ -1368,24 +1366,95 @@ export const NATIVE_ARGUMENT_TYPES = Object.freeze({
   // undefined as TOKEN_FORCE_OMITTED (-1), another value as ToBoolean, 1
   // or 0.
   "optional-boolean": ["i32"],
-  // The values of a rest parameter as strings, each followed by byte FF,
-  // and their count (token_list_update).
+  // The values of a rest parameter or of a sequence member of a dictionary
+  // as strings, each followed by byte FF, and their count
+  // (token_list_update); a null or undefined member has none.
   "tokens": ["i32", "i32", "i32"],
   // 1 for a value, 0 for null or undefined (custom_internals_set's type).
   "presence": ["i32"],
   // ToBoolean as 1 or 0 (stylesheet_set_disabled).
   "truth": ["i32"],
+  // 1 when the call passed the argument, even undefined, else 0: WebIDL's
+  // overload resolution by the argument count (setRangeText).
+  "present": ["i32"],
+  // undefined as no string (pointer 0, length 0), another value as its
+  // string: an optional DOMString or enumeration (setRangeText's mode).
+  "optional-string": ["i32", "i32"],
+  // The host's clocks, which an argument { host } passes: the document's
+  // local date and time as milliseconds read as UTC, and its activation
+  // clock, the render surface time that transient activation lasts on.
+  "local-now": ["f64"],
+  "activation-clock": ["f64"],
+  // A value that may be a Date (WebIDL object?): its time value and its
+  // kind, 0 null or undefined, 1 a Date, 2 another value (valueAsDate).
+  "date": ["f64", "i32"],
+  // A Range or Selection record (a resource "range" or "selection" of the
+  // module), which crosses as its page's number for the record handle; the
+  // argument "receiver-record" passes the receiver this way.
+  "record": ["i64"],
   // An array of element handles as u64 handles, their byte length, and 1;
   // null or undefined as 0, 0, 0 (custom_internals_elements_set).
   "node-list": ["i32", "i32", "i32"],
   // An array of style sheet handles as u32 identifiers and their count
   // (scope_adopted_stylesheets_set).
   "sheet-list": ["i32", "i32"],
+  // The page's animation host values, which an argument { host } passes:
+  // its frame surface handle (frame_animations_create), its document
+  // timeline's current time in milliseconds, and 1 when the engine's rows
+  // fill its buffer (0 for the host's rows).
+  "animation-surface": ["i64"],
+  "animation-clock": ["f64"],
+  "animation-rows-owned": ["i32"],
+  // A WebIDL nullable double: null and undefined as NaN, another value as
+  // its number (Animation.currentTime and startTime).
+  "nullable-f64": ["f64"],
+  // A literal i64 (a record handle; 0 for none).
+  "i64": ["i64"],
+  // The keyframes argument of Element.animate, encoded as
+  // frame_script_animation_create reads it (a list of keyframes, or a
+  // property-indexed object): its pointer and length.
+  "animation-keyframes": ["i32", "i32"],
+  // The options argument of Element.animate (a duration, or an
+  // object with the effect timing and the timeline and its range), with
+  // the defaults of KeyframeAnimationOptions: the duration and whether it
+  // is auto, the delay, iterations, iteration start and end delay, then the
+  // direction, fill, composite, easing, timeline, range start and range end
+  // texts (pointer and length each, empty for the default).
+  "animation-options": ["f64", "i32", "f64", "f64", "f64", "f64", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32",
+    "i32", "i32", "i32", "i32", "i32", "i32"],
+  // The pseudoElement option of Element.animate: 1 ::before, 2 ::after,
+  // 0 for none; another value fails.
+  "animation-pseudo": ["i32"],
+  // The page's font catalog handle, which an argument { host } passes.
+  "font-catalog": ["i64"],
+  // The timeline option of Element.animate's options: the module passes
+  // -1 without one, 0 for null, else the page's number of a timeline host
+  // resource; the page writes it as the timeline text of the
+  // animation-options that follows ("none", "auto"), and passes nothing
+  // itself.
+  "animation-timeline": [],
+  // NodeFilter's whatToShow (createTreeWalker): undefined as 0xFFFFFFFF,
+  // its default, another value as ToUint32, as an i32 of the same bits.
+  "node-filter-what-to-show": ["i32"],
+  // The node of an argument that may be a node or another value
+  // (HTMLOptionsCollection.add's before): 0 for another value, without an
+  // error.
+  "optional-node": ["i64"],
+  // Whether the argument is an index (a value that is not null, undefined
+  // or an object) and its ToInt32 (add's before).
+  "optional-index": ["i32", "i32"],
+  // 1 unless the value is undefined: an optional argument that null and
+  // the empty string pass (createHTMLDocument's title).
+  "defined": ["i32"],
+  // A timeline (Animation.timeline's setter): the module passes the
+  // page's number of a timeline host resource, 0 for null; the page passes
+  // its FRAME_TIMELINE_* code.
+  "timeline": ["i32"],
 });
 // A result "nodes" is an array of nodes: the operation's standard output of
 // u64 node handles, or, for an operation without output, the count of the
 // handles that selector_result_handle reads; "nodes-or-null" is null for
-// a result 0, else the nodes of the standard output. "this" answers the
+// a negative result, else the nodes of the standard output. "this" answers the
 // receiver's own handle; "frozen-nodes-or-null" (a FrozenArray attribute)
 // answers the same array while its nodes stay. The standard output of
 // "words", "word-pairs", "for-each-word" and "word-list" holds words, each
@@ -1395,30 +1464,60 @@ export const NATIVE_ARGUMENT_TYPES = Object.freeze({
 // its parameter 0 (callback) with (word, word, the receiver) and its
 // parameter 1 (thisArgument) as `this` for each (setlike forEach). "sheet"
 // answers the style sheet of a u32 result (null for 0), "sheets" the style
-// sheets of the u32 identifiers of the standard output, and "rules" the CSS
-// rules of its u64 handles. "void-or-not-allowed" and
+// sheets of the u32 identifiers of the standard output, "rules" the CSS
+// rules of its u64 handles, and "rule" the CSS rule of a u64 handle (null
+// for 0). "container-conditions" answers an array of CSSContainerCondition
+// dictionaries { name, query } from the standard output's strings, each
+// followed by a 0 byte, a name then a query. "void-or-not-allowed" and
 // "this-or-not-allowed" answer undefined or the receiver for a result 1,
 // and throw NotAllowedError for a result 0 (a replace of a sheet that
 // `new CSSStyleSheet()` did not make). "host" is the result of a native
 // { host }: the page collaborator's answer (page.hostMember). "layout" is
 // the result of a native { layout }: the page lays its document out and
-// answers the read (page.layout).
+// answers the read (page.layout). "range" answers the Range of an i64 Range
+// record that the caller then owns, "selection" the document's Selection of
+// an i64 Selection record (null for 0); the page answers its number for the
+// record. "range-mutation" (range_mutation_begin) runs the mutation: the
+// module steps it (range_mutation_next, range_mutation_resume) and drives
+// the input run of each step, then answers the fragment of an extraction
+// (range_mutation_result) or undefined. "observing" (MutationObserver.observe)
+// answers undefined and keeps the receiver alive while it observes;
+// "unobserving" (disconnect) answers undefined and stops keeping it.
+// "mutation-records" (takeRecords) answers the MutationRecords of an owned
+// record continuation as host resources of the page. "numbers" answers the
+// f64 values of the standard output as an array (thresholds).
+// "effect-timing" answers the EffectTiming dictionary of
+// frame_animation_timing's output (an auto duration NaN as "auto"),
+// "computed-effect-timing" the ComputedEffectTiming dictionary of
+// frame_animation_computed_timing's (NaN as null), "keyframes" the
+// keyframe objects of frame_animation_keyframes's (a null offset NaN as
+// null), "animations" the Animation objects of the u64 animation
+// records of frame_animations_report's, and "keyframe-effect" the
+// KeyframeEffect of an animation record (frame_animation_effect), and
+// "animation" the Animation of a new record (Element.animate), each a
+// resource of the page. "timeline" answers the timeline of a
+// FRAME_TIMELINE_* code (frame_animation_timeline,
+// frame_document_timeline): the page's timeline host resource, null for
+// none, as page.hostMember answers a host resource.
 export const NATIVE_RESULTS = Object.freeze(["void", "node", "string", "string-or-null", "number", "boolean", "nodes", "this",
   "nodes-or-null", "words", "word-pairs", "for-each-word", "sheet", "sheets", "rules", "void-or-not-allowed",
-  "this-or-not-allowed", "host", "frozen-nodes-or-null", "layout", "word-list"]);
+  "this-or-not-allowed", "host", "frozen-nodes-or-null", "layout", "word-list", "number-or-null", "date-or-null", "range",
+  "selection", "range-mutation", "observing", "unobserving", "mutation-records", "numbers", "effect-timing",
+  "computed-effect-timing", "keyframes", "animations", "keyframe-effect", "animation", "timeline", "rule",
+  "container-conditions", "tree-walker", "tree-walk"]);
 // A `native` of the form { resource } answers a resource of the receiver: a
 // getter's (an element's inline style declaration, its class list, its
 // dataset, the custom state set of its internals, a style rule's
-// declarations), or a
+// declarations, a listed element's ValidityState), or a
 // method's after its operation ({ resource, operation, arguments }:
 // attachInternals). A style sheet and a CSS rule are resources too, which
 // the results "sheet", "sheets" and "rules" answer.
 export const NATIVE_RESOURCES = Object.freeze(["style", "token-list", "internals", "custom-state-set", "style-sheet",
-  "css-rule", "rule-style", "dataset"]);
+  "css-rule", "rule-style", "dataset", "validity-state", "named-node-map", "implementation"]);
 // The attribute of a token list resource ({ resource: "token-list", attribute }):
-// classList, part and relList. A token list member's argument
+// classList, part, relList and htmlFor. A token list member's argument
 // "receiver-attribute" passes its receiver's attribute as a string.
-export const TOKEN_LIST_ATTRIBUTES = Object.freeze(["class", "part", "rel"]);
+export const TOKEN_LIST_ATTRIBUTES = Object.freeze(["class", "part", "rel", "for"]);
 
 // A catalog: { kind, interface, semantics, members }, each member { name,
 // kind, parameters, native? }.
@@ -1541,7 +1640,18 @@ function assertNativeMembers(bindings, operations, authoringBatch) {
       // tests, computed style, and the scroll positions that it reads and
       // writes). The module asks its page collaborator (page.layout), which
       // lays the document out and reads, writes or calls the member,
-      // whether the page presents its frames or not.
+      // whether the page presents its frames or not. A Range's members
+      // (getClientRects, getBoundingClientRect) go to page.hostMember of
+      // its record.
+      // { constant }: a constant of the interface (the Node type and
+      // document position numbers), which the module answers itself.
+      if (Object.hasOwn(native, "constant")) {
+        optionalFields(native, ["constant"], [], where);
+        requireDescription(Number.isInteger(native.constant) && native.constant >= 0 && native.constant <= 255 &&
+          member.kind === "get" && member.parameters.length === 0,
+          `${where}: a constant is a getter without parameters and an integer from 0 to 255; observed ${native.constant}`);
+        continue;
+      }
       if (Object.hasOwn(native, "layout")) {
         optionalFields(native, ["layout"], [], where);
         requireDescription(native.layout === true, `${where}: layout is true`);
@@ -1568,28 +1678,50 @@ function assertOperationNative(member, native, operationByExport, where) {
   const types = [];
   for (const argument of native.arguments) {
     // A sheet's receiver is its u32 identifier.
-    if (argument === "receiver" || argument === "receiver-i32") {
-      types.push(argument === "receiver" ? "i64" : "i32");
+    if (argument === "receiver" || argument === "receiver-i32" || argument === "receiver-record") {
+      types.push(argument === "receiver-i32" ? "i32" : "i64");
       continue;
     }
     if (argument === "receiver-attribute") {
       types.push("i32", "i32");
       continue;
     }
+    // A host argument: a clock that the page reads when it calls the
+    // operation (HOST_ARGUMENTS).
+    if (argument !== null && typeof argument === "object" && Object.hasOwn(argument, "host")) {
+      requireDescription(Object.keys(argument).length === 1 && HOST_ARGUMENTS.includes(argument.host),
+        `${where}: a host argument is one of ${HOST_ARGUMENTS.join(", ")}`);
+      types.push(...NATIVE_ARGUMENT_TYPES[argument.host]);
+      continue;
+    }
     requireDescription(argument !== null && typeof argument === "object" &&
       Object.hasOwn(NATIVE_ARGUMENT_TYPES, argument.as), `${where}: argument conversion ${argument?.as}`);
     // A parameter argument may name a member of the parameter, a
-    // dictionary: the module passes that member's value.
+    // dictionary: the module passes that member's value; or an item of a
+    // rest parameter: the module passes the call's argument at that
+    // position of the rest.
     const sources = ["parameter", "literal", "constant"].filter((source) => Object.hasOwn(argument, source));
     const dictionaryMember = sources[0] === "parameter" && Object.hasOwn(argument, "member");
-    requireDescription(sources.length === 1 && Object.keys(argument).length === (dictionaryMember ? 3 : 2),
-      `${where}: an argument has exactly one of parameter, literal and constant, and as (a parameter may add member)`);
+    const restItem = sources[0] === "parameter" && Object.hasOwn(argument, "item");
+    requireDescription(sources.length === 1 && !(dictionaryMember && restItem) &&
+      Object.keys(argument).length === (dictionaryMember || restItem ? 3 : 2),
+      `${where}: an argument has exactly one of parameter, literal and constant, and as (a parameter may add member or item)`);
+    if (restItem) {
+      requireDescription(restParameters.has(argument.parameter) && Number.isInteger(argument.item) && argument.item >= 0,
+        `${where}: an item is a non-negative index into the member's rest parameter`);
+    }
     if (sources[0] === "parameter") {
       requireDescription(parameters.has(argument.parameter), `${where}: unknown parameter ${argument.parameter}`);
     }
+    // The tokens of the member's rest parameter, or of a sequence member of
+    // a dictionary parameter (none for null or undefined).
     if (argument.as === "tokens") {
-      requireDescription(sources[0] === "parameter" && restParameters.has(argument.parameter),
-        `${where}: tokens come from the member's rest parameter`);
+      requireDescription(sources[0] === "parameter" && !restItem &&
+        (restParameters.has(argument.parameter) || Object.hasOwn(argument, "member")),
+        `${where}: tokens come from the member's rest parameter or a dictionary member`);
+    }
+    if (argument.as === "present") {
+      requireDescription(sources[0] === "parameter", `${where}: present tells whether the call passed a parameter`);
     }
     if (dictionaryMember) {
       requireDescription(typeof argument.member === "string" && argument.member !== "",
@@ -1610,7 +1742,7 @@ function assertOperationNative(member, native, operationByExport, where) {
     (result !== null && typeof result === "object" && Object.keys(result).length === 1 &&
       parameters.has(result.parameter)), `${where}: result ${JSON.stringify(result)}`);
   requireDescription(!["string", "string-or-null", "nodes-or-null", "frozen-nodes-or-null", "words", "word-pairs", "for-each-word", "word-list",
-    "sheets", "rules"].includes(result) ||
+    "sheets", "rules", "container-conditions"].includes(result) ||
     operation.output === "standard", `${where}: a string or list result needs an operation with the standard output`);
   requireDescription(result !== "for-each-word" ||
     (member.parameters[0]?.name === "callback" && member.parameters[1]?.name === "thisArgument"),
@@ -1800,8 +1932,8 @@ export function elementInterfaces(binding) {
 // index; then u8 0, the u16 index of the binding's fallback, of
 // HTMLUnknownElement and of the custom element interface. Indexes are
 // little-endian.
-const ELEMENT_INTERFACE_TABLE_ADDRESS = 0x03694200;
-const ELEMENT_INTERFACE_TABLE_LIMIT = 0x3e00;
+const ELEMENT_INTERFACE_TABLE_ADDRESS = 0x03694800;
+const ELEMENT_INTERFACE_TABLE_LIMIT = 0x3800;
 function elementInterfaceTableBytes(binding) {
   const names = elementInterfaces(binding);
   const bytes = [];
@@ -1853,7 +1985,7 @@ const REFLECTION_TABLE_ADDRESS = 0x036d0000;
 // begin (frame-transitions.watpart and the other frame-*.watpart files).
 const REFLECTION_TABLE_LIMIT = 0x3a40;
 const REFLECTION_FIELDS = Object.freeze({
-  DOMString: ["url", "emptyIsDocumentURL", "legacyNullToEmptyString"],
+  DOMString: ["url", "emptyIsDocumentURL", "legacyNullToEmptyString", "nullable"],
   USVString: ["url", "emptyIsDocumentURL"],
   boolean: [],
   enumerated: ["keywords", "missing", "invalid", "nullable", "emptyIsMissing", "formOwner"],
@@ -1881,7 +2013,9 @@ function reflectionKind(attribute) {
     case "long": return attribute.nonNegative ? 7 : 6;
     case "state": return 9;
     case "DOMString":
-    case "USVString": return attribute.url ? attribute.emptyIsDocumentURL ? 13 : 12 : 10;
+    case "USVString":
+      if (attribute.nullable) return 14;
+      return attribute.url ? attribute.emptyIsDocumentURL ? 13 : 12 : 10;
     case "boolean": return 11;
   }
 }
@@ -1915,6 +2049,8 @@ function assertReflections(binding) {
       }
       requireDescription(attribute.fallback !== true || attribute.positive === true, `${label} fallback needs positive`);
       requireDescription(attribute.emptyIsDocumentURL !== true || attribute.url === true, `${label} emptyIsDocumentURL needs url`);
+      requireDescription(attribute.type !== "DOMString" || attribute.nullable !== true ||
+        (attribute.url !== true && attribute.legacyNullToEmptyString !== true), `${label} nullable is a plain string`);
       if (attribute.type === "enumerated") {
         requireDescription(Array.isArray(attribute.keywords) && attribute.keywords.length > 0 && attribute.keywords.length < 256,
           `${label} needs keywords`);
@@ -1993,6 +2129,11 @@ function reflectionAccessorSource(attribute, id) {
   switch (attribute.type) {
     case "DOMString":
     case "USVString":
+      if (attribute.nullable) {
+        get = `return ${core}.getAttribute(this._coreHandle, ${content});`;
+        set = `this._reflectSet(${id}, 0, value === null ? null : \`\${value}\`);`;
+        break;
+      }
       get = `return ${core}.string(${JSON.stringify(attribute.url ? "element_reflect_url" : "element_reflect_string")}, this._coreHandle, ${id});`;
       set = `this.setAttribute(${content}, ${attribute.legacyNullToEmptyString ? 'value === null ? "" : ' : ""}\`\${value}\`${
         attribute.type === "USVString" ? ".toWellFormed()" : ""});`;
@@ -2054,6 +2195,11 @@ export function reflectionMembers(binding) {
       switch (attribute.type) {
         case "DOMString":
         case "USVString":
+          if (attribute.nullable) {
+            get = { operation: "attribute_get", arguments: ["receiver", content], result: "string-or-null" };
+            set = reflectSet({ literal: 0, as: "f64" }, { parameter: "value", as: "nullable-string" });
+            break;
+          }
           get = { operation: attribute.url ? "element_reflect_url" : "element_reflect_string",
             arguments: ["receiver", reflection], result: "string" };
           set = setNative(attribute.legacyNullToEmptyString ? "null-empty-string" : "string");
@@ -2077,6 +2223,11 @@ export function reflectionMembers(binding) {
           if (attribute.result === "boolean") {
             get = { operation: "element_reflect_state", arguments: ["receiver", reflection], result: "boolean" };
             set = reflectSet({ parameter: "value", as: "boolean" }, noValue);
+          } else {
+            // A DOMString state (writingSuggestions): its state's word; the
+            // setter writes the value's string.
+            get = { operation: "element_reflect_state_keyword", arguments: ["receiver", reflection], result: "string" };
+            set = setNative("string");
           }
           break;
       }
@@ -2284,7 +2435,7 @@ function generateCoreTransportSources(transport) {
     `  (global $coreTransportMaximumEntries i32 (i32.const ${maximumEntries}))`,
     `  (global $coreTransportMaximumBytes i32 (i32.const ${transport.maximumBytes}))`,
     `  (global $coreTransportPoolCount i32 (i32.const ${transport.pools.length}))`,
-    ...transport.pools.map((pool) => `  (global $CORE_POOL_KIND_${pool.name} i32 (i32.const ${pool.kind}))`),
+    ...transport.pools.map((pool) => `  (global $CORE_POOL_KIND_${pool.name} i32 (i32.const ${pool.kind})) (; host ;)`),
   );
   const poolFunction = (name, value) => {
     wat.push(`  (func $${name} (param $pool i32) (result i32)`);
@@ -2385,10 +2536,10 @@ export function generateDomInterfaces(description) {
   let recordReaders = "// Generated from dom-interfaces.json; do not edit.\n" +
     'import { layoutConstant } from "../wasm/layout-table.js";\n';
   for (const record of records) {
-    recordGlobals.push(`  (global $${record.name}_SIZE i32 (i32.const ${record.size}))`);
+    recordGlobals.push(`  (global $${record.name}_SIZE i32 (i32.const ${record.size})) (; host ;)`);
     recordReaders += `export const ${record.name}Size = layoutConstant("${record.name}_SIZE");\n`;
     for (const [name, , offset] of recordFieldEntries(record)) {
-      recordGlobals.push(`  (global $${record.name}_${name} i32 (i32.const ${offset}))`);
+      recordGlobals.push(`  (global $${record.name}_${name} i32 (i32.const ${offset})) (; host ;)`);
       recordReaders += `const ${record.name}_${name} = layoutConstant("${record.name}_${name}");\n`;
     }
     recordReaders += `export function read${record.name}(view, pointer) { return {\n`;
@@ -2413,16 +2564,6 @@ export function generateDomInterfaces(description) {
   const authoringBatch = generateAuthoringBatchSources(description.abi.authoringBatch);
   recordReaders += `${coreTransport.js.join("\n")}\n`;
   recordReaders += `${authoringBatch.js}\n`;
-  const metadata = JSON.stringify(description);
-  const bytes = new TextEncoder().encode(metadata);
-  requireDescription(
-    bytes.byteLength > 0 && bytes.byteLength <= METADATA_MAXIMUM,
-    "metadata exceeds the module allocation limit",
-  );
-  const encoded = Array.from(
-    bytes,
-    (byte) => `\\${byte.toString(16).padStart(2, "0")}`,
-  ).join("");
   const component = [
     "  ;; Generated by core/tools/generate-dom-interfaces.js from core/dom/dom-interfaces.json. Do not edit.",
     ...recordGlobals,
@@ -2440,28 +2581,6 @@ export function generateDomInterfaces(description) {
       reflectionTableBytes(description.bindings.find((entry) => entry.kind === "reflections"))
         .map((byte) => `\\${byte.toString(16).padStart(2, "0")}`).join("")
     }")`,
-    `  (data $interfaceMetadata "${encoded}")`,
-    `  (data (i32.const ${METADATA_ERROR_ADDRESS}) "${METADATA_ERROR}")`,
-    "  (global $interfaceMetadataPointer (mut i32) (i32.const 0))",
-    "  ;; Bytes are immutable and retained for the lifetime of this instance.",
-    "  ;; Only the standard output registers have operation-scoped lifetime.",
-    '  (func (export "abi_describe") (result i32)',
-    "    (local $pointer i32)",
-    "    (call $beginOperation)",
-    "    (if (i32.eqz (global.get $interfaceMetadataPointer))",
-    "      (then",
-    `        (local.set $pointer (call $tryAllocate (i32.const ${bytes.byteLength})))`,
-    "        (if (i32.eqz (local.get $pointer))",
-    "          (then",
-    `            (call $setError (i32.const 14) (i32.const ${METADATA_ERROR_ADDRESS})`,
-    `              (i32.const ${METADATA_ERROR.length}) (i32.const 0) (i32.const 0))`,
-    "            (return (i32.const 0))))",
-    `        (memory.init $interfaceMetadata (local.get $pointer) (i32.const 0) (i32.const ${bytes.byteLength}))`,
-    "        (global.set $interfaceMetadataPointer (local.get $pointer))",
-    "        (data.drop $interfaceMetadata)))",
-    "    (global.set $outputPointer (global.get $interfaceMetadataPointer))",
-    `    (global.set $outputLength (i32.const ${bytes.byteLength}))`,
-    "    (i32.const 1))",
     "",
   ].join("\n");
   return {

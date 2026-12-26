@@ -5,8 +5,9 @@
 // JavaScript modules are, and they are not document resources: a document
 // resource always goes through the host resource session. This module reads
 // only locators below the Sandom package root, the root of each library
-// that it loads, or the font set, and refuses every other locator, so
-// it cannot serve as a document resource provider.
+// that it loads, or the font set, and the renderer core that the import map
+// names, and refuses every other locator, so it cannot serve as a document
+// resource provider.
 //
 // Deno, Node, and Bun expose the package files through `node:fs`; a browser
 // loads them over its own fetch. A browser gets no `node:fs` import attempt:
@@ -49,7 +50,7 @@ const LIBRARY_MODULES = Object.freeze([
   "@sandom/image-codecs/jpeg.wasm",
   "@sandom/image-codecs/webp.wasm",
 ]);
-const FONT_SET_LOCATION = "https://cdn.urania-libs.com/set/2621941e2c701e45/sandom-fonts/";
+const FONT_SET_LOCATION = "https://cdn.urania-libs.com/set/103a4ecec19d8f16/sandom-fonts/";
 // The font set's location as src/system-fonts.js resolves it: the
 // import-map target of FONT_SET_LOCATION, else the published set of the pin
 // (a realm without an import map, such as a dedicated worker). The npm
@@ -67,6 +68,17 @@ const packageRoot = new URL("../", moduleURL).href;
 const libraryRoots = LIBRARY_MODULES.map((specifier) => new URL("../../", import.meta.resolve(specifier)).href);
 const programRoots = Object.freeze([...new Set([packageRoot, ...libraryRoots, fontSetRoot])]);
 
+// The programme specifier of the renderer core (src/wasm/renderer-core-binary.js).
+// A checkout maps it to its own src/wasm/renderer-core.wasm (deno.json), the
+// npm package to sandom/renderer-core.wasm (deployment/npm/stage-package.js),
+// and a page's import map to the build of the core that the page loads: a
+// core reduced to the exports its modules name (tools/reduce-core.js), or
+// another program's core, such as Glint's player core, which ships with
+// that program and not below the Sandom package. The file that the import
+// map names for the specifier is a program asset too.
+export const RENDERER_CORE_SPECIFIER = "sandom/renderer-core.wasm";
+const rendererCoreLocation = import.meta.resolve(RENDERER_CORE_SPECIFIER);
+
 function toUint8Array(buffer) {
   return buffer instanceof Uint8Array && buffer.constructor === Uint8Array
     ? buffer
@@ -83,9 +95,9 @@ function programLocator(source) {
       { cause },
     );
   }
-  if (!programRoots.some((root) => url.href.startsWith(root))) {
+  if (url.href !== rendererCoreLocation && !programRoots.some((root) => url.href.startsWith(root))) {
     throw new TypeError(
-      `Package asset ${url.href} is outside the Sandom package and library set (${programRoots.join(", ")}); documents obtain resources through a host`,
+      `Package asset ${url.href} is outside the Sandom package and library set (${programRoots.join(", ")}) and is not the renderer core that the import map names (${rendererCoreLocation}); documents obtain resources through a host`,
     );
   }
   return url;
@@ -94,7 +106,23 @@ function programLocator(source) {
 // Reads one program asset: a WebAssembly module or a bundled font of the
 // Sandom package or its library set.
 export async function readPackageAsset(source) {
-  const url = programLocator(source);
+  return await readLocator(programLocator(source));
+}
+
+// Reads the file `path` of the font set at `location`: the location that the
+// host passes to loadBundledSystemFonts or loadFontSetFallbackFamilies
+// (src/system-fonts.js), such as a sandom-fonts checkout that the host's
+// import map names. The location is a program root for the files that the
+// pin lists (src/font-set.js) and for no other path. src/system-fonts.js
+// checks each file against the SHA-256 of the pin.
+export async function readFontSetAsset(location, path) {
+  if (!Object.hasOwn(FONT_SET.files, path)) {
+    throw new TypeError(`The pinned font set ${FONT_SET.setHash} has no file ${path}; a font set location serves only the files of the pin`);
+  }
+  return await readLocator(new URL(path, location));
+}
+
+async function readLocator(url) {
   if (url.protocol === "file:") {
     if (!hasFileSystem) {
       throw new Error(`Package asset ${url.href} needs a file system; this runtime has none`);

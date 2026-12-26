@@ -1,14 +1,23 @@
-// The host transports reviewed WGSL bytes and constants. Renderer-core owns
+// The host transports reviewed shader bytes and constants. Renderer-core owns
 // fragment selection, Canvas variants, substitution, and immutable results.
-import { SHADER_SOURCES } from "./sources.js";
-import { instantiateRendererCore } from "../wasm/renderer-core-binary.js";
+// A library composes one source family: "wgsl" (WebGPU) or "glsl" (OpenGL ES
+// Shading Language 3.00, beside each WGSL source of the pipeline library).
+import { GLSL_SHADER_SOURCES, SHADER_SOURCES } from "./sources.js";
+import { rendererHelperCore } from "../wasm/renderer-helper-core.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const sources = Object.entries(SHADER_SOURCES).map(([name, source]) => [encoder.encode(name), encoder.encode(source)]);
-const libraries = new WeakMap();
-let defaultCore;
+const encodeSources = (table) => Object.entries(table).map(([name, source]) => [encoder.encode(name), encoder.encode(source)]);
+const FAMILIES = Object.freeze({ wgsl: encodeSources(SHADER_SOURCES), glsl: encodeSources(GLSL_SHADER_SOURCES) });
+// The library of each family, for each core.
+const libraries = { wgsl: new WeakMap(), glsl: new WeakMap() };
+
+function familySources(family) {
+  const sources = FAMILIES[family];
+  if (sources === undefined) throw new RangeError(`shader family ${JSON.stringify(family)} is not "wgsl" or "glsl"`);
+  return sources;
+}
 // The shader composition records (gpu-shaders.watpart SHADER_*), keyed by
 // their name without the prefix.
 const SHADER = Object.freeze(Object.fromEntries([
@@ -47,7 +56,7 @@ function writeEntries(core, entries, prefix = new Uint8Array(0)) {
   return { pointer, table: pointer + prefixLength };
 }
 
-function compositionError(core, state, name) {
+function compositionError(core, state, name, family) {
   const view = new DataView(core.memory.buffer);
   const status = view.getUint32(state + SHADER.LIBRARY_ERROR, true);
   if (status === 0) return;
@@ -55,35 +64,36 @@ function compositionError(core, state, name) {
     view.getUint32(state + SHADER.LIBRARY_ERROR_SUBJECT_LENGTH, true)));
   if (status === SHADER.ERROR_UNKNOWN_SHADER) throw new RangeError(`unknown shader ${JSON.stringify(subject)}`);
   if (status === SHADER.ERROR_MISSING_SOURCE) {
-    throw new Error(`shader source is missing ${subject}; restore the WGSL source and rebuild its embedding`);
+    throw new Error(`${family} shader source is missing ${subject}; restore the ${family} source and rebuild its embedding`);
   }
   if (status === SHADER.ERROR_UNRESOLVED_PLACEHOLDER) throw new Error(`shader ${name} has unresolved placeholder ${subject}`);
   throw new Error(`shader composition status ${status} is unknown; update the host and renderer-core together`);
 }
 
-export function shaderLibraryFor(core) {
-  let state = libraries.get(core);
+export function shaderLibraryFor(core, family = "wgsl") {
+  const sources = familySources(family);
+  let state = libraries[family].get(core);
   if (state !== undefined) return state;
   const input = writeEntries(core, sources);
   state = core.gpu_shaders_create(input.pointer, sources.length);
   try {
-    compositionError(core, state, "");
+    compositionError(core, state, "", family);
   } catch (error) {
     core.gpu_shaders_destroy(state);
     throw error;
   }
-  libraries.set(core, state);
+  libraries[family].set(core, state);
   return state;
 }
 
-export function composeShaderBytes(core, name, constants = {}) {
-  const state = shaderLibraryFor(core);
+export function composeShaderBytes(core, name, constants = {}, family = "wgsl") {
+  const state = shaderLibraryFor(core, family);
   const nameBytes = encoder.encode(name);
   const entries = Object.entries(constants).map(([key, value]) => [encoder.encode(key), encoder.encode(String(value))]);
   const input = writeEntries(core, entries, nameBytes);
   try {
     const identity = core.gpu_shader_compose(state, input.pointer, nameBytes.length, input.table, entries.length);
-    compositionError(core, state, name);
+    compositionError(core, state, name, family);
     const view = new DataView(core.memory.buffer);
     return { identity, pointer: view.getUint32(identity + SHADER.CODE, true), length: view.getUint32(identity + SHADER.CODE_LENGTH, true) };
   } finally {
@@ -92,12 +102,12 @@ export function composeShaderBytes(core, name, constants = {}) {
 }
 
 function sharedCore() {
-  return defaultCore ??= instantiateRendererCore().exports;
+  return rendererHelperCore();
 }
 
-export function composeShader(name, constants = {}) {
+export function composeShader(name, constants = {}, family = "wgsl") {
   const core = sharedCore();
-  const { pointer, length } = composeShaderBytes(core, name, constants);
+  const { pointer, length } = composeShaderBytes(core, name, constants, family);
   return decoder.decode(new Uint8Array(core.memory.buffer, pointer, length));
 }
 

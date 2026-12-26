@@ -1,11 +1,13 @@
 // Standards-shaped wrappers for the Sandom DOM WebAssembly core. The core owns
 // tree, style, and layout state; serialize.js publishes its engine records.
 
+import { concealHostState, defineHostSlots } from "./host-slots.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 import { createStyle } from "./style.js";
 import { createAdditionalElementInterfaces, createElementInterface } from "./element-interfaces.js";
 import { createFontRegistry, defaultFontRegistry } from "../font-registry.js";
 import { createDocumentResourceLoader } from "./document-resources.js";
+import { settleInDocumentTask } from "./realm-host-completions.js";
 import { noResourceHost } from "../host/contract.js";
 import {
   domCoreForWrapper,
@@ -13,8 +15,8 @@ import {
 } from "../dom-wasm/core.js";
 import {
   createEvent,
+  createLegacyEvent,
   dispatchEvent as dispatchNativeEvent,
-  moveListenedNode,
   registerEventTargetWrapper,
   SDEventTarget,
 } from "./events.js";
@@ -69,7 +71,7 @@ import {
   createElementFamily,
   installCharacterDataBindings, installDocumentBindings, installDocumentFragmentBindings,
   installDocumentTypeBindings, installElementBindings, installHTMLElementBindings, installNodeBindings,
-  installProcessingInstructionBindings, installShadowRootBindings, installSVGElementBindings, installTemplateBindings, installTreeWalkerBindings,
+  installProcessingInstructionBindings, installShadowRootBindings, installSVGElementBindings, installTemplateBindings,
   installElementAnimationBindings, installElementGeometryBindings, installDocumentGeometryBindings, installCanvasResourceBindings,
   installHTMLElementGeometryBindings, installSVGGraphicsBindings,
   installDocumentAnimationBindings,
@@ -77,6 +79,7 @@ import {
   installElementInlineStyleBindings,
   installHiddenBindings, installInputDefaultCheckedBindings,
   installElementAttributeBindings, installElementCollectionBindings, installStylesheetElementBindings, installDatasetBindings,
+  installStyleElementDisabledBindings,
   installAutofocusBindings, installOpenElementBindings, installRelListBindings, installAttributeReflections,
 } from "./dom-bindings.generated.js";
 import { documentAnimations, elementAnimationHost } from "./animation.js";
@@ -116,6 +119,7 @@ import { runDocumentBatch } from "./document-operations.js";
 import { BatchEncoder } from "../dom-wasm/dom-batch-encoder.js";
 import {
   installDialogBindings,
+  installMediaElementBindings,
   installPopoverBindings,
   installPopoverTargetBindings,
   installFormSubmissionBindings,
@@ -135,46 +139,25 @@ import {
 } from "./dom-bindings.generated.js";
 import { installMarkupBindings } from "./element-mutations.js";
 import { popoverAttributeChanged, topLayerBindingRuntime } from "./top-layer.js";
+import { mediaElementRuntime } from "./media-element.js";
 import { installShadowBindings } from "./shadow-bindings.js";
 import { createTokenList, createDataset, createNamedNodeMap, attributeNodeCore } from "./node-collections.js";
 export { SDRange, SDSelection };
 
-const callLanguageFunction = Function.prototype.call.bind(Function.prototype.call);
-const iteratorResultString = String;
-
-function languageIterator(iterable) {
-  const iterator = iterable[Symbol.iterator]();
-  if (iterator === null ||
-    typeof iterator !== "object" && typeof iterator !== "function") {
-    throw new TypeError("Result of the Symbol.iterator method is not an object");
-  }
-  return { iterator, next: iterator.next, value: undefined };
-}
-
-function languageIteratorStep(record) {
-  const result = callLanguageFunction(record.next, record.iterator);
-  if (result === null ||
-    typeof result !== "object" && typeof result !== "function") {
-    throw new TypeError(`Iterator result ${iteratorResultString(result)} is not an object`);
-  }
-  if (result.done) return false;
-  record.value = result.value;
-  return true;
-}
-
-function languageIteratorClose(record, throwing) {
-  const close = record.iterator.return;
-  if (close == null) return;
-  const result = callLanguageFunction(close, record.iterator);
-  if (!throwing && (result === null ||
-    typeof result !== "object" && typeof result !== "function")) {
-    throw new TypeError(`Iterator result ${iteratorResultString(result)} is not an object`);
-  }
-}
 const HTML_NS = "http://www.w3.org/1999/xhtml";
 const SVG_NS = "http://www.w3.org/2000/svg";
 // The codes that this file passes to or reads from WAT, by the names of
 // their WAT globals.
+// The traversals of a tree walker and its core's answers
+// (tree-walker.watpart).
+const TREE_WALKER_PARENT_NODE = layoutConstant("TREE_WALKER_PARENT_NODE");
+const TREE_WALKER_FIRST_CHILD = layoutConstant("TREE_WALKER_FIRST_CHILD");
+const TREE_WALKER_LAST_CHILD = layoutConstant("TREE_WALKER_LAST_CHILD");
+const TREE_WALKER_PREVIOUS_SIBLING = layoutConstant("TREE_WALKER_PREVIOUS_SIBLING");
+const TREE_WALKER_NEXT_SIBLING = layoutConstant("TREE_WALKER_NEXT_SIBLING");
+const TREE_WALKER_PREVIOUS_NODE = layoutConstant("TREE_WALKER_PREVIOUS_NODE");
+const TREE_WALKER_NEXT_NODE = layoutConstant("TREE_WALKER_NEXT_NODE");
+const TREE_WALKER_FILTER = layoutConstant("TREE_WALKER_FILTER");
 const IMAGE_AXIS_WIDTH = layoutConstant("IMAGE_AXIS_WIDTH");
 const IMAGE_AXIS_HEIGHT = layoutConstant("IMAGE_AXIS_HEIGHT");
 const IMAGE_POSITION_X = layoutConstant("IMAGE_POSITION_X");
@@ -219,9 +202,6 @@ const CALLBACK_NOTIFY_KINDS = new Map([
   [layoutConstant("CALLBACK_NOTIFY_CLASS"), "class"],
   [CALLBACK_NOTIFY_TEXT, "text"],
 ]);
-const TREE_WALK_ACTION_CHILDREN = layoutConstant("TREE_WALK_ACTION_CHILDREN");
-const TREE_WALK_ACTION_STEP = layoutConstant("TREE_WALK_ACTION_STEP");
-const TREE_WALK_ACTION_CLOSE = layoutConstant("TREE_WALK_ACTION_CLOSE");
 const SCROLL_REQUESTED_LEFT = layoutConstant("SCROLL_REQUESTED_LEFT");
 const SCROLL_REQUESTED_TOP = layoutConstant("SCROLL_REQUESTED_TOP");
 const SCROLL_ACCEPTED_LEFT = layoutConstant("SCROLL_ACCEPTED_LEFT");
@@ -244,7 +224,6 @@ const COLLECTION_FILTER_HTML = layoutConstant("COLLECTION_FILTER_HTML");
 const COLLECTION_FILTER_TABLE_ROWS = layoutConstant("COLLECTION_FILTER_TABLE_ROWS");
 const COLLECTION_SCOPE_DESCENDANTS = layoutConstant("COLLECTION_SCOPE_DESCENDANTS");
 const COLLECTION_SCOPE_CHILDREN = layoutConstant("COLLECTION_SCOPE_CHILDREN");
-const CONTENT_EDITABLE_REMOVE = layoutConstant("CONTENT_EDITABLE_REMOVE");
 const TABLE_PART_CAPTION = layoutConstant("TABLE_PART_CAPTION");
 const TABLE_PART_HEAD = layoutConstant("TABLE_PART_HEAD");
 const TABLE_PART_FOOT = layoutConstant("TABLE_PART_FOOT");
@@ -393,18 +372,23 @@ function initializeNodeHostState(
   ownerDocument,
   { register = true } = {},
 ) {
-  node._domCore = core;
-  node._coreHandle = handle;
-  // The core owns the document relationship; wrappers query it by handle.
-  // The wrapper keeps its document wrapper reachable: document wrappers are
-  // cached weakly, and a node must never outlive the object its
-  // ownerDocument getter resolves to.
-  node._documentRetention = ownerDocument ?? null;
-  node._childNodesCollection = collection(() => core.childHandles(handle), {
-    count: () => core.childCount(handle),
-    at: (index) => core.childAt(handle, index),
+  defineHostSlots(node, {
+    _domCore: core,
+    _coreHandle: handle,
+    // The core owns the document relationship; wrappers query it by handle.
+    // The wrapper keeps its document wrapper reachable: document wrappers
+    // are cached weakly, and a node must never outlive the object its
+    // ownerDocument getter resolves to.
+    _documentRetention: ownerDocument ?? null,
+    _childNodesCollection: collection(() => core.childHandles(handle), {
+      count: () => core.childCount(handle),
+      at: (index) => core.childAt(handle, index),
+    }),
+    _childrenCollection: undefined,
+    _renderSurface: null,
+    _ownerDocument: undefined,
+    _ownerDocumentEpoch: undefined,
   });
-  node._renderSurface = null;
   if (register) {
     core.registerWrapper(node, handle, true,
       ownerDocument === null ? core.handle("node_owner_document", handle) : ownerDocument._coreHandle);
@@ -412,23 +396,25 @@ function initializeNodeHostState(
 }
 
 function initializeElementHostState(element) {
-  element._attributes = createNamedNodeMap(element);
-  element._style = createStyle(element);
-  element._classList = createTokenList(element, "class");
-  element._part = createTokenList(element, "part");
-  element._dataset = null;
+  defineHostSlots(element, {
+    _attributes: createNamedNodeMap(element),
+    _style: createStyle(element),
+    _classList: createTokenList(element, "class"),
+    _part: createTokenList(element, "part"),
+    _dataset: null,
+    _layoutOptions: undefined,
+  });
+  // Accessors of the element prototype that store in the core's scroll
+  // state, not own properties.
   element._requestedScrollLeft = 0;
   element._requestedScrollTop = 0;
   element._scrollLeft = 0;
   element._scrollTop = 0;
-  element._pointerController = null;
-  element._layoutOptions = undefined;
   if (
     element.localName === "canvas" &&
     element.namespaceURI === HTML_NS
   ) {
-    element._canvasContextType = null;
-    element._canvasContext = new SandomGPUCanvasContext(element);
+    defineHostSlots(element, { _canvasContextType: null, _canvasContext: new SandomGPUCanvasContext(element) });
     element.ownerDocument?._canvasContexts?.add(element._canvasContext);
   }
 }
@@ -472,7 +458,7 @@ function wrapExistingNode(core, handle, document) {
   } else if (
     nodeType === 11 && (core.status("node_flags", handle) & 0x100) !== 0
   ) {
-    node._adoptedStyleSheets = [];
+    defineHostSlots(node, { _adoptedStyleSheets: [] });
   }
   return node;
 }
@@ -557,6 +543,19 @@ export class SDNode extends SDEventTarget {
     withCustomElementReactions(() => {
       this._domCore.status("node_value_set", this._coreHandle, ...this._domCore.input(value));
       this._deliverCoreTreeRecords();
+    }, this._domCore);
+  }
+  // The Attr that core operation `operation` of this node answers
+  // (attribute_node_*, document_create_attribute*), after the custom
+  // element reactions and the tree records of its change. `stageArguments`
+  // returns the operation's arguments after this node's handle; it runs
+  // inside the reactions' scope, whose start would release inputs staged
+  // before it.
+  _transportAttributeNode(operation, stageArguments) {
+    return withCustomElementReactions(() => {
+      const attribute = this._domCore.nodeHandle(operation, this._coreHandle, ...stageArguments());
+      this._deliverCoreTreeRecords();
+      return attribute;
     }, this._domCore);
   }
   hasChildNodes() {
@@ -716,7 +715,6 @@ export class SDNode extends SDEventTarget {
       const relatedA = record.relatedANode;
       const relatedB = record.relatedBNode;
       if (effects & CALLBACK_EFFECT_RETAIN) {
-        moveListenedNode(target, target._documentRetention, relatedB);
         target._documentRetention = relatedB;
       }
       if (effects & CALLBACK_EFFECT_CANVAS_ADOPT) {
@@ -926,7 +924,7 @@ export const Attr = createElementInterface(class SDAttr extends SDNode {
     this._transportNodeValue(`${value}`);
   }
   get ownerElement() { return attributeNodeCore(this).nodeHandle("attribute_node_owner", this._coreHandle); }
-  get specified() { attributeNodeCore(this); return true; }
+  get specified() { return attributeNodeCore(this).status("attribute_node_specified", this._coreHandle) === 1; }
 });
 
 export const SDElement = createElementInterface(class SDElement extends SDNode {
@@ -937,14 +935,16 @@ export const SDElement = createElementInterface(class SDElement extends SDNode {
       return previous;
     }, this._domCore);
   }
-  // The Attr methods of Element go through the element's NamedNodeMap, which
-  // owns Attr identity. React releases a singleton (<html>, <head>, <body>)
-  // with removeAttributeNode.
+  // The Attr methods of Element (attribute_node_*); the core keeps Attr
+  // identity. React releases a singleton (<html>, <head>, <body>) with
+  // removeAttributeNode.
   getAttributeNode(qualifiedName) {
-    return this.attributes.getNamedItem(qualifiedName);
+    return this._domCore.nodeHandle("attribute_node_named", this._coreHandle, ...this._domCore.input(String(qualifiedName)));
   }
   getAttributeNodeNS(namespace, localName) {
-    return this.attributes.getNamedItemNS(namespace, localName);
+    const core = this._domCore;
+    return core.nodeHandle("attribute_node_named_ns", this._coreHandle,
+      ...core.input(namespace === null || namespace === undefined ? "" : String(namespace)), ...core.input(String(localName)));
   }
   setAttributeNode(attribute) {
     return this.attributes.setNamedItem(attribute);
@@ -954,14 +954,7 @@ export const SDElement = createElementInterface(class SDElement extends SDNode {
   }
   removeAttributeNode(attribute) {
     attributeNodeCore(attribute);
-    if (attribute.ownerElement !== this) {
-      throw new DOMException(
-        "Failed to execute 'removeAttributeNode' on 'Element': The node provided is owned by another element.",
-        "NotFoundError",
-      );
-    }
-    this.removeAttributeNS(attribute.namespaceURI, attribute.localName);
-    return attribute;
+    return this._transportAttributeNode("attribute_node_remove", () => [attribute._coreHandle]);
   }
   get _shadowRoot() {
     return this._domCore.nodeHandle("node_shadow_root", this._coreHandle);
@@ -1074,24 +1067,24 @@ export const SDElement = createElementInterface(class SDElement extends SDNode {
   }
 
 
+  // Pointer Events 3 §10.1, §10.2 and hasPointerCapture: the core decides
+  // (input_pointer_capture_begin), through the input controller of the
+  // element's document (src/dom/input-controller.js); a document without
+  // one has no host pointer, and state 0 answers for its mouse.
   setPointerCapture(pointerId) {
-    if (!this._pointerController) {
-      throw new Error(
-        "setPointerCapture: element has no host input controller",
-      );
-    }
-    this._pointerController.capture(this, pointerId);
+    if (arguments.length < 1) throw new TypeError("Failed to execute 'setPointerCapture' on 'Element': 1 argument required, but only 0 present.");
+    pointerCapture(this, webIDLLong(pointerId), false);
   }
   releasePointerCapture(pointerId) {
-    if (!this._pointerController) {
-      throw new Error(
-        "releasePointerCapture: element has no host input controller",
-      );
-    }
-    this._pointerController.release(this, pointerId);
+    if (arguments.length < 1) throw new TypeError("Failed to execute 'releasePointerCapture' on 'Element': 1 argument required, but only 0 present.");
+    pointerCapture(this, webIDLLong(pointerId), true);
   }
   hasPointerCapture(pointerId) {
-    return this._pointerController?.has(this, pointerId) ?? false;
+    if (arguments.length < 1) throw new TypeError("Failed to execute 'hasPointerCapture' on 'Element': 1 argument required, but only 0 present.");
+    const id = webIDLLong(pointerId);
+    const controller = nodeMember(this, "ownerDocument")._pointerController;
+    if (controller) return controller.has(this, id);
+    return this._domCore.status("input_pointer_has_capture", 0n, this._coreHandle, id) !== 0;
   }
 
   // The layout options a measurement resolves against. An element carries
@@ -1140,6 +1133,14 @@ installElementScrollBindings(scrollBindingRuntime, SDElement.prototype);
 // scrollIntoView and scrollIntoViewIfNeeded, methods of the class above, as
 // the catalog ElementScrollIntoView describes them to hosts that serve them.
 recordInstalledBinding(SDElement.prototype, "ElementScrollIntoView");
+// The Attr members of Element, Attr's own and those of a NamedNodeMap are
+// methods of the classes above (node-collections.js); their catalogs
+// describe them to hosts that serve them.
+recordInstalledBinding(SDElement.prototype, "ElementAttributeNodeFields");
+recordInstalledBinding(Attr.prototype, "AttrFields");
+// The Node constants and SDNode's own members (DOM): methods and getters
+// of the class above.
+recordInstalledBinding(SDNode.prototype, "NodeFields");
 // focus() of an element that no other focusable kind covers updates layout
 // in Chrome: its focus check tests for a keyboard-focusable scroll container
 // over a synchronous layout (input_focus_scroller_candidate).
@@ -1158,10 +1159,8 @@ export const SDHTMLElement = createElementInterface(class SDHTMLElement extends 
     return this._domCore.string("element_content_editable", this._coreHandle);
   }
   set contentEditable(value) {
-    const core = this._domCore;
-    const action = core.statusRaw("content_editable_keyword", ...core.input(String(value)));
-    if (action === CONTENT_EDITABLE_REMOVE) nodeMember(this, "removeAttribute").call(this, "contenteditable");
-    else nodeMember(this, "setAttribute").call(this, "contenteditable", core.outputString("content_editable_keyword"));
+    const text = String(value);
+    this._runTreeOperation(() => this._domCore.status("element_content_editable_set", this._coreHandle, ...this._domCore.input(text)));
   }
   // isContentEditable (HTML), from the core (input-activation.watpart).
   get isContentEditable() {
@@ -1362,7 +1361,8 @@ export const SDHTMLDataListElement = createElementInterface(class SDHTMLDataList
 // first, then its own and its tbody children's rows, then its tfoot
 // children's rows, each in tree order.
 // The caption, tHead and tFoot members and the create, delete and insert
-// methods follow HTML, "The table element".
+// methods follow HTML, "The table element": the core makes their changes
+// (table-elements.watpart).
 export const SDHTMLTableElement = createElementInterface(class SDHTMLTableElement extends SDHTMLElement {
   get rows() {
     return this._rowsCollection ??= filteredCollection(this, COLLECTION_SCOPE_CHILDREN, COLLECTION_FILTER_TABLE_ROWS);
@@ -1377,66 +1377,64 @@ export const SDHTMLTableElement = createElementInterface(class SDHTMLTableElemen
     if (value != null && !(value instanceof additionalElementInterfaces.HTMLTableCaptionElement)) {
       throw new TypeError("Failed to set the 'caption' property on 'HTMLTableElement': Failed to convert value to 'HTMLTableCaptionElement'.");
     }
-    this.deleteCaption();
-    if (value != null) this.insertBefore(value, this.firstChild);
+    tableChange(this, "table_part_set", TABLE_PART_CAPTION, value?._coreHandle ?? 0n);
   }
   createCaption() {
-    return tablePart(this, TABLE_PART_CAPTION) ??
-      this.insertBefore(this.ownerDocument.createElementNS(HTML_NS, "caption"), this.firstChild);
+    return tableCreate(this, "table_create_caption");
   }
   deleteCaption() {
-    tablePart(this, TABLE_PART_CAPTION)?.remove();
+    tableChange(this, "table_delete_part", TABLE_PART_CAPTION);
   }
   get tHead() {
     return tablePart(this, TABLE_PART_HEAD);
   }
   set tHead(value) {
-    tableSectionValue(value, "tHead", TABLE_PART_HEAD);
-    this.deleteTHead();
-    if (value != null) this.insertBefore(value, tableAnswer(this, "table_head_position"));
+    tableSectionValue(value, "tHead");
+    tableChange(this, "table_part_set", TABLE_PART_HEAD, value?._coreHandle ?? 0n);
   }
   createTHead() {
-    return tablePart(this, TABLE_PART_HEAD) ??
-      this.insertBefore(this.ownerDocument.createElementNS(HTML_NS, "thead"), tableAnswer(this, "table_head_position"));
+    return tableCreate(this, "table_create_head");
   }
   deleteTHead() {
-    tablePart(this, TABLE_PART_HEAD)?.remove();
+    tableChange(this, "table_delete_part", TABLE_PART_HEAD);
   }
   get tFoot() {
     return tablePart(this, TABLE_PART_FOOT);
   }
   set tFoot(value) {
-    tableSectionValue(value, "tFoot", TABLE_PART_FOOT);
-    this.deleteTFoot();
-    if (value != null) this.appendChild(value);
+    tableSectionValue(value, "tFoot");
+    tableChange(this, "table_part_set", TABLE_PART_FOOT, value?._coreHandle ?? 0n);
   }
   createTFoot() {
-    return tablePart(this, TABLE_PART_FOOT) ?? this.appendChild(this.ownerDocument.createElementNS(HTML_NS, "tfoot"));
+    return tableCreate(this, "table_create_foot");
   }
   deleteTFoot() {
-    tablePart(this, TABLE_PART_FOOT)?.remove();
+    tableChange(this, "table_delete_part", TABLE_PART_FOOT);
   }
   createTBody() {
-    return this.insertBefore(this.ownerDocument.createElementNS(HTML_NS, "tbody"), tableAnswer(this, "table_body_position"));
+    return tableCreate(this, "table_create_body");
   }
-  // insertRow(): the core names the new row's parent (none: a new tbody at
-  // the end of the table) and the row it goes before.
-  insertRow(index = -1) {
-    const core = this._domCore;
-    const parent = core.wrapperFor(core.handle("table_row_insertion", this._coreHandle, toLong(index)));
-    const reference = core.wrapperFor(core.handle("table_row_reference"));
-    const row = this.ownerDocument.createElementNS(HTML_NS, "tr");
-    (parent ?? this.appendChild(this.ownerDocument.createElementNS(HTML_NS, "tbody"))).insertBefore(row, reference);
-    return row;
+  insertRow(index = undefined) {
+    return tableCreate(this, "table_insert_row", toLong(index), index === undefined ? 0 : 1);
   }
   deleteRow(index) {
-    if (arguments.length === 0) {
-      throw new TypeError("Failed to execute 'deleteRow' on 'HTMLTableElement': 1 argument required, but only 0 present.");
-    }
-    const core = this._domCore;
-    core.wrapperFor(core.handle("table_row_at", this._coreHandle, toLong(index)))?.remove();
+    tableChange(this, "table_delete_row", toLong(index), arguments.length === 0 ? 0 : 1);
   }
 }, "html");
+// A table change of the core (table-elements.watpart), with its records
+// and reactions.
+function tableChange(table, exportName, ...args) {
+  table._runTreeOperation(() => table._domCore.status(exportName, table._coreHandle, ...args));
+}
+// A table change that answers the element it creates or finds.
+function tableCreate(table, exportName, ...args) {
+  const core = table._domCore;
+  let handle;
+  table._runTreeOperation(() => {
+    handle = core.handle(exportName, table._coreHandle, ...args);
+  });
+  return core.wrapperFor(handle);
+}
 // A node that a table_* export answers for `table`.
 function tableAnswer(table, exportName, ...args) {
   const core = table._domCore;
@@ -1445,23 +1443,36 @@ function tableAnswer(table, exportName, ...args) {
 function tablePart(table, part) {
   return tableAnswer(table, "table_part", part);
 }
-// The tHead and tFoot setters: the IDL type HTMLTableSectionElement, then
-// the core's part check (table_part_check).
-function tableSectionValue(value, member, part) {
+// The tHead and tFoot setters: the IDL type HTMLTableSectionElement; the
+// core checks the part (table_part_set).
+function tableSectionValue(value, member) {
   if (value == null) return;
   if (!(value instanceof additionalElementInterfaces.HTMLTableSectionElement)) {
     throw new TypeError(`Failed to set the '${member}' property on 'HTMLTableElement': Failed to convert value to 'HTMLTableSectionElement'.`);
   }
-  value._domCore.status("table_part_check", value._coreHandle, part);
 }
 // WebIDL `long`: ToNumber, then ToInt32.
 function toLong(value) {
   return Number(value) | 0;
 }
-// tr.cells (HTML): its td and th children.
+// tr.cells (HTML): its td and th children. A row's cells, a section's
+// rows and their indexes follow HTML 4.9.5, 4.9.8 and 4.9.9; the core
+// makes the changes (table-elements.watpart, kind 1 rows, kind 2 cells).
 export const SDHTMLTableRowElement = createElementInterface(class SDHTMLTableRowElement extends SDHTMLElement {
   get cells() {
     return this._cellsCollection ??= childCollection(this, "td,th");
+  }
+  get rowIndex() {
+    return this._domCore.status("table_child_index", this._coreHandle, 1);
+  }
+  get sectionRowIndex() {
+    return this._domCore.status("table_child_index", this._coreHandle, 2);
+  }
+  insertCell(index = undefined) {
+    return tableCreate(this, "table_child_insert", 2, toLong(index), index === undefined ? 0 : 1);
+  }
+  deleteCell(index) {
+    tableChange(this, "table_child_delete", 2, toLong(index), arguments.length === 0 ? 0 : 1);
   }
 }, "html");
 // map.areas (HTML): the area descendants.
@@ -1543,6 +1554,18 @@ function webIDLLong(value) {
   return +value | 0;
 }
 
+// setPointerCapture, or releasePointerCapture with `release`, of `element`
+// for pointer `pointerId`.
+function pointerCapture(element, pointerId, release) {
+  const controller = nodeMember(element, "ownerDocument")._pointerController;
+  if (controller) {
+    controller.capture(element, pointerId, release);
+    return;
+  }
+  // Without host input no capture batch begins: the steps terminate or throw.
+  element._domCore.status("input_pointer_capture_begin", 0n, element._coreHandle, pointerId, release ? 1 : 0);
+}
+
 function webIDLDouble(value) {
   const number = +value;
   if (!Number.isFinite(number)) throw new TypeError(`Expected a finite double; received ${number}`);
@@ -1606,111 +1629,108 @@ export const SDHTMLSourceElement = createElementInterface(class SDHTMLSourceElem
 
 export const SDHTMLIFrameElement = createElementInterface(class SDHTMLIFrameElement extends SDHTMLElement {}, "html");
 
+// A walker's core record lives as long as the walker, or until a disposal
+// frees the document of its root or its current node, whose references the
+// record holds: the record goes first (releaseDisposedTreeWalkers), and the
+// walker answers no more.
+const liveTreeWalkers = new Set();
+const treeWalkerFinalizer = new FinalizationRegistry((state) => {
+  liveTreeWalkers.delete(state);
+  state.core.status("tree_walker_release", state.handle);
+});
+const treeWalkerState = new WeakMap();
+const treeWalkerCores = new WeakSet();
+function releaseDisposedTreeWalkers(core, documentHandle) {
+  const inDocument = (node) => node === documentHandle || core.handle("node_owner_document", node) === documentHandle;
+  for (const state of liveTreeWalkers) {
+    if (state.core !== core) continue;
+    if (!inDocument(core.handle("tree_walker_root", state.handle)) &&
+      !inDocument(core.handle("tree_walker_current", state.handle))) continue;
+    liveTreeWalkers.delete(state);
+    treeWalkerFinalizer.unregister(state);
+    core.status("tree_walker_release", state.handle);
+  }
+}
+
+// TreeWalker (DOM 6.2): the core keeps the root, the current node and
+// whatToShow and runs each traversal (tree-walker.watpart); the walker
+// calls its filter when a traversal waits for it.
 export class SDTreeWalker {
   constructor(root, whatToShow = 0xFFFFFFFF, filter = null) {
-    this.root = root;
-    this.whatToShow = Number(whatToShow);
-    this.filter = filter;
-    this.currentNode = root;
-  }
-  _bindingTraverse(backwards) {
-    const root = this.root;
     const core = domCoreForWrapper(root) ?? sharedDomCore;
-    const identities = new Map();
-    const values = new Map();
-    const iterators = new Map();
-    let nextIdentity = 0n;
-    const identity = (value) => {
-      let result = identities.get(value);
-      if (result === undefined) {
-        result = ++nextIdentity;
-        identities.set(value, result);
-        values.set(result, value);
-      }
-      return result;
-    };
-    const invocation = core.handle("tree_walk_begin", identity(root));
-    let failed = false;
-    let failure;
-    try {
-      for (;;) {
-        const token = core.handle("tree_walk_next", invocation);
-        if (token === 0n) break;
-        const action = core.status("tree_walk_action", invocation, token);
-        const target = core.handle("tree_walk_target", invocation, token);
-        if (action === TREE_WALK_ACTION_CLOSE) {
-          // IteratorClose preserves the original abrupt completion, including
-          // when the return getter/call itself throws or returns a primitive.
-          try {
-            languageIteratorClose(iterators.get(target), true);
-          } catch {
-            // Native retains the original unwinding order and completion.
-          }
-          core.status("tree_walk_close", invocation, token);
-          iterators.delete(target);
-          continue;
-        }
-        let iteratorIdentity = 0n;
-        let nodeIdentity = 0n;
-        let done = false;
-        let decision = 3;
-        let thrown = false;
-        try {
-          if (action === TREE_WALK_ACTION_CHILDREN) {
-            const record = languageIterator(values.get(target).childNodes ?? []);
-            iteratorIdentity = ++nextIdentity;
-            iterators.set(iteratorIdentity, record);
-          } else if (action === TREE_WALK_ACTION_STEP) {
-            const record = iterators.get(target);
-            done = !languageIteratorStep(record);
-            if (!done) nodeIdentity = identity(record.value);
-          } else {
-            const node = values.get(target);
-            const typeShift = (node.nodeType - 1) | 0;
-            if (core.status("tree_walk_filter", invocation, token, this.whatToShow | 0, typeShift)) {
-              decision = typeof this.filter === "function"
-                ? this.filter(node)
-                : this.filter?.acceptNode?.(node) ?? 1;
-            }
-          }
-        } catch (error) {
-          thrown = true;
-          failed = true;
-          failure = error;
-        }
-        if (thrown) {
-          core.status("tree_walk_throw", invocation, token);
-        } else if (action === TREE_WALK_ACTION_CHILDREN) {
-          core.status("tree_walk_iterator", invocation, token, iteratorIdentity);
-        } else if (action === TREE_WALK_ACTION_STEP) {
-          core.status("tree_walk_item", invocation, token, done ? 1 : 0, nodeIdentity);
-          if (done) iterators.delete(target);
-        } else {
-          core.status("tree_walk_complete", invocation, token,
-            decision === 1 ? 1 : decision === 2 ? 2 : 3);
-        }
-      }
-      if (failed) throw failure;
-      core.status("tree_walk_find_begin", invocation,
-        this.currentNode === this.root ? 1 : 0);
-      for (;;) {
-        const token = core.handle("tree_walk_find_next", invocation);
-        if (token === 0n) break;
-        const node = values.get(core.handle("tree_walk_target", invocation, token));
-        core.status("tree_walk_find_complete", invocation, token,
-          node === this.currentNode ? 1 : 0);
-      }
-      const resultHandle = core.handle("tree_walk_result", invocation, backwards ? 1 : 0);
-      const result = resultHandle === 0n ? null : values.get(resultHandle);
-      if (result !== null) {
-        this.currentNode = result;
-        return this.currentNode;
-      }
-      return null;
-    } finally {
-      core.status("tree_walk_release", invocation);
+    const handle = core.handle("tree_walker_create", root._coreHandle, Number(whatToShow) >>> 0);
+    const state = { core, handle };
+    treeWalkerState.set(this, { core, handle, filter });
+    liveTreeWalkers.add(state);
+    treeWalkerFinalizer.register(this, state, state);
+    if (!treeWalkerCores.has(core)) {
+      treeWalkerCores.add(core);
+      core.documentPredisposalListeners.add((documentHandle) => releaseDisposedTreeWalkers(core, documentHandle));
     }
   }
+  get root() {
+    const { core, handle } = treeWalkerState.get(this);
+    return core.wrapperFor(core.handle("tree_walker_root", handle));
+  }
+  get whatToShow() {
+    const { core, handle } = treeWalkerState.get(this);
+    return core.status("tree_walker_what_to_show", handle) >>> 0;
+  }
+  get filter() {
+    return treeWalkerState.get(this).filter;
+  }
+  get currentNode() {
+    const { core, handle } = treeWalkerState.get(this);
+    return core.wrapperFor(core.handle("tree_walker_current", handle));
+  }
+  set currentNode(node) {
+    const { core, handle } = treeWalkerState.get(this);
+    core.status("tree_walker_current_set", handle, ensureNode(node)._coreHandle);
+  }
+  parentNode() { return this._traverse(TREE_WALKER_PARENT_NODE); }
+  firstChild() { return this._traverse(TREE_WALKER_FIRST_CHILD); }
+  lastChild() { return this._traverse(TREE_WALKER_LAST_CHILD); }
+  previousSibling() { return this._traverse(TREE_WALKER_PREVIOUS_SIBLING); }
+  nextSibling() { return this._traverse(TREE_WALKER_NEXT_SIBLING); }
+  previousNode() { return this._traverse(TREE_WALKER_PREVIOUS_NODE); }
+  nextNode() { return this._traverse(TREE_WALKER_NEXT_NODE); }
+  // One traversal: each node that it waits to filter goes to the filter (a
+  // NodeFilter callback interface, WebIDL), whose answer, an unsigned
+  // short, the core takes. A filter that throws ends the traversal.
+  _traverse(operation) {
+    const { core, handle, filter } = treeWalkerState.get(this);
+    let status = core.status("tree_walker_begin", handle, operation);
+    while (status === TREE_WALKER_FILTER) {
+      const node = core.wrapperFor(core.handle("tree_walker_candidate", handle));
+      let decision;
+      try {
+        decision = callNodeFilter(filter, node);
+      } catch (error) {
+        core.status("tree_walker_abort", handle);
+        throw error;
+      }
+      status = core.status("tree_walker_decide", handle, decision);
+    }
+    return core.wrapperFor(core.handle("tree_walker_answer", handle));
+  }
+}
+
+// The answer of NodeFilter `filter` for `node` (WebIDL "call a user
+// object's operation"): a callable filter is called with an undefined
+// this, another object's acceptNode with the object as this. Null accepts.
+function callNodeFilter(filter, node) {
+  if (filter === null || filter === undefined) return 1;
+  let result;
+  if (typeof filter === "function") {
+    result = Reflect.apply(filter, undefined, [node]);
+  } else {
+    const acceptNode = filter.acceptNode;
+    if (typeof acceptNode !== "function") {
+      throw new TypeError(`NodeFilter: acceptNode is ${typeof acceptNode}, not a function`);
+    }
+    result = Reflect.apply(acceptNode, filter, [node]);
+  }
+  return (Number(result) >>> 0) & 0xFFFF;
 }
 
 // Delivers the records of the selectedcontent updates of `core`, in a
@@ -1722,6 +1742,14 @@ function dispatchSelectedContentRecords(core) {
 // The wrapper of a node of document `ownerHandle` (node_owner_document).
 function wrapOwnedNode(core, nodeHandle, ownerHandle) {
   if (ownerHandle === 0n) {
+    // A document that the core made, which no wrapper made (a drone's
+    // DOMImplementation): its wrapper, without a browsing context.
+    if (core.status("node_type", nodeHandle) === 9) {
+      return new SDDocument({
+        core, handle: nodeHandle, url: core.string("document_url", nodeHandle),
+        xmlDocument: core.status("document_is_xml", nodeHandle) === 1, browsingContext: false,
+      });
+    }
     throw new Error(`Missing document wrapper for handle ${nodeHandle}`);
   }
   const node = wrapExistingNode(core, nodeHandle, core.wrapperFor(ownerHandle));
@@ -1756,14 +1784,18 @@ export class SDDocument extends SDNode {
     enterRealm = null,
     clock = null,
     browsingContext = true,
+    handle: existingHandle = null,
   } = {}) {
     const normalizedURL = new URL(url).href;
     if (fontRegistry && fontRegistry.core !== core) {
       throw new TypeError("The font registry belongs to a different renderer core");
     }
-    const handle = core.createDocument(normalizedURL, Boolean(xmlDocument));
+    // A document that the core made (a drone's DOMImplementation) gets its
+    // wrapper when the page first meets it; whoever made it keeps it, so its
+    // wrapper's end does not dispose of it.
+    const handle = existingHandle ?? core.createDocument(normalizedURL, Boolean(xmlDocument));
     super(9, "#document", null, { core, handle });
-    core.registerDocumentWrapper(this, handle);
+    if (existingHandle === null) core.registerDocumentWrapper(this, handle);
     // A core-owned callback must not capture this constructor's context:
     // its selection callback retains the document in that same context.
     core.wrapperFactory ??= wrapOwnedNode.bind(null, core);
@@ -1792,7 +1824,7 @@ export class SDDocument extends SDNode {
     // session; a document without a host refuses its first demand. A demand
     // that names no base resolves against the document base URL at the time
     // of the demand, so a <base> element applies.
-    this._resources = createDocumentResourceLoader({ host, documentURL: normalizedURL });
+    this._resources = createDocumentResourceLoader({ host, documentURL: normalizedURL, settleInTask: (promise) => settleInDocumentTask(this, promise) });
     this._resolveResource = (demand) =>
       this._resources.resolveResource(
         demand.baseURL === undefined ? { ...demand, baseURL: this.baseURI } : demand,
@@ -1821,6 +1853,10 @@ export class SDDocument extends SDNode {
     // failures here so they fail the session loudly instead of escaping
     // as an unobserved worker error (silence in a browser worker).
     this._reportException = reportException;
+    // The host's callback: a document with scripts reports each uncaught
+    // exception, unhandled rejection and failed script load of its page to
+    // it, after the page's own listeners (src/dom/scripts.js).
+    this._hostReportException = reportException;
     // The entry into the realm of this document's classic scripts
     // (`enterDocumentRealm` in src/dom/document-realm.js), given by the code
     // that makes a document with a window. A document without one, such as
@@ -1830,36 +1866,66 @@ export class SDDocument extends SDNode {
     // The document's clock (src/dom/document-clock.js): the clock its host
     // injected, or null until the page begins and fixes one.
     this._clock = clock;
-    this.customElements = customElements ?? new CustomElementRegistry({
+    // The document's registry, which its window's customElements gives
+    // (component-globals.js).
+    this._customElements = customElements ?? new CustomElementRegistry({
       core,
       supportedBuiltIns: new Map([["button", SDHTMLButtonElement]]),
-      ...(reportException ? { reportException } : {}),
+      // A reaction's exception goes to the document's current reporter,
+      // which its scripts replace (src/dom/scripts.js).
+      ...(reportException ? { reportException: (error) => this._reportException(error) } : {}),
     });
     this._canvasContexts = new Set();
     // HTML, "look up a custom element definition": a document without a
     // browsing context (from DOMParser or DOMImplementation) finds no
     // definition, so the core keeps no registry for it.
     if (browsingContext) this.customElements._registerDocument(this);
+    concealHostState(this);
+    // The host state that the document's surfaces, input, scripts and
+    // page globals give it later (sandom-dom.js, input-controller.js,
+    // render-surface.js, attach.js, scripts.js, document-realm.js,
+    // component-environment.js, component-globals.js, highlights.js,
+    // offscreen-canvas.js).
+    defineHostSlots(this, {
+      _sandomSceneRendererRuntime: undefined,
+      _pointerController: undefined,
+      _editingCommands: undefined,
+      _liveRenderSurfaces: undefined,
+      _preferredCanvasDevicePending: undefined,
+      _scriptProcessing: undefined,
+      _componentEnvironment: undefined,
+      _offscreenCanvasConstructor: undefined,
+      _reevaluateMediaQueryLists: undefined,
+      _documentTimers: undefined,
+      _pendingAnimationFrameCallbacks: undefined,
+      _cssNamespace: undefined,
+      _realm: undefined,
+      _rasterPlanRecorders: undefined,
+      _componentRenderSurface: undefined,
+      _resizeObservers: undefined,
+      _intersectionObservers: undefined,
+    });
     if (new.target === SDDocument) {
       Object.setPrototypeOf(this, xmlDocument ? SDXMLDocument.prototype : SDHTMLDocument.prototype);
     }
   }
-  // A new Attr of this document, owned by no element. The core makes Attr
-  // nodes only on an element, so a scratch element of this document carries
-  // it and lets it go; setAttribute and setAttributeNS check the name as
-  // these do.
+  // A new event of the interface that `interfaceName` names, which
+  // initEvent() initializes (DOM "createEvent(interface)").
+  createEvent(interfaceName) {
+    return arguments.length < 1 ? createLegacyEvent() : createLegacyEvent(interfaceName);
+  }
+  // A new Attr of this document, owned by no element
+  // (document_create_attribute, document_create_attribute_ns).
   createAttribute(localName) {
-    let name = String(localName);
-    if (!this._xmlDocument) name = name.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
-    const carrier = this.createElementNS(null, "carrier");
-    carrier.setAttribute(name, "");
-    return carrier.removeAttributeNode(carrier.getAttributeNode(name));
+    const name = String(localName);
+    return this._transportAttributeNode("document_create_attribute", () => this._domCore.input(name));
   }
   createAttributeNS(namespace, qualifiedName) {
-    const carrier = this.createElementNS(null, "carrier");
-    carrier.setAttributeNS(namespace, qualifiedName, "");
-    const attribute = carrier.attributes.item(0);
-    return carrier.removeAttributeNode(attribute);
+    const core = this._domCore;
+    const namespaceText = namespace === null || namespace === undefined ? "" : String(namespace);
+    const name = String(qualifiedName);
+    return this._transportAttributeNode("document_create_attribute_ns",
+      () => [...core.input(namespaceText), ...core.input(name)]);
   }
   get _xmlDocument() {
     return this._domCore.isXmlDocument(this._coreHandle);
@@ -1887,6 +1953,9 @@ export class SDDocument extends SDNode {
       value.customElements = this.customElements;
     }
   }
+  // The document's custom element registry (host state, which the window's
+  // customElements exposes).
+  get customElements() { return this._customElements; }
   get readyState() {
     return documentReadyState(this);
   }
@@ -2046,6 +2115,13 @@ function elementCreationIs(options) {
   return is === undefined ? null : String(is);
 }
 
+// Document.createAttribute and createAttributeNS (its catalog), and the
+// own members of Text and ShadowRoot.
+recordInstalledBinding(SDDocument.prototype, "DocumentAttributeFields");
+recordInstalledBinding(SDTextNode.prototype, "TextFields");
+recordInstalledBinding(SDDocument.prototype, "DocumentStateFields");
+recordInstalledBinding(SDTreeWalker.prototype, "TreeWalkerFields");
+recordInstalledBinding(SDShadowRoot.prototype, "ShadowRootFields");
 export class SDHTMLDocument extends SDDocument {}
 export class SDXMLDocument extends SDDocument {}
 
@@ -2109,17 +2185,69 @@ Object.defineProperties(additionalElementInterfaces.HTMLProgressElement.prototyp
   },
   labels: gaugeLabels,
 });
-for (const constructor of [additionalElementInterfaces.HTMLStyleElement, additionalElementInterfaces.SVGStyleElement]) {
-  Object.defineProperty(constructor.prototype, "disabled", {
+// A table section's rows and a cell's index (HTML 4.9.5, 4.9.9), as the
+// row's members above.
+Object.defineProperties(additionalElementInterfaces.HTMLTableSectionElement.prototype, {
+  rows: {
     get() {
-      return Boolean(this._domCore.status("scope_style_element_disabled", this._coreHandle, 0, 0));
-    },
-    set(value) {
-      this._domCore.status("scope_style_element_disabled", this._coreHandle, 1, value ? 1 : 0);
+      return this._rowsCollection ??= childCollection(this, "tr");
     },
     enumerable: true,
     configurable: true,
-  });
+  },
+  insertRow: {
+    value: function insertRow(index = undefined) {
+      return tableCreate(this, "table_child_insert", 1, toLong(index), index === undefined ? 0 : 1);
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  },
+  deleteRow: {
+    value: function deleteRow(index) {
+      tableChange(this, "table_child_delete", 1, toLong(index), arguments.length === 0 ? 0 : 1);
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  },
+});
+Object.defineProperty(additionalElementInterfaces.HTMLTableCellElement.prototype, "cellIndex", {
+  get() {
+    return this._domCore.status("table_child_index", this._coreHandle, 3);
+  },
+  enumerable: true,
+  configurable: true,
+});
+// The form controls' and tables' members that this file and form-dom.js
+// install outside the bindings, as the core serves them (their catalogs).
+for (const [prototype, catalog] of [
+  [SDHTMLButtonElement.prototype, "HTMLButtonElementFormFields"],
+  [SDHTMLInputElement.prototype, "HTMLInputElementFormFields"],
+  [SDHTMLSelectElement.prototype, "HTMLSelectElementFormFields"],
+  [SDHTMLTextAreaElement.prototype, "HTMLTextAreaElementFormFields"],
+  [SDHTMLFieldSetElement.prototype, "HTMLFieldSetElementFormFields"],
+  [SDHTMLOutputElement.prototype, "HTMLOutputElementFormFields"],
+  [SDHTMLFormElement.prototype, "HTMLFormElementFormFields"],
+  [SDHTMLLabelElement.prototype, "HTMLLabelElementFormFields"],
+  [SDHTMLOptionElement.prototype, "HTMLOptionElementFormFields"],
+  [SDHTMLDataListElement.prototype, "HTMLDataListElementFormFields"],
+  [SDHTMLMapElement.prototype, "HTMLMapElementFormFields"],
+  [additionalElementInterfaces.HTMLMeterElement.prototype, "HTMLMeterElementFormFields"],
+  [additionalElementInterfaces.HTMLProgressElement.prototype, "HTMLProgressElementFormFields"],
+  [additionalElementInterfaces.HTMLLIElement.prototype, "HTMLLIElementFormFields"],
+  [SDHTMLScriptElement.prototype, "HTMLScriptElementFormFields"],
+  [SDHTMLTableElement.prototype, "HTMLTableElementTableFields"],
+  [SDHTMLElement.prototype, "HTMLElementEditingFields"],
+  [SDHTMLCanvasElement.prototype, "HTMLCanvasElementFields"],
+  [SDHTMLTableRowElement.prototype, "HTMLTableRowElementTableFields"],
+  [additionalElementInterfaces.HTMLTableSectionElement.prototype, "HTMLTableSectionElementTableFields"],
+  [additionalElementInterfaces.HTMLTableCellElement.prototype, "HTMLTableCellElementTableFields"],
+]) {
+  recordInstalledBinding(prototype, catalog);
+}
+for (const constructor of [additionalElementInterfaces.HTMLStyleElement, additionalElementInterfaces.SVGStyleElement]) {
+  installStyleElementDisabledBindings({}, constructor.prototype);
 }
 Object.defineProperty(SDHTMLSelectElement.prototype, "remove", {
   value: function remove(index) {
@@ -2149,6 +2277,11 @@ for (const [name, interfaceObject] of Object.entries({
   HTMLTableElement: SDHTMLTableElement, HTMLTableRowElement: SDHTMLTableRowElement,
   HTMLMapElement: SDHTMLMapElement, HTMLAnchorElement: SDHTMLAnchorElement,
 })) {
+  // An interface object's name is the interface's identifier (Web IDL
+  // §3.7): libraries tell nodes apart by `constructor.name` (pretty-format
+  // prints a "Text" node as text, and any other object property by
+  // property).
+  Object.defineProperty(interfaceObject, "name", { value: name, configurable: true });
   Object.defineProperty(interfaceObject.prototype, Symbol.toStringTag, { value: name, configurable: true });
 }
 
@@ -2265,6 +2398,7 @@ for (const constructor of [additionalElementInterfaces.HTMLDetailsElement, addit
   installOpenElementBindings({}, constructor.prototype);
 }
 installDialogBindings(topLayerBindingRuntime, additionalElementInterfaces.HTMLDialogElement.prototype);
+installMediaElementBindings(mediaElementRuntime, additionalElementInterfaces.HTMLMediaElement.prototype);
 installPopoverBindings(topLayerBindingRuntime, SDHTMLElement.prototype);
 for (const constructor of [SDHTMLButtonElement, SDHTMLInputElement]) {
   installPopoverTargetBindings(topLayerBindingRuntime, constructor.prototype);
@@ -2299,7 +2433,6 @@ installAttributeReflections({
   HTMLTableElement: SDHTMLTableElement, HTMLTableRowElement: SDHTMLTableRowElement, HTMLTextAreaElement: SDHTMLTextAreaElement,
 });
 installHTMLElementActivationBindings(activationRuntime, SDHTMLElement.prototype);
-installTreeWalkerBindings({}, SDTreeWalker.prototype);
 installHTMLElementBindings({ getEventHandler, setEventHandler }, SDHTMLElement.prototype);
 installSVGElementBindings({ getEventHandler, setEventHandler }, SDSVGElement.prototype);
 // After the bindings above, whose handler members these replace: the

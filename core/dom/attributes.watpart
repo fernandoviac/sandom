@@ -184,12 +184,6 @@
           (i32.const 1) (i32.const 0x03600100) (i32.const 24)
           (local.get $qualifiedPointer) (local.get $qualifiedLength))
         (return (i32.const 0))))
-    (if (i32.eqz (local.get $qualifiedLength))
-      (then
-        (call $setError
-          (i32.const 1) (i32.const 0x036001c0) (i32.const 27)
-          (i32.const 0) (i32.const 0))
-        (return (i32.const 0))))
     (local.set $lowercase (i32.and (i32.eqz (local.get $byNamespace))
       (call $elementUsesHtmlNames (local.get $node))))
     (local.set $separator (i32.const -1))
@@ -223,6 +217,26 @@
         (else (i32.sub
           (local.get $qualifiedLength)
           (i32.add (local.get $separator) (i32.const 1))))))
+    ;; A namespaced name (DOM, validate and extract): the prefix is a valid
+    ;; namespace prefix, and the local name stops at the next colon, so the
+    ;; qualified name is the prefix, a colon and the local name.
+    (if (i32.ne (local.get $separator) (i32.const -1))
+      (then
+        (local.set $index (i32.const 0))
+        (block $localDone
+          (loop $localBytes
+            (br_if $localDone (i32.ge_u (local.get $index) (local.get $localLength)))
+            (if (i32.eq (i32.load8_u (i32.add (local.get $localPointer) (local.get $index))) (i32.const 58))
+              (then
+                (local.set $localLength (local.get $index))
+                (br $localDone)))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $localBytes)))
+        (local.set $qualifiedLength (i32.add (i32.add (local.get $separator) (i32.const 1)) (local.get $localLength)))
+        (if (i32.eqz (call $attributeNameValid (local.get $qualifiedPointer) (local.get $separator) (i32.const 1)))
+          (then (return (i32.const 0))))))
+    (if (i32.eqz (call $attributeNameValid (local.get $localPointer) (local.get $localLength) (i32.const 0)))
+      (then (return (i32.const 0))))
     (local.set $attribute
       (if (result i32) (local.get $byNamespace)
         (then (call $findAttributeByNamespace (local.get $node)
@@ -370,7 +384,7 @@
 
   ;; setAttributeNS: the attribute with the namespace and local name of the
   ;; validated qualified name changes, else a new one is appended.
-  (func (export "attribute_set_ns")
+  (func $attributeSetNamespaced (export "attribute_set_ns")
     (param $handle i64)
     (param $namespacePointer i32) (param $namespaceLength i32)
     (param $qualifiedPointer i32) (param $qualifiedLength i32)
@@ -458,6 +472,32 @@
   ;; it is present. The change runs and enters the document log as
   ;; attribute_set or attribute_remove does; no change logs nothing. 1 when
   ;; the attribute is present after it, 0 when absent or with the error.
+  ;; Whether [$pointer, $pointer + $length) is a valid attribute local name
+  ;; (DOM): not empty, without ASCII whitespace (TAB, LF, FF, CR, SPACE), NULL, "/", "=" or ">"; or,
+  ;; with $prefix 1, a valid namespace prefix, where "=" is allowed. Without
+  ;; it, an InvalidCharacterError that names the name.
+  (func $attributeNameValid (param $pointer i32) (param $length i32) (param $prefix i32) (result i32)
+    (local $index i32) (local $byte i32) (local $message i32)
+    (if (local.get $length)
+      (then
+        (block $invalid
+          (loop $bytes
+            (if (i32.ge_u (local.get $index) (local.get $length)) (then (return (i32.const 1))))
+            (local.set $byte (i32.load8_u (i32.add (local.get $pointer) (local.get $index))))
+            (br_if $invalid (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 0x20)) (i32.eqz (local.get $byte)))
+              (i32.or (i32.and (i32.and (i32.ge_u (local.get $byte) (i32.const 0x09)) (i32.le_u (local.get $byte) (i32.const 0x0d)))
+                (i32.ne (local.get $byte) (i32.const 0x0b)))
+                (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 0x2f)) (i32.eq (local.get $byte) (i32.const 0x3e)))
+                  (i32.and (i32.eqz (local.get $prefix)) (i32.eq (local.get $byte) (i32.const 0x3d)))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 1)))
+            (br $bytes)))))
+    ;; The message, then the name.
+    (local.set $message (call $allocateTransient (i32.add (local.get $length) (i32.const 33))))
+    (memory.copy (local.get $message) (i32.const 0x036e38e0) (i32.const 33))
+    (memory.copy (i32.add (local.get $message) (i32.const 33)) (local.get $pointer) (local.get $length))
+    (call $setErrorRaw (global.get $ERROR_KIND_INVALID_CHARACTER) (local.get $message) (i32.add (local.get $length) (i32.const 33)))
+    (i32.const 0))
+
   (func $attributeToggle (export "attribute_toggle")
     (param $handle i64) (param $namePointer i32) (param $nameLength i32) (param $force f64)
     (result i32)
@@ -468,6 +508,8 @@
     (call $startRecords)
     (local.set $node (call $requireNode (local.get $handle)))
     (if (i32.eqz (local.get $node)) (then (call $logLeave (i32.const 0)) (return (i32.const 0))))
+    (if (i32.eqz (call $attributeNameValid (local.get $namePointer) (local.get $nameLength) (i32.const 0)))
+      (then (call $logLeave (i32.const 0)) (return (i32.const 0))))
     (local.set $present (i32.ne (call $findAttribute (local.get $node) (local.get $namePointer) (local.get $nameLength))
       (i32.const 0)))
     (if (i32.and (f64.ne (local.get $force) (f64.const 0)) (i32.eqz (local.get $present)))
@@ -660,6 +702,29 @@
     (local.set $log (call $logEnter (local.get $handle)))
     (if (i32.lt_s (local.get $log) (i32.const 0)) (then (call $logLeave (i32.const 0)) (return (i32.const 0))))
     (call $beginOperation)
+    (call $startRecords)
+    (local.set $result (call $removeElementAttributeNamespaced (local.get $handle)
+      (local.get $namespacePointer) (local.get $namespaceLength)
+      (local.get $localPointer) (local.get $localLength)))
+    (local.set $ok (i32.and (i32.ne (local.get $result) (i32.const 0)) (i32.eqz (global.get $errorKind))))
+    (if (i32.and (local.get $log) (local.get $ok))
+      (then
+        (call $logOpcode (global.get $DOM_BATCH_REMOVE_ATTRIBUTE_NS))
+        (call $logNode (local.get $handle))
+        (call $logString (local.get $namespacePointer) (local.get $namespaceLength))
+        (call $logString (local.get $localPointer) (local.get $localLength))
+        (call $logOpcodeEnd)))
+    (call $logLeave (local.get $ok))
+    (local.get $result))
+  ;; attribute_remove_ns inside an operation that began, with $log the
+  ;; answer of its logEnter: the records start, the removal runs and the log
+  ;; keeps it.
+  (func $attributeRemoveNamespacedLogged (param $log i32)
+    (param $handle i64)
+    (param $namespacePointer i32) (param $namespaceLength i32)
+    (param $localPointer i32) (param $localLength i32)
+    (result i32)
+    (local $result i32) (local $ok i32)
     (call $startRecords)
     (local.set $result (call $removeElementAttributeNamespaced (local.get $handle)
       (local.get $namespacePointer) (local.get $namespaceLength)
@@ -978,11 +1043,11 @@
 
   ;; The modes of token_list_update; the force of a toggle is
   ;; TOKEN_FORCE_OMITTED, 0 false or 1 true.
-  (global $TOKEN_ADD i32 (i32.const 1))
-  (global $TOKEN_REMOVE i32 (i32.const 2))
-  (global $TOKEN_TOGGLE i32 (i32.const 3))
-  (global $TOKEN_REPLACE i32 (i32.const 4))
-  (global $TOKEN_FORCE_OMITTED i32 (i32.const -1))
+  (global $TOKEN_ADD i32 (i32.const 1)) (; host ;)
+  (global $TOKEN_REMOVE i32 (i32.const 2)) (; host ;)
+  (global $TOKEN_TOGGLE i32 (i32.const 3)) (; host ;)
+  (global $TOKEN_REPLACE i32 (i32.const 4)) (; host ;)
+  (global $TOKEN_FORCE_OMITTED i32 (i32.const -1)) (; host ;)
   ;; The tokens are UTF-8 strings, each followed by byte FF
   ;; (absent from UTF-8); $count is their number: any for add and remove,
   ;; 1 for toggle, 2 for replace. Every token is validated before the set
@@ -991,8 +1056,8 @@
   ;; serialized set, which the host writes to the attribute. As in Chrome
   ;; (whatwg/dom#462), add always writes and the other operations write only
   ;; to a present attribute.
-  (global $TOKEN_RESULT i32 (i32.const 1))
-  (global $TOKEN_RESULT_WRITE i32 (i32.const 2))
+  (global $TOKEN_RESULT i32 (i32.const 1)) (; host ;)
+  (global $TOKEN_RESULT_WRITE i32 (i32.const 2)) (; host ;)
   (func $tokenListUpdate (export "token_list_update") (param $handle i64) (param $namePointer i32) (param $nameLength i32)
     (param $mode i32) (param $force i32) (param $tokensPointer i32) (param $tokensLength i32) (param $count i32)
     (result i32)
@@ -1372,8 +1437,20 @@
   ;; $pointer ($length 0 is the null prefix): 1 with the namespace in the
   ;; standard output, 0 for null.
   (func (export "node_lookup_namespace") (param $handle i64) (param $pointer i32) (param $length i32) (result i32)
-    (local $index i32) (local $node i32) (local $attribute i32)
     (call $beginOperation)
+    (call $nodeLookupNamespace (local.get $handle) (local.get $pointer) (local.get $length)))
+
+  ;; isDefaultNamespace (DOM): 1 when the namespace at $pointer ($length 0
+  ;; is null) is the one that the null prefix locates, else 0.
+  (func (export "node_is_default_namespace") (param $handle i64) (param $pointer i32) (param $length i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $nodeLookupNamespace (local.get $handle) (i32.const 0) (i32.const 0)))
+      (then (return (i32.eqz (local.get $length)))))
+    (call $stringsEqual (global.get $outputPointer) (global.get $outputLength) (local.get $pointer) (local.get $length)))
+
+  ;; node_lookup_namespace inside an operation that began.
+  (func $nodeLookupNamespace (param $handle i64) (param $pointer i32) (param $length i32) (result i32)
+    (local $index i32) (local $node i32) (local $attribute i32)
     (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
     (local.set $index (call $lookupElement (i32.wrap_i64 (local.get $handle))))
     (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
@@ -1468,6 +1545,19 @@
     (call $handleForIndex
       (call $attributeNodeMaterialize (i32.wrap_i64 (local.get $handle)) (local.get $attribute))))
 
+  ;; NamedNodeMap.item (DOM 4.9.1): the Attr of element $handle's attribute
+  ;; at $index (a WebIDL unsigned long), 0 for an index past the list.
+  (func (export "attribute_node_item") (param $handle i64) (param $index i32) (result i64)
+    (local $node i32) (local $attribute i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (if (i32.ge_u (local.get $index) (i32.load offset=92 (local.get $node))) (then (return (i64.const 0))))
+    (local.set $attribute (call $attributeAtIndex (local.get $node) (local.get $index)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i64.const 0))))
+    (call $handleForIndex
+      (call $attributeNodeMaterialize (i32.wrap_i64 (local.get $handle)) (local.get $attribute))))
+
   (func $requireAttributeNode (param $handle i64) (result i32)
     (local $node i32)
     (local.set $node (call $requireNode (local.get $handle)))
@@ -1479,6 +1569,179 @@
     (local.get $node))
   (data (i32.const 0x036afe80) "operation requires an Attr")
   (data (i32.const 0x036afeb0) "Attr has another owner; remove it before attachment")
+
+  ;; 0x036e3880: the texts of the NotFoundErrors below (0x036e3880 41,
+  ;; 0x036e38a9 36); 0x036e38cd: "carrier" (7).
+  (data (i32.const 0x036e3880) "the element has no attribute of that namethe Attr is owned by another element")
+
+  ;; The Attr of element $handle's first attribute of qualified name
+  ;; [$pointer, +$length), with the lowercasing of an HTML element of an HTML
+  ;; document (NamedNodeMap.getNamedItem, Element.getAttributeNode): its
+  ;; handle, 0 for none.
+  (func (export "attribute_node_named") (param $handle i64) (param $pointer i32) (param $length i32) (result i64)
+    (local $node i32) (local $attribute i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (return (i64.const 0))))
+    (local.set $attribute (call $findAttribute (local.get $node) (local.get $pointer) (local.get $length)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i64.const 0))))
+    (call $handleForIndex (call $attributeNodeMaterialize (i32.wrap_i64 (local.get $handle)) (local.get $attribute))))
+
+  ;; The Attr of element $handle's attribute of namespace [$namespace,
+  ;; +$namespaceLength) (empty for null) and local name [$local,
+  ;; +$localLength) (NamedNodeMap.getNamedItemNS, Element.getAttributeNodeNS):
+  ;; its handle, 0 for none.
+  (func (export "attribute_node_named_ns") (param $handle i64) (param $namespace i32) (param $namespaceLength i32)
+    (param $local i32) (param $localLength i32) (result i64)
+    (local $node i32) (local $attribute i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (local.set $attribute (call $findAttributeByNamespace (local.get $node) (local.get $namespace) (local.get $namespaceLength)
+      (local.get $local) (local.get $localLength)))
+    (if (i32.eqz (local.get $attribute)) (then (return (i64.const 0))))
+    (call $handleForIndex (call $attributeNodeMaterialize (i32.wrap_i64 (local.get $handle)) (local.get $attribute))))
+
+  ;; Removes Attr $attribute from element $handle (its namespace and local
+  ;; name, attribute_remove_ns) and answers it.
+  (func $attributeNodeTake (param $handle i64) (param $attribute i64) (result i64)
+    (local $node i32) (local $namespace i32) (local $namespaceLength i32) (local $local i32) (local $localLength i32)
+    (local $log i32)
+    (local.set $node (call $requireAttributeNode (local.get $attribute)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (local.set $namespace (i32.load offset=60 (local.get $node)))
+    (local.set $namespaceLength (i32.load offset=64 (local.get $node)))
+    (local.set $local (i32.load offset=52 (local.get $node)))
+    (local.set $localLength (i32.load offset=56 (local.get $node)))
+    (local.set $log (call $logEnter (local.get $handle)))
+    (if (i32.lt_s (local.get $log) (i32.const 0)) (then (call $logLeave (i32.const 0)) (return (i64.const 0))))
+    (drop (call $attributeRemoveNamespacedLogged (local.get $log) (local.get $handle) (local.get $namespace)
+      (local.get $namespaceLength) (local.get $local) (local.get $localLength)))
+    (if (global.get $errorKind) (then (return (i64.const 0))))
+    (local.get $attribute))
+
+  ;; NamedNodeMap.removeNamedItem: removes element $handle's attribute of
+  ;; qualified name [$pointer, +$length) and answers its Attr; a
+  ;; NotFoundError without one.
+  (func (export "attribute_node_remove_named") (param $handle i64) (param $pointer i32) (param $length i32) (result i64)
+    (local $node i32) (local $attribute i32) (local $taken i64)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (return (i64.const 0))))
+    (local.set $attribute (call $findAttribute (local.get $node) (local.get $pointer) (local.get $length)))
+    (if (i32.eqz (local.get $attribute))
+      (then (call $setError (global.get $ERROR_KIND_NOT_FOUND) (i32.const 0x036e3880) (i32.const 41) (i32.const 0) (i32.const 0))
+        (return (i64.const 0))))
+    (local.set $taken (call $handleForIndex (call $attributeNodeMaterialize (i32.wrap_i64 (local.get $handle)) (local.get $attribute))))
+    (call $attributeNodeTake (local.get $handle) (local.get $taken)))
+
+  ;; NamedNodeMap.removeNamedItemNS: as attribute_node_remove_named for the
+  ;; attribute of a namespace (empty for null) and a local name.
+  (func (export "attribute_node_remove_ns") (param $handle i64) (param $namespace i32) (param $namespaceLength i32)
+    (param $local i32) (param $localLength i32) (result i64)
+    (local $node i32) (local $attribute i32) (local $taken i64)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (local.set $attribute (call $findAttributeByNamespace (local.get $node) (local.get $namespace) (local.get $namespaceLength)
+      (local.get $local) (local.get $localLength)))
+    (if (i32.eqz (local.get $attribute))
+      (then (call $setError (global.get $ERROR_KIND_NOT_FOUND) (i32.const 0x036e3880) (i32.const 41) (i32.const 0) (i32.const 0))
+        (return (i64.const 0))))
+    (local.set $taken (call $handleForIndex (call $attributeNodeMaterialize (i32.wrap_i64 (local.get $handle)) (local.get $attribute))))
+    (call $attributeNodeTake (local.get $handle) (local.get $taken)))
+
+  ;; Element.removeAttributeNode: removes Attr $attribute of element $handle
+  ;; and answers it; a NotFoundError for an Attr that another element or
+  ;; none owns.
+  (func (export "attribute_node_remove") (param $handle i64) (param $attribute i64) (result i64)
+    (local $node i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i64.const 0))))
+    (local.set $node (call $requireAttributeNode (local.get $attribute)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (if (i32.ne (i32.load offset=236 (local.get $node)) (i32.wrap_i64 (local.get $handle)))
+      (then (call $setError (global.get $ERROR_KIND_NOT_FOUND) (i32.const 0x036e38a9) (i32.const 36) (i32.const 0) (i32.const 0))
+        (return (i64.const 0))))
+    (call $attributeNodeTake (local.get $handle) (local.get $attribute)))
+
+  ;; Attr.specified: true for every Attr (DOM 4.9.2). 1, or 0 with the error
+  ;; set for a node that is not an Attr.
+  (func (export "attribute_node_specified") (param $handle i64) (result i32)
+    (call $beginOperation)
+    (i32.ne (call $requireAttributeNode (local.get $handle)) (i32.const 0)))
+
+  ;; Document.createAttribute (DOM 4.5): a new Attr of document $document
+  ;; owned by no element, of local name [$pointer, +$length), in ASCII
+  ;; lowercase in an HTML document, after the name check of setAttribute.
+  ;; A scratch element of the document carries it until it is detached.
+  ;; Its handle, 0 with the error set.
+  (func (export "document_create_attribute") (param $document i64) (param $pointer i32) (param $length i32) (result i64)
+    (local $name i32) (local $index i32) (local $byte i32) (local $carrier i64) (local $node i32) (local $attribute i32)
+    (local $handle i64)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i64.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (return (i64.const 0))))
+    ;; The name's copy outlives the carrier's creation, whose allocations
+    ;; can take the input's memory.
+    (local.set $name (call $allocate (i32.add (local.get $length) (i32.const 1))))
+    (memory.copy (local.get $name) (local.get $pointer) (local.get $length))
+    (if (i32.eqz (call $documentXml (local.get $document)))
+      (then
+        (block $done (loop $bytes
+          (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+          (local.set $byte (i32.load8_u (i32.add (local.get $name) (local.get $index))))
+          (if (i32.and (i32.ge_u (local.get $byte) (i32.const 65)) (i32.le_u (local.get $byte) (i32.const 90)))
+            (then (i32.store8 (i32.add (local.get $name) (local.get $index)) (i32.add (local.get $byte) (i32.const 32)))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (br $bytes)))))
+    (local.set $carrier (call $attributeCarrier (local.get $document)))
+    (if (i64.eqz (local.get $carrier)) (then (call $free (local.get $name)) (return (i64.const 0))))
+    (drop (call $setElementAttribute (local.get $carrier) (i32.const 0) (i32.const 0) (local.get $name) (local.get $length)
+      (i32.const 0) (i32.const 0) (i32.const 0)))
+    (call $free (local.get $name))
+    (if (global.get $errorKind) (then (return (i64.const 0))))
+    (call $attributeCarrierTake (local.get $carrier)))
+
+  ;; Document.createAttributeNS (DOM 4.5): as document_create_attribute for
+  ;; the namespace [$namespace, +$namespaceLength) (empty for null) and the
+  ;; qualified name, after the checks of setAttributeNS.
+  (func (export "document_create_attribute_ns") (param $document i64) (param $namespace i32) (param $namespaceLength i32)
+    (param $pointer i32) (param $length i32) (result i64)
+    (local $carrier i64) (local $names i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireDocument (local.get $document))) (then (return (i64.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $namespace) (local.get $namespaceLength))) (then (return (i64.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $pointer) (local.get $length))) (then (return (i64.const 0))))
+    ;; The names' copy outlives the carrier's creation, whose allocations can
+    ;; take the inputs' memory: the namespace, then the qualified name.
+    (local.set $names (call $allocate (i32.add (i32.add (local.get $namespaceLength) (local.get $length)) (i32.const 1))))
+    (memory.copy (local.get $names) (local.get $namespace) (local.get $namespaceLength))
+    (memory.copy (i32.add (local.get $names) (local.get $namespaceLength)) (local.get $pointer) (local.get $length))
+    (local.set $carrier (call $attributeCarrier (local.get $document)))
+    (if (i64.eqz (local.get $carrier)) (then (call $free (local.get $names)) (return (i64.const 0))))
+    (drop (call $setElementAttribute (local.get $carrier) (local.get $names) (local.get $namespaceLength)
+      (i32.add (local.get $names) (local.get $namespaceLength)) (local.get $length) (i32.const 0) (i32.const 0) (i32.const 1)))
+    (call $free (local.get $names))
+    (if (global.get $errorKind) (then (return (i64.const 0))))
+    (call $attributeCarrierTake (local.get $carrier)))
+
+  ;; A scratch element of document $document (no namespace, "carrier"),
+  ;; which carries a new Attr until document_create_attribute detaches it.
+  (func $attributeCarrier (param $document i64) (result i64)
+    (call $createLocalElementNode (local.get $document) (i32.const 0) (i32.const 0) (i32.const 0x036e38cd) (i32.const 7)))
+  (data (i32.const 0x036e38cd) "carrier")
+  (data (i32.const 0x036e38e0) "the attribute name is not valid: ")
+  ;; The carrier's only Attr, detached from it.
+  (func $attributeCarrierTake (param $carrier i64) (result i64)
+    (local $node i32) (local $attribute i64)
+    (local.set $node (call $requireNode (local.get $carrier)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (local.set $attribute (call $handleForIndex
+      (call $attributeNodeMaterialize (i32.wrap_i64 (local.get $carrier)) (call $attributeAtIndex (local.get $node) (i32.const 0)))))
+    (call $attributeNodeTake (local.get $carrier) (local.get $attribute)))
 
   (func (export "attribute_node_owner") (param $handle i64) (result i64)
     (local $node i32)

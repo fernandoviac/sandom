@@ -56,7 +56,8 @@
       (f64.load offset=80 (local.get $face)) (f64.load offset=88 (local.get $face))
       (f64.load offset=16 (local.get $face)) (f64.load offset=96 (local.get $face))
       (i32.or (i32.and (i32.load offset=28 (local.get $family)) (i32.const 1))
-        (i32.load offset=136 (local.get $face)))))
+        (i32.load offset=136 (local.get $face)))
+      (i32.const 1)))
 
   ;; Checks that face bytes read as a font: their variation axes and their
   ;; metrics. 0 with the error naming the @sandom/font-metrics failure.
@@ -85,11 +86,21 @@
 
   ;; Keeps a copy of face bytes and the face's resource and source flags.
   (func $faceKeepBytes (param $face i32) (param $bytes i32) (param $byteLength i32) (param $faceIndex i32)
-    (param $resource i64) (param $sourceFlags i32)
+    (param $resource i64) (param $sourceFlags i32) (param $shared i32)
     (local $copy i32)
-    (local.set $copy (call $allocate (local.get $byteLength)))
-    (memory.copy (local.get $copy) (local.get $bytes) (local.get $byteLength))
-    (call $free (i32.load offset=112 (local.get $face)))
+    (if (local.get $shared)
+      ;; The kept bytes of another face: one more holder shares them.
+      (then
+        (call $renderer_engine_fontFileHold (local.get $bytes))
+        (local.set $copy (local.get $bytes)))
+      (else
+        ;; A host input block becomes the kept block without a copy.
+        (if (call $transientTake (local.get $bytes))
+          (then (local.set $copy (local.get $bytes)))
+          (else
+            (local.set $copy (call $allocate (local.get $byteLength)))
+            (memory.copy (local.get $copy) (local.get $bytes) (local.get $byteLength))))))
+    (call $renderer_engine_fontFileRelease (i32.load offset=112 (local.get $face)))
     (i32.store offset=112 (local.get $face) (local.get $copy))
     (i32.store offset=116 (local.get $face) (local.get $byteLength))
     (i32.store offset=120 (local.get $face) (local.get $faceIndex))
@@ -115,9 +126,9 @@
     (local.get $resource))
 
   ;; The host styles of a hosted face request (font_host_style_code).
-  (global $FONT_HOST_STYLE_NORMAL i32 (i32.const 1))
-  (global $FONT_HOST_STYLE_ITALIC i32 (i32.const 2))
-  (global $FONT_HOST_STYLE_OBLIQUE i32 (i32.const 3))
+  (global $FONT_HOST_STYLE_NORMAL i32 (i32.const 1)) (; host ;)
+  (global $FONT_HOST_STYLE_ITALIC i32 (i32.const 2)) (; host ;)
+  (global $FONT_HOST_STYLE_OBLIQUE i32 (i32.const 3)) (; host ;)
   ;; The slope in degrees of a face of host style $style: 0 for normal, 14
   ;; otherwise.
   (func $fontHostStyleSlope (param $style i32) (result f64)
@@ -142,6 +153,34 @@
     (param $catalogHandle i64) (param $scope i64) (param $key i32) (param $keyLength i32)
     (param $weight f64) (param $style i32) (param $bytes i32) (param $byteLength i32) (param $faceIndex i32)
     (result i32)
+    (call $fontHostedFaceSupply (local.get $catalogHandle) (local.get $scope) (local.get $key) (local.get $keyLength)
+      (local.get $weight) (local.get $style) (local.get $bytes) (local.get $byteLength) (local.get $faceIndex) (i32.const 0)))
+
+  ;; font_hosted_face_supply with the bytes the core keeps for face
+  ;; $sourceFace of family $sourceKey in the catalog: a face of another
+  ;; weight or style from the same file shares them, and the host copies
+  ;; no file in. 0 with the error when that face keeps no bytes.
+  (func $fontHostedFaceSupplySharedExport
+    (param $catalogHandle i64) (param $scope i64) (param $key i32) (param $keyLength i32)
+    (param $weight f64) (param $style i32) (param $sourceKey i32) (param $sourceKeyLength i32) (param $sourceFace i32)
+    (param $faceIndex i32) (result i32)
+    (local $family i32) (local $face i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $validByteRange (local.get $sourceKey) (local.get $sourceKeyLength)))
+      (then (call $continuationError) (return (i32.const 0))))
+    (local.set $family (call $fontRequireFamily (local.get $catalogHandle) (local.get $sourceKey) (local.get $sourceKeyLength)))
+    (if (i32.eqz (local.get $family)) (then (call $continuationError) (return (i32.const 0))))
+    (local.set $face (call $fontFindFace (local.get $family) (local.get $sourceFace)))
+    (if (i32.or (i32.eqz (local.get $face)) (i32.eqz (i32.load offset=112 (local.get $face))))
+      (then (call $continuationError) (return (i32.const 0))))
+    (call $fontHostedFaceSupply (local.get $catalogHandle) (local.get $scope) (local.get $key) (local.get $keyLength)
+      (local.get $weight) (local.get $style) (i32.load offset=112 (local.get $face)) (i32.load offset=116 (local.get $face))
+      (local.get $faceIndex) (i32.const 1)))
+
+  (func $fontHostedFaceSupply
+    (param $catalogHandle i64) (param $scope i64) (param $key i32) (param $keyLength i32)
+    (param $weight f64) (param $style i32) (param $bytes i32) (param $byteLength i32) (param $faceIndex i32)
+    (param $shared i32) (result i32)
     (local $family i32) (local $face i32) (local $faceID i32)
     (local $resource i64) (local $slope f64) (local $index i32)
     (call $beginOperation)
@@ -172,7 +211,8 @@
         (local.set $resource (call $faceResourceRegister (local.get $catalogHandle) (local.get $faceID)))
         (if (i64.eqz (local.get $resource)) (then (return (i32.const 0))))
         (call $faceKeepBytes (local.get $face) (local.get $bytes) (local.get $byteLength) (local.get $faceIndex)
-          (local.get $resource) (i32.or (global.get $FONT_SOURCE_STRETCH_AUTO) (global.get $FONT_SOURCE_SLOPE_AUTO)))
+          (local.get $resource) (i32.or (global.get $FONT_SOURCE_STRETCH_AUTO) (global.get $FONT_SOURCE_SLOPE_AUTO))
+          (local.get $shared))
         (i32.store offset=124 (local.get $face) (local.get $style))))
     (call $faceReport (local.get $catalogHandle) (local.get $scope) (local.get $family) (local.get $face)))
 
@@ -201,10 +241,10 @@
   ;; row per face (FONT_FACE_ROW_*): i32 face id, i32 engine font index, i64
   ;; resource handle. -1 with the error. font_catalog_host_sources reports
   ;; its forgotten faces in the same rows, with index 0.
-  (global $FONT_FACE_ROW_SIZE i32 (i32.const 16))
-  (global $FONT_FACE_ROW_FACE i32 (i32.const 0))
-  (global $FONT_FACE_ROW_INDEX i32 (i32.const 4))
-  (global $FONT_FACE_ROW_RESOURCE i32 (i32.const 8))
+  (global $FONT_FACE_ROW_SIZE i32 (i32.const 16)) (; host ;)
+  (global $FONT_FACE_ROW_FACE i32 (i32.const 0)) (; host ;)
+  (global $FONT_FACE_ROW_INDEX i32 (i32.const 4)) (; host ;)
+  (global $FONT_FACE_ROW_RESOURCE i32 (i32.const 8)) (; host ;)
   (global $hostedFaceRows (mut i32) (i32.const 0))
   (global $hostedFaceRowCapacity (mut i32) (i32.const 0))
   (func $fontCatalogFacesRegisterExport (param $catalogHandle i64) (param $scope i64) (result i32)

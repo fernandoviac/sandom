@@ -53,6 +53,17 @@
   ;; without a subtree walk. An inline-style mutation whose scope has a
   ;; selector on the style attribute advances the cascade generation.
   (global $computedSerial (mut i32) (i32.const 0))
+  ;; The layout generation (document_layout_generation): it advances with
+  ;; every change that can move a box. A change of the style generation
+  ;; advances it unless the change is a style change alone
+  ;; ($computedStyleOnlyBump: a class, id, data-* or aria-* attribute, or
+  ;; inline style); the resolution of such a change advances it when a
+  ;; record changes a field that is not paint alone ($computedLayoutEqual),
+  ;; and the walk of document_layout_generation when a ::before or ::after
+  ;; can change.
+  (global $computedLayoutGeneration (mut i32) (i32.const 0))
+  (global $computedStyleOnlyBump (mut i32) (i32.const 0))
+
   (global $computedRecordSize i32 (i32.const 240))
   ;; Advances per host operation ($beginOperation). An element found current
   ;; within an operation is stamped with it and not re-checked against its
@@ -65,9 +76,11 @@
   (global $computedBuffer (mut i32) (i32.const 0))
   (global $computedBufferCapacity (mut i32) (i32.const 0))
   (global $computedBufferLength (mut i32) (i32.const 0))
-  ;; Own custom-property work list during resolution. Entries are 24 bytes:
-  ;; name pointer, name length, value pointer, value length, state, and the
-  ;; effective registered-property metadata pointer (or zero).
+  ;; Own custom-property work list during resolution. Entries are 32 bytes:
+  ;; name pointer, name length, value pointer, value length, state, the
+  ;; effective registered-property metadata pointer (or zero), and the
+  ;; value before resolution, pointer and length (-1 when the work list
+  ;; owned it: a copy of the parent's value).
   ;; State: 0 unresolved, 1 resolving, 2 resolved (value owned), 3 invalid.
   (global $computedOwn (mut i32) (i32.const 0))
   (global $computedOwnCount (mut i32) (i32.const 0))
@@ -93,6 +106,8 @@
     (local.get $node))
   (func $computedBumpDocument (param $nodeIndex i32)
     (local $node i32)
+    (if (i32.eqz (global.get $computedStyleOnlyBump))
+      (then (global.set $computedLayoutGeneration (i32.add (global.get $computedLayoutGeneration) (i32.const 1)))))
     (local.set $node (call $computedOwnerDocument (local.get $nodeIndex)))
     (if (i32.eqz (local.get $node)) (then (return)))
     (i32.store offset=188 (local.get $node)
@@ -199,6 +214,7 @@
                       (f64.mul (f64.load offset=132 (local.get $record)) (local.get $scale)) (i32.const 1))
                   (then
                     (global.set $computedSerial (i32.add (global.get $computedSerial) (i32.const 1)))
+                    (global.set $computedLayoutGeneration (i32.add (global.get $computedLayoutGeneration) (i32.const 1)))
                     (i32.store offset=208 (local.get $node) (global.get $computedSerial))
                     (call $computedRestyleNote (local.get $index))))))))
         (if (i32.and (i32.eq (local.get $phase) (global.get $COMPUTED_RESNAP_PARENTS))
@@ -480,8 +496,8 @@
   ;; Counts a rebuild from $previous (0: none) to $next that is not
   ;; structure-equal.
   (func $computedNoteStructure (param $previous i32) (param $next i32)
-    (if (i32.and (i32.ne (local.get $previous) (i32.const 0))
-          (call $computedRecordStructureEquals (local.get $previous) (local.get $next)))
+    (if (if (result i32) (i32.ne (local.get $previous) (i32.const 0))
+          (then (call $computedRecordStructureEquals (local.get $previous) (local.get $next))) (else (i32.const 0)))
       (then (return)))
     (global.set $computedStructuralChanges (i32.add (global.get $computedStructuralChanges) (i32.const 1))))
 
@@ -691,6 +707,159 @@
   (func $computedCascadeGeneration (param $node i32) (result i32)
     (i32.load offset=208 (call $scopeNode (call $scopeDocumentIndex (call $nodeIndexFromPointer (local.get $node))))))
 
+;; The store fields that paint alone: a change of one moves no box.
+  ;; Each name is its length byte and its bytes; a 0 byte ends the list.
+  (data (i32.const 0x03604600) "\05color\0fbackgroundColor\0fbackgroundImage\13backgroundPositionX\13backgroundPositionY\12backgroundPosition\0ebackgroundSize\10backgroundRepeat\0ebackgroundClip\10backgroundOrigin\14backgroundAttachment\13backgroundBlendMode\0eborderTopColor\10borderRightColor\11borderBottomColor\0fborderLeftColor\0coutlineColor\0coutlineStyle\0coutlineWidth\0doutlineOffset\09boxShadow\0atextShadow\13textDecorationColor\12textDecorationLine\13textDecorationStyle\17textDecorationThickness\13textUnderlineOffset\07opacity\06cursor\06filter\0ebackdropFilter\0cmixBlendMode\0acaretColor\0baccentColor\04fill\0bfillOpacity\06stroke\0dstrokeOpacity\0auserSelect\00")
+  (func $computedPaintOnlyField (param $name i32) (param $length i32) (result i32)
+    (local $cursor i32)
+    (local.set $cursor (i32.const 0x03604600))
+    (block $done (loop $names
+      (br_if $done (i32.eqz (i32.load8_u (local.get $cursor))))
+      (if (call $stringsEqual (i32.add (local.get $cursor) (i32.const 1)) (i32.load8_u (local.get $cursor)) (local.get $name) (local.get $length))
+        (then (return (i32.const 1))))
+      (local.set $cursor (i32.add (local.get $cursor) (i32.add (i32.load8_u (local.get $cursor)) (i32.const 1))))
+      (br $names)))
+    (i32.const 0))
+  ;; Whether records $old and $new give the same boxes: the same record
+  ;; fields that lowering reads (96, 100, 104 and the zoom at 132) and the
+  ;; same store fields, each with the same kind, flags, text and payload,
+  ;; but for the fields that paint alone ($computedStoreCovers).
+  (func $computedLayoutEqual (param $old i32) (param $new i32) (result i32)
+    (local $a i32) (local $b i32)
+    (if (i32.ne (i32.load offset=96 (local.get $old)) (i32.load offset=96 (local.get $new))) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=100 (local.get $old)) (i32.load offset=100 (local.get $new))) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=104 (local.get $old)) (i32.load offset=104 (local.get $new))) (then (return (i32.const 0))))
+    (if (f64.ne (f64.load offset=132 (local.get $old)) (f64.load offset=132 (local.get $new))) (then (return (i32.const 0))))
+    (local.set $a (i32.load offset=92 (local.get $old)))
+    (local.set $b (i32.load offset=92 (local.get $new)))
+    (if (i32.or (i32.eqz (local.get $a)) (i32.eqz (local.get $b))) (then (return (i32.eq (local.get $a) (local.get $b)))))
+    (if (i32.eqz (i32.and (call $computedStoreCovers (local.get $a) (local.get $b)) (call $computedStoreCovers (local.get $b) (local.get $a))))
+      (then (return (i32.const 0))))
+    ;; The declarations that lowering reads beside the store (a length in a
+    ;; percentage or calc() resolves against the layout), the line height
+    ;; (144 to 160) and the container query unit bases (168 to 184).
+    (if (call $bytesDiffer (i32.add (local.get $old) (i32.const 144)) (i32.add (local.get $new) (i32.const 144)) (i32.const 16))
+      (then (return (i32.const 0))))
+    (if (call $bytesDiffer (i32.add (local.get $old) (i32.const 168)) (i32.add (local.get $new) (i32.const 168)) (i32.const 16))
+      (then (return (i32.const 0))))
+    (i32.and (call $computedDeclarationsCover (local.get $old) (local.get $new)) (call $computedDeclarationsCover (local.get $new) (local.get $old))))
+  ;; Whether each declaration of record $a (record offsets 8 and 12) that
+  ;; does not paint alone is in record $b with the same value.
+  (func $computedDeclarationsCover (param $a i32) (param $b i32) (result i32)
+    (local $index i32) (local $entry i32) (local $other i32) (local $found i32)
+    (block $done (loop $declarations
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=8 (local.get $a))))
+      (local.set $entry (i32.add (i32.load offset=12 (local.get $a)) (i32.shl (local.get $index) (i32.const 4))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $declarations (call $computedPaintOnlyField
+        (call $cascadeIdlName (i32.load (local.get $entry)) (i32.const 0) (i32.load offset=4 (local.get $entry))) (global.get $cascadeIdlLength)))
+      (local.set $found (i32.const 0))
+      (local.set $other (i32.const 0))
+      (block $searched (loop $others
+        (br_if $searched (i32.ge_u (local.get $other) (i32.load offset=8 (local.get $b))))
+        (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))
+              (i32.load (i32.add (i32.load offset=12 (local.get $b)) (i32.shl (local.get $other) (i32.const 4))))
+              (i32.load offset=4 (i32.add (i32.load offset=12 (local.get $b)) (i32.shl (local.get $other) (i32.const 4)))))
+          (then
+            (local.set $found (call $stringsEqual (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry))
+              (i32.load offset=8 (i32.add (i32.load offset=12 (local.get $b)) (i32.shl (local.get $other) (i32.const 4))))
+              (i32.load offset=12 (i32.add (i32.load offset=12 (local.get $b)) (i32.shl (local.get $other) (i32.const 4))))))
+            (br $searched)))
+        (local.set $other (i32.add (local.get $other) (i32.const 1)))
+        (br $others)))
+      (if (i32.eqz (local.get $found)) (then (return (i32.const 0))))
+      (br $declarations)))
+    (i32.const 1))
+  ;; Whether each field of store $a that does not paint alone is in store
+  ;; $b with the same kind, flags, text and, for a scalar, the same slot
+  ;; but its string pointer (52).
+  (func $computedStoreCovers (param $a i32) (param $b i32) (result i32)
+    (local $index i32) (local $left i32) (local $right i32) (local $leftArena i32) (local $rightArena i32)
+    (local $name i32) (local $length i32) (local $leftSlot i32) (local $rightSlot i32) (local $text i32) (local $textLength i32)
+    (local.set $leftArena (call $storeArena (local.get $a)))
+    (local.set $rightArena (call $storeArena (local.get $b)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=4 (local.get $a))))
+      (local.set $left (call $storeEntryAt (local.get $a) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (local.set $name (i32.add (local.get $leftArena) (i32.load (local.get $left))))
+      (local.set $length (i32.load offset=4 (local.get $left)))
+      (br_if $entries (call $computedPaintOnlyField (local.get $name) (local.get $length)))
+      (local.set $right (call $storeEntryFind (local.get $b) (local.get $name) (local.get $length)))
+      (if (i32.eqz (local.get $right)) (then (return (i32.const 0))))
+      (if (i32.ne (i32.load offset=8 (local.get $left)) (i32.load offset=8 (local.get $right))) (then (return (i32.const 0))))
+      (if (i32.ne (i32.load offset=16 (local.get $left)) (i32.load offset=16 (local.get $right))) (then (return (i32.const 0))))
+      (if (i32.ne (i32.load offset=28 (local.get $left)) (i32.load offset=28 (local.get $right))) (then (return (i32.const 0))))
+      (if (i32.ne (i32.load offset=36 (local.get $left)) (i32.load offset=36 (local.get $right))) (then (return (i32.const 0))))
+      (if (i32.eqz (call $stringsEqual (i32.add (local.get $leftArena) (i32.load offset=20 (local.get $left))) (i32.load offset=24 (local.get $left))
+            (i32.add (local.get $rightArena) (i32.load offset=20 (local.get $right))) (i32.load offset=24 (local.get $right))))
+        (then (return (i32.const 0))))
+      (local.set $leftSlot (i32.add (local.get $leftArena) (i32.load offset=12 (local.get $left))))
+      (local.set $rightSlot (i32.add (local.get $rightArena) (i32.load offset=12 (local.get $right))))
+      ;; A scalar's slot: its bytes but the string pointer (52), and its
+      ;; string (length at 56).
+      (if (i32.eq (i32.load offset=8 (local.get $left)) (i32.const 1))
+        (then
+          (if (call $bytesDiffer (local.get $leftSlot) (local.get $rightSlot) (i32.const 52)) (then (return (i32.const 0))))
+          (if (call $bytesDiffer (i32.add (local.get $leftSlot) (i32.const 56)) (i32.add (local.get $rightSlot) (i32.const 56)) (i32.const 8))
+            (then (return (i32.const 0))))
+          (if (i32.load offset=56 (local.get $leftSlot))
+            (then (if (i32.eqz (call $stringsEqual
+                  (i32.add (local.get $leftArena) (i32.load offset=52 (local.get $leftSlot))) (i32.load offset=56 (local.get $leftSlot))
+                  (i32.add (local.get $rightArena) (i32.load offset=52 (local.get $rightSlot))) (i32.load offset=56 (local.get $rightSlot))))
+              (then (return (i32.const 0))))))))
+      ;; Each field's computed text
+      ;; (computed-readback.watpart $readbackEntryText).
+      (call $readbackEntryText (local.get $a) (local.get $left))
+      (local.set $textLength (global.get $outputLength))
+      (local.set $text (call $allocateTransient (select (local.get $textLength) (i32.const 1) (local.get $textLength))))
+      (memory.copy (local.get $text) (global.get $outputPointer) (local.get $textLength))
+      (call $readbackEntryText (local.get $b) (local.get $right))
+      (if (i32.eqz (call $stringsEqual (local.get $text) (local.get $textLength) (global.get $outputPointer) (global.get $outputLength)))
+        (then (return (i32.const 0))))
+      (br $entries)))
+    (i32.const 1))
+
+  ;; The layout generation of the tree of element $root
+  ;; ($computedLayoutGeneration), after the tree resolves as a scene build
+  ;; resolves it: an element without a box ends the walk of its subtree. An
+  ;; element whose record changed since the last walk and whose ::before or
+  ;; ::after can have a box, or a stale ::before or ::after record,
+  ;; advances it (those records resolve with the build).
+  (global $computedLayoutWalkSerial (mut i32) (i32.const 0))
+  ;; With $walk 0 the caller has just laid the tree out (its build resolved
+  ;; every record of it): nothing is walked.
+  (func (export "document_layout_generation") (param $root i64) (param $walk i32) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))
+    (if (if (result i32) (local.get $walk) (then (call $computedLayoutWalk (i32.wrap_i64 (local.get $root)))) (else (i32.const 0)))
+      (then (global.set $computedLayoutGeneration (i32.add (global.get $computedLayoutGeneration) (i32.const 1)))))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (global.set $computedLayoutWalkSerial (global.get $computedSerial))
+    (global.get $computedLayoutGeneration))
+  (func $computedLayoutWalk (param $index i32) (result i32)
+    (local $node i32) (local $child i32) (local $handle i64) (local $moved i32) (local $block i32)
+    (local.set $node (call $slotNode (local.get $index)))
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (then
+        (if (i32.eqz (call $sceneDisplay (local.get $node))) (then (return (i32.const 0))))
+        (if (global.get $errorKind) (then (return (i32.const 0))))
+        (if (i32.gt_u (i32.load offset=208 (local.get $node)) (global.get $computedLayoutWalkSerial))
+          (then
+            (local.set $handle (call $handleForIndex (local.get $index)))
+            (if (call $frameReadPseudoContent (local.get $node) (local.get $handle) (i32.const 1)) (then (local.set $moved (i32.const 1))))
+            (if (call $frameReadPseudoContent (local.get $node) (local.get $handle) (i32.const 2)) (then (local.set $moved (i32.const 1))))))
+        (local.set $block (i32.load offset=188 (local.get $node)))
+        (if (local.get $block) (then (if (call $frameReadPseudoStale (local.get $block)) (then (local.set $moved (i32.const 1))))))
+        (if (i32.load offset=36 (local.get $node))
+          (then (if (call $computedLayoutWalk (i32.load offset=36 (local.get $node))) (then (local.set $moved (i32.const 1))))))))
+    (local.set $child (i32.load offset=20 (local.get $node)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (if (call $computedLayoutWalk (local.get $child)) (then (local.set $moved (i32.const 1))))
+      (local.set $child (i32.load offset=32 (call $slotNode (local.get $child))))
+      (br $children)))
+    (local.get $moved))
   (func $documentStyleGenerationOperation (export "document_style_generation") (param $handle i64) (result i32)
     (local $node i32)
     (call $beginOperation)
@@ -718,19 +887,19 @@
   ;; $publicationRestyleRowsVisited), and the active stylesheet lists built
   ;; (cascade-scope.watpart $scopeActive). A frame reads them before and
   ;; after to report its restyle work.
-  (global $RESTYLE_COUNT_ELEMENTS i32 (i32.const 0))
-  (global $RESTYLE_COUNT_PSEUDO_ELEMENTS i32 (i32.const 1))
-  (global $RESTYLE_COUNT_PUBLICATION_ROWS i32 (i32.const 2))
-  (global $RESTYLE_COUNT_ACTIVE_LISTS i32 (i32.const 3))
+  (global $RESTYLE_COUNT_ELEMENTS i32 (i32.const 0)) (; host ;)
+  (global $RESTYLE_COUNT_PSEUDO_ELEMENTS i32 (i32.const 1)) (; host ;)
+  (global $RESTYLE_COUNT_PUBLICATION_ROWS i32 (i32.const 2)) (; host ;)
+  (global $RESTYLE_COUNT_ACTIVE_LISTS i32 (i32.const 3)) (; host ;)
   ;; The elements that scene builds walked ($sceneFillElement), the boxes
   ;; they made ($sceneNewBox), the element records resolved and stored
   ;; that came out identical to the record they replaced (a resolution
   ;; that changed nothing), and the subtrees that scene builds took from
   ;; the subtree cache (scene-cache.watpart $sceneCacheReplay).
-  (global $RESTYLE_COUNT_SCENE_ELEMENTS i32 (i32.const 4))
-  (global $RESTYLE_COUNT_SCENE_BOXES i32 (i32.const 5))
-  (global $RESTYLE_COUNT_ELEMENTS_UNCHANGED i32 (i32.const 6))
-  (global $RESTYLE_COUNT_SCENE_SUBTREES_REPLAYED i32 (i32.const 7))
+  (global $RESTYLE_COUNT_SCENE_ELEMENTS i32 (i32.const 4)) (; host ;)
+  (global $RESTYLE_COUNT_SCENE_BOXES i32 (i32.const 5)) (; host ;)
+  (global $RESTYLE_COUNT_ELEMENTS_UNCHANGED i32 (i32.const 6)) (; host ;)
+  (global $RESTYLE_COUNT_SCENE_SUBTREES_REPLAYED i32 (i32.const 7)) (; host ;)
   (global $computedElementRecordsUnchanged (mut i32) (i32.const 0))
   (global $computedElementRecordsBuilt (mut i32) (i32.const 0))
   (global $computedPseudoRecordsBuilt (mut i32) (i32.const 0))
@@ -797,8 +966,8 @@
   ;; subject compound with a descendant or child argument) it moves only
   ;; the matches of the element's ancestors in its tree, and each of them
   ;; resolves its own record again ($computedInvalidateAncestorRecords).
-  (global $STATE_INVALIDATE_OWN_ONLY i32 (i32.const 1))
-  (global $STATE_INVALIDATE_POINTER i32 (i32.const 2))
+  (global $STATE_INVALIDATE_OWN_ONLY i32 (i32.const 1)) (; host ;)
+  (global $STATE_INVALIDATE_POINTER i32 (i32.const 2)) (; host ;)
   ;; Called inside the core operation that changed the state.
   (func $elementStateInvalidate (param $handle i64) (param $flags i32) (result i32)
     (local $node i32) (local $record i32) (local $wholeCascade i32)
@@ -947,6 +1116,28 @@
     (i32.store offset=184 (local.get $node) (i32.const 0))
     (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
       (then (call $computedReleasePseudoRecords (local.get $node)))))
+
+  ;; A node that leaves its parent ($detachNode) takes the computed records
+  ;; of the elements of its shadow-including subtree with it: they resolved
+  ;; against the tree it left, and a browser keeps no style for an element
+  ;; outside the rendered tree. A removed subtree that page code still
+  ;; holds (a dev tool's list of rendered elements) kept every record, its
+  ;; field store and custom properties: tens of kilobytes per element of a
+  ;; design system's page. A record resolves again when the element is read
+  ;; or rendered.
+  (func $computedReleaseSubtree (param $node i32)
+    (local $child i32)
+    (if (i32.eq (i32.load (local.get $node)) (i32.const 1))
+      (then
+        (call $computedReleaseNode (local.get $node))
+        (if (i32.load offset=36 (local.get $node))
+          (then (call $computedReleaseSubtree (call $scopeNode (i32.load offset=36 (local.get $node))))))))
+    (local.set $child (i32.load offset=20 (local.get $node)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $child)))
+      (call $computedReleaseSubtree (call $scopeNode (local.get $child)))
+      (local.set $child (i32.load offset=32 (call $scopeNode (local.get $child))))
+      (br $children))))
 
   ;; Pseudo-element records. An element whose ::before, ::after,
   ;; ::placeholder or ::backdrop generates a box keeps their records in a
@@ -1149,6 +1340,7 @@
     (if (i32.eqz (local.get $unchanged))
       (then
         (global.set $computedSerial (i32.add (global.get $computedSerial) (i32.const 1)))
+        (global.set $computedLayoutGeneration (i32.add (global.get $computedLayoutGeneration) (i32.const 1)))
         (i32.store offset=4 (local.get $slot) (global.get $computedSerial))
         (call $nodeStampTouch (call $nodeIndexFromPointer (local.get $node)))))
     (i32.store offset=8 (local.get $slot) (i32.eqz (i32.load offset=80 (local.get $record))))
@@ -1307,7 +1499,7 @@
     (i32.const -1))
 
   (func $computedOwnEntry (param $index i32) (result i32)
-    (i32.add (global.get $computedOwn) (i32.mul (local.get $index) (i32.const 24))))
+    (i32.add (global.get $computedOwn) (i32.mul (local.get $index) (i32.const 32))))
 
   (func $computedFindOwn (param $namePointer i32) (param $nameLength i32) (result i32)
     (local $index i32)
@@ -1660,9 +1852,29 @@
       (br $items)))
     (i32.const 1))
 
+  ;; What the computed values that $computedRegisteredText wrote depend on,
+  ;; since the caller cleared it: bit 1 a relative length unit, sibling
+  ;; information or a random value of the element (its font, line height,
+  ;; viewport or query container: $lengthRelative); bit 2 a color, which
+  ;; light-dark() and the system colors resolve in the element's color
+  ;; scheme. A value without either computes without the element
+  ;; ("computationally independent", CSS Properties and Values API 1 §3).
+  (global $computedRegisteredDependence (mut i32) (i32.const 0))
+
   ;; Appends the computed text of one item of syntax type $type (an index
-  ;; of the table at 0x03603da0) to the specified text. Returns 1.
+  ;; of the table at 0x03603da0) to the specified text, and adds what it
+  ;; depends on to $computedRegisteredDependence. Returns 1.
   (func $computedRegisteredItem (param $type i32) (param $value i32) (param $length i32) (result i32)
+    (global.set $lengthRelative (i32.const 0))
+    (drop (call $computedRegisteredItemText (local.get $type) (local.get $value) (local.get $length)))
+    (global.set $computedRegisteredDependence
+      (i32.or (global.get $computedRegisteredDependence)
+        (i32.or (i32.ne (global.get $lengthRelative) (i32.const 0))
+          (i32.shl (i32.eq (local.get $type) (i32.const 1)) (i32.const 1)))))
+    (i32.const 1))
+
+  ;; The text of $computedRegisteredItem.
+  (func $computedRegisteredItemText (param $type i32) (param $value i32) (param $length i32) (result i32)
     (local $kind i32) (local $unit i32) (local $scale f64) (local $status i32)
     (local $savedBuffer i32) (local $savedCursor i32) (local $savedWriting i32) (local $text i32) (local $textLength i32)
     ;; <length>, <length-percentage>, <number>, <percentage>, <integer>.
@@ -1763,6 +1975,107 @@
         (return (i32.const 1))))
     (call $specifiedAppend (local.get $value) (local.get $length))
     (i32.const 1))
+
+  ;; Computes the registered value that the element's own custom property
+  ;; resolved to, [$computedBuffer + $mark, $computedBufferLength), in place
+  ;; when the computation needs nothing of the element (no relative length
+  ;; unit, no color): a var() that names the property then substitutes its
+  ;; computed value (CSS Properties and Values API 1 §2.4), as `0` of a
+  ;; <length> substitutes `0px`, which calc() accepts. A value that needs
+  ;; the element computes in $computedRegisteredCompute, once the record
+  ;; holds the element's length context.
+  (func $computedRegisteredResolveIndependent (param $registration i32) (param $mark i32)
+    (local $arena i32) (local $computed i32)
+    (local.set $arena (i32.load offset=12 (global.get $cascadeRegistrationPlan)))
+    (global.set $computedRegisteredDependence (i32.const 0))
+    (call $lengthInitialContextEnter)
+    (local.set $computed (call $computedRegisteredText
+      (i32.add (local.get $arena) (i32.load offset=8 (local.get $registration))) (i32.load offset=12 (local.get $registration))
+      (i32.add (global.get $computedBuffer) (local.get $mark)) (i32.sub (global.get $computedBufferLength) (local.get $mark))))
+    (call $lengthInitialContextLeave)
+    (if (i32.eqz (local.get $computed)) (then (return)))
+    (if (global.get $computedRegisteredDependence)
+      (then (global.set $computedRegisteredDeferred (i32.const 1)) (return)))
+    (global.set $computedBufferLength (local.get $mark))
+    (call $computedEmit (global.get $specifiedPointer) (global.get $specifiedLength)))
+
+  ;; Whether a registered value of the element's own custom properties
+  ;; resolved as specified, to compute with the element in
+  ;; $computedRegisteredCompute ($computedRegisteredResolveIndependent).
+  (global $computedRegisteredDeferred (mut i32) (i32.const 0))
+
+  ;; After $computedRegisteredCompute, when a registered value of the
+  ;; element computed only then: the element's own custom properties that
+  ;; are not registered, or registered with the universal syntax, resolve
+  ;; again from their values before resolution, so that a var() of a
+  ;; registered property gives its computed value (`calc(1px + 20px)` of
+  ;; `calc(1px + var(--x))` for a <length> --x of 2em at a font size of
+  ;; 10px), and the record's list takes the new values. Every other entry
+  ;; holds its value in the record's list.
+  (func $computedRegisteredDependents (param $record i32)
+    (local $index i32) (local $entry i32) (local $registration i32) (local $listEntry i32)
+    (local $arena i32) (local $savedPhase i32) (local $again i32)
+    (if (i32.eqz (global.get $computedRegisteredDeferred)) (then (return)))
+    (global.set $computedRegisteredDeferred (i32.const 0))
+    (local.set $arena (i32.load offset=12 (global.get $cascadeRegistrationPlan)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $computedOwnCount)))
+      (local.set $entry (call $computedOwnEntry (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (local.set $registration (i32.load offset=20 (local.get $entry)))
+      (local.set $again
+        (i32.and
+          (i32.and (i32.eq (i32.load offset=16 (local.get $entry)) (i32.const 2))
+            (i32.ge_s (i32.load offset=28 (local.get $entry)) (i32.const 0)))
+          (i32.or (i32.eqz (local.get $registration))
+            (i32.and (i32.eq (i32.load offset=12 (local.get $registration)) (i32.const 1))
+              (i32.eq (i32.load8_u (i32.add (local.get $arena) (i32.load offset=8 (local.get $registration)))) (i32.const 42))))))
+      (if (local.get $again)
+        (then
+          (i32.store offset=8 (local.get $entry) (i32.load offset=24 (local.get $entry)))
+          (i32.store offset=12 (local.get $entry) (i32.load offset=28 (local.get $entry)))
+          (i32.store offset=16 (local.get $entry) (i32.const 0))
+          (br $entries)))
+      (i32.store offset=28 (local.get $entry) (i32.const -1))
+      (br_if $entries (i32.ne (i32.load offset=16 (local.get $entry)) (i32.const 2)))
+      (local.set $listEntry (call $computedFindRecord (local.get $record)
+        (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))))
+      (if (local.get $listEntry)
+        (then
+          (i32.store offset=8 (local.get $entry) (i32.load offset=8 (local.get $listEntry)))
+          (i32.store offset=12 (local.get $entry) (i32.load offset=12 (local.get $listEntry))))
+        (else (i32.store offset=16 (local.get $entry) (i32.const 3))))
+      (br $entries)))
+    (local.set $savedPhase (global.get $computedPhase))
+    (global.set $computedPhase (i32.const 0))
+    (local.set $index (i32.const 0))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $computedOwnCount)))
+      (drop (call $computedResolveOwn (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (global.set $computedPhase (local.get $savedPhase))
+    ;; The list holds the last entry of each name, as it was built.
+    (local.set $index (i32.const 0))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (global.get $computedOwnCount)))
+      (local.set $entry (call $computedOwnEntry (local.get $index)))
+      (if (i32.and (i32.ge_s (i32.load offset=28 (local.get $entry)) (i32.const 0))
+            (i32.eq (i32.load offset=16 (local.get $entry)) (i32.const 2)))
+        (then
+          (local.set $listEntry
+            (if (result i32) (i32.lt_s (call $computedFindOwnBefore (local.get $index)) (i32.const 0))
+              (then (call $computedFindRecord (local.get $record)
+                (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))))
+              (else (i32.const 0))))
+          (if (local.get $listEntry)
+            (then
+              (call $free (i32.load offset=8 (local.get $listEntry)))
+              (i32.store offset=8 (local.get $listEntry) (i32.load offset=8 (local.get $entry)))
+              (i32.store offset=12 (local.get $listEntry) (i32.load offset=12 (local.get $entry))))
+            (else (call $free (i32.load offset=8 (local.get $entry)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries))))
 
   ;; Emit a registration's inherited-or-initial value. This is the fallback
   ;; for a missing declaration and for an explicit value invalid at computed
@@ -1881,6 +2194,7 @@
     (local $fallbackStart i32)
     (local $fallbackEnd i32)
     (local $mark i32)
+    (local $following i32)
     (local.set $start (global.get $computedBufferLength))
     (local.set $cursor (local.get $pointer))
     (block $done
@@ -1935,6 +2249,21 @@
                   (then
                     (global.set $computedBufferLength (local.get $start))
                     (return (i32.const 0))))))
+            ;; A var() substitutes tokens (CSS Variables 1 §3): a value
+            ;; and the token right after the var() stay two tokens, as in
+            ;; var(--x)var(--y). The text keeps them apart with a space
+            ;; when the value is not empty.
+            (if (i32.and
+                  (i32.gt_u (global.get $computedBufferLength) (local.get $mark))
+                  (i32.lt_u (i32.add (local.get $closing) (i32.const 1)) (local.get $end)))
+              (then
+                (local.set $following (i32.load8_u (i32.add (local.get $closing) (i32.const 1))))
+                (if (i32.eqz
+                      (i32.or (call $computedIsSpace (local.get $following))
+                        (i32.or (i32.eq (local.get $following) (i32.const 44))
+                          (i32.or (i32.eq (local.get $following) (i32.const 41))
+                            (i32.eq (local.get $following) (i32.const 47))))))
+                  (then (call $computedEmitByte (i32.const 32))))))
             (local.set $cursor (i32.add (local.get $closing) (i32.const 1)))
             (local.set $pointer (local.get $cursor)))
           (else
@@ -2030,6 +2359,15 @@
           (else (local.set $start (call $computedTrimStart (local.get $args) (local.get $comma)))
             (local.set $nameEnd (call $computedTrimEnd (local.get $start) (local.get $comma)))))
         (if (i32.eqz (call $computedSubstitute (local.get $start) (local.get $nameEnd))) (then (return (i32.const -1))))
+        (return (local.get $closing))))
+    ;; -internal-native-appearance(<value>): a declaration that the cascade
+    ;; kept, so the widget shows its native appearance
+    ;; (cascade.watpart $cascadeDevolve).
+    (if (i32.eq (local.get $kind) (i32.const 15))
+      (then
+        (local.set $start (call $computedTrimStart (local.get $args) (local.get $closing)))
+        (if (i32.eqz (call $computedSubstitute (local.get $start) (call $computedTrimEnd (local.get $start) (local.get $closing))))
+          (then (return (i32.const -1))))
         (return (local.get $closing))))
     ;; color-interpolate(), transform-mix(), transform-interpolate() and
     ;; interpolate() (interpolation-functions.watpart).
@@ -2144,7 +2482,7 @@
     (if (local.get $root)
       (then
         (local.set $host (i32.load offset=40 (call $slotNode (local.get $root))))
-        (if (i32.and (i32.ne (local.get $host) (i32.const 0)) (call $computedBaseHost (local.get $host)))
+        (if (if (result i32) (i32.ne (local.get $host) (i32.const 0)) (then (call $computedBaseHost (local.get $host))) (else (i32.const 0)))
           (then
             (if (i32.ne (i32.load offset=36 (call $slotNode (local.get $host))) (local.get $root)) (then (return (i32.const 0))))
             (global.set $computedBaseSelectCounts (i32.const 0))
@@ -2631,6 +2969,7 @@
   ;; through their inherited-or-initial value.
   (func $computedResolveOwn (param $index i32) (result i32)
     (local $entry i32)
+    (local $initial i32)
     (local $state i32)
     (local $mark i32)
     (local $length i32)
@@ -2645,6 +2984,12 @@
         (i32.store offset=16 (local.get $entry) (i32.const 3))
         (return (i32.const 0))))
     (local.set $registration (i32.load offset=20 (local.get $entry)))
+    ;; A registration's initial value computed when it registered.
+    (local.set $initial
+      (i32.and (i32.ne (local.get $registration) (i32.const 0))
+        (i32.eq (i32.load offset=8 (local.get $entry))
+          (i32.add (i32.load offset=12 (global.get $cascadeRegistrationPlan))
+            (i32.load offset=16 (local.get $registration))))))
     (i32.store offset=16 (local.get $entry) (i32.const 1))
     (local.set $mark (global.get $computedBufferLength))
     (local.set $valid
@@ -2668,17 +3013,19 @@
       (then
         (global.set $computedBufferLength (local.get $mark))
         (if
-          (i32.or
-            (i32.eqz (local.get $registration))
-            (i32.eqz
+          (if (result i32) (i32.eqz (local.get $registration)) (then (i32.const 1))
+            (else (i32.eqz
               (call $computedEmitRegistrationDefault
                 (local.get $registration)
                 (i32.load (local.get $entry))
-                (i32.load offset=4 (local.get $entry)))))
+                (i32.load offset=4 (local.get $entry))))))
           (then
             (i32.store offset=16 (local.get $entry) (i32.const 3))
             (return (i32.const 0))))
-        (i32.store offset=16 (local.get $entry) (i32.const 1))))
+        (i32.store offset=16 (local.get $entry) (i32.const 1)))
+      (else
+        (if (i32.and (i32.ne (local.get $registration) (i32.const 0)) (i32.eqz (local.get $initial)))
+          (then (call $computedRegisteredResolveIndependent (local.get $registration) (local.get $mark))))))
     (local.set $length
       (i32.sub (global.get $computedBufferLength) (local.get $mark)))
     (local.set $copy (call $allocate (local.get $length)))
@@ -2786,9 +3133,9 @@
   ;; or a parentless element). $store: COMPUTED_RESOLVE_TRANSIENT, or
   ;; COMPUTED_RESOLVE_STORED to keep the record on the element, or
   ;; COMPUTED_RESOLVE_PSEUDO for a pseudo-element record.
-  (global $COMPUTED_RESOLVE_TRANSIENT i32 (i32.const 0))
+  (global $COMPUTED_RESOLVE_TRANSIENT i32 (i32.const 0)) (; host ;)
   (global $COMPUTED_RESOLVE_STORED i32 (i32.const 1))
-  (global $COMPUTED_RESOLVE_PSEUDO i32 (i32.const 2))
+  (global $COMPUTED_RESOLVE_PSEUDO i32 (i32.const 2)) (; host ;)
   (func $computedStyleResolveOperation (export "computed_style_resolve")
     (param $handle i64) (param $parent i64) (param $store i32) (result i32)
     (local $node i32)
@@ -2886,7 +3233,7 @@
         (i32.mul
           (i32.add (i32.add (global.get $cascadeResultCount) (local.get $registrationCount))
             (call $animationDependencyCustomCount (local.get $node)))
-          (i32.const 24))))
+          (i32.const 32))))
     (global.set $computedOwnCount (i32.const 0))
     (local.set $index (i32.const 0))
     (block $done
@@ -2983,6 +3330,20 @@
     ;; cascaded declarations; a pseudo-element record takes none.
     (if (i32.ne (local.get $store) (global.get $COMPUTED_RESOLVE_PSEUDO))
       (then (call $animationDependencyCustomApply (local.get $node))))
+    ;; Each entry keeps its value before resolution for
+    ;; $computedRegisteredDependents.
+    (local.set $index (i32.const 0))
+    (block $done
+      (loop $entries
+        (br_if $done (i32.ge_u (local.get $index) (global.get $computedOwnCount)))
+        (local.set $entry (call $computedOwnEntry (local.get $index)))
+        (i32.store offset=24 (local.get $entry) (i32.load offset=8 (local.get $entry)))
+        (i32.store offset=28 (local.get $entry)
+          (select (i32.const -1) (i32.load offset=12 (local.get $entry))
+            (i32.eq (i32.load offset=16 (local.get $entry)) (i32.const 2))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $entries)))
+    (global.set $computedRegisteredDeferred (i32.const 0))
     (global.set $computedPhase (i32.const 0))
     (local.set $index (i32.const 0))
     (block $done
@@ -3242,6 +3603,7 @@
     ;; context, which $contextCompute just set; descendants inherit the
     ;; computed text.
     (call $computedRegisteredCompute (local.get $record))
+    (call $computedRegisteredDependents (local.get $record))
     ;; $contextCompute left the record's own pending state at offset 80. A
     ;; record resolved against a pending parent is pending too: its
     ;; inherited fields change with the family answer.
@@ -3254,6 +3616,11 @@
     (i32.store offset=80 (local.get $record) (i32.const 0))
     (if (local.get $pending) (then (call $computedSetPending (local.get $record))))
     (call $storeBuild (local.get $record) (global.get $computedParent))
+    ;; The element's letter-spacing and word-spacing animations apply over
+    ;; its stored values, before its children inherit them. A pseudo-element
+    ;; record takes no animation of its originating element.
+    (if (i32.ne (local.get $store) (global.get $COMPUTED_RESOLVE_PSEUDO))
+      (then (call $animationDependencySpacing (local.get $record) (local.get $node))))
     (call $computedStoreDefaults (local.get $record) (local.get $node) (local.get $store))
     (call $textDecorationApply (local.get $record) (local.get $node) (local.get $store))
     (global.set $computedZoom (f64.const 1))
@@ -3317,6 +3684,12 @@
           ;; An element's first record does not count (see
           ;; $computedStructuralChanges).
           (call $computedNoteStructure (i32.load offset=184 (local.get $node)) (local.get $record))))
+        (if (i32.eqz (local.get $unchanged))
+          (then
+            (if (if (result i32) (i32.load offset=184 (local.get $node))
+                  (then (i32.eqz (call $computedLayoutEqual (i32.load offset=184 (local.get $node)) (local.get $record))))
+                  (else (i32.const 1)))
+              (then (global.set $computedLayoutGeneration (i32.add (global.get $computedLayoutGeneration) (i32.const 1)))))))
         (call $computedReleaseRecord (i32.load offset=184 (local.get $node)))
         (i32.store offset=184 (local.get $node) (local.get $record))
         (call $computedPseudoStale (local.get $node))
@@ -3437,7 +3810,7 @@
   ;; computed_context_number(COMPUTED_CONTEXT_PENDING) then says whether
   ;; a font-family value waits for the host's answer, after which the
   ;; host resolves again.
-  (func (export "computed_style_element_resolve") (param $handle i64) (param $pseudo i32) (param $length i32) (result i32)
+  (func $computedStyleElementResolveOperation (export "computed_style_element_resolve") (param $handle i64) (param $pseudo i32) (param $length i32) (result i32)
     (local $node i32)
     (call $beginOperation)
     (call $slotReconcilePending)
@@ -3532,6 +3905,24 @@
     (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
     (call $setStringOutput (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)))
     (i32.const 1))
+
+  ;; The current record's fontFamily declaration, without a read of the
+  ;; others: a style read records the inherited fallback of its family.
+  (func (export "computed_declaration_font_family") (result i32)
+    (local $record i32) (local $entry i32) (local $index i32)
+    (call $beginOperation)
+    (local.set $record (call $computedRequireCurrent))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=8 (local.get $record))))
+      (local.set $entry (i32.add (i32.load offset=12 (local.get $record)) (i32.mul (local.get $index) (i32.const 16))))
+      (if (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (i32.const 0x03605a50) (i32.const 10))
+        (then
+          (call $setStringOutput (i32.load offset=8 (local.get $entry)) (i32.load offset=12 (local.get $entry)))
+          (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (i32.const 0))
 
   (func (export "computed_custom_count") (result i32)
     (local $record i32)

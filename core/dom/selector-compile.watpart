@@ -1123,14 +1123,23 @@
         (return (i32.const 0))))
     (local.get $count))
 
-  ;; Validation only: 1 when every selector of [start, end) compiles. A
-  ;; legacy pseudo-element with one colon reads as its two-colon form.
+  ;; Validation only: 1 when every selector of [start, end) compiles, both
+  ;; by the text grammar and to a selector program without a fault part
+  ;; ($selectorProgramListFiltered, strict), so that matching a style rule
+  ;; that passes never reaches a fault. A legacy pseudo-element with one
+  ;; colon reads as its two-colon form.
   (func $selectorCompileValidate (param $pointer i32) (param $start i32) (param $end i32) (result i32)
     (local $canonical i32)
+    (local $length i32)
     (global.set $selectorRejectedLength (i32.const 0))
     (local.set $canonical (call $selectorLegacyPseudoCanonical (i32.add (local.get $pointer) (local.get $start))
       (i32.sub (local.get $end) (local.get $start)) (i32.const 0)))
-    (i32.ge_s (call $selectorCompileList (local.get $canonical) (global.get $selectorCanonicalLength)) (i32.const 0)))
+    (local.set $length (global.get $selectorCanonicalLength))
+    (if (i32.lt_s (call $selectorCompileList (local.get $canonical) (local.get $length)) (i32.const 0))
+      (then (return (i32.const 0))))
+    (drop (call $selectorCompileProgram (local.get $canonical) (local.get $length)))
+    (i32.eqz (i32.and (i32.load (global.get $selectorProgramBuffer))
+      (call $selectorProgramListFiltered (i32.const 24) (i32.const 0)))))
 
   ;; The SyntaxError of an invalid selector [$pointer, +$length): it names
   ;; the first pseudo-class or pseudo-element that the compile rejected and
@@ -1298,11 +1307,13 @@
   ;;   8 functional pseudo-class: 8 code ($selectorFunctionalCode), 12
   ;;     state probe flags (1 the argument names :hover, 2 :active; 0 for
   ;;     :has()), then from 16 the argument: an unescaped string (:state(),
-  ;;     :dir(), :heading()); a list (:is(), :where(), :not()); the relation (0
-  ;;     descendant, else the leading combinator byte) and from 20 a list
-  ;;     (:has()); 16 coefficient, 20 offset, 24 form (0 An+B, 1 odd, 2
-  ;;     even) (:nth-child(), :nth-last-child(), :nth-of-type(),
-  ;;     :nth-last-of-type()).
+  ;;     :dir(), :heading()); a list (:is(), :where(), :not()); a relative
+  ;;     list ($selectorCompileProgramRelativeList, :has()); 16
+  ;;     coefficient, 20 offset, 24 form (0 An+B, 1 odd, 2 even)
+  ;;     (:nth-child(), :nth-last-child(), :nth-of-type(),
+  ;;     :nth-last-of-type());
+  ;;   9 namespace: 8 namespace URI (string);
+  ;;   10 anchor: the element that the enclosing :has() tests.
   ;; String: 0 byte length, 4 bytes, padded to a word.
   ;; Probe: 0 entry count, then per entry 0 state flags (1 names :hover, 2
   ;; :active), 4 offset of its compound; the next entry follows the
@@ -1862,6 +1873,94 @@
         (br $branches)))
     (local.get $list))
 
+  ;; Relative selector list, the argument of :has() (Selectors 4 §4.5):
+  ;; the branches of [$start, $end) split at top-level commas, each a
+  ;; relative selector, a complex selector after an optional leading >, +
+  ;; or ~ that relates it to the anchor element (the one :has() tests);
+  ;; without one, a descendant combinator does. Returns 1 when a branch
+  ;; faults (the list is strict), else 0.
+  ;; Relative list: 0 branch count, 4 per branch the offset of its
+  ;; relative selector. Relative selector: 0 scope, the elements its
+  ;; subject can be (62 the anchor's children, 43 its next sibling, 126
+  ;; its later siblings, 0 its descendants, 1 its later siblings and their
+  ;; descendants), 4 a list of its complex selector. A complex selector of
+  ;; one compound is that list's whole test: its scope is the relation. A
+  ;; longer one relates its first compound to an anchor compound, one
+  ;; anchor part, through the leading combinator.
+  (func $selectorCompileProgramRelativeList (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $count i32)
+    (local $index i32)
+    (local $branchEnd i32)
+    (local $branchStart i32)
+    (local $table i32)
+    (local $branch i32)
+    (local $relative i32)
+    (local $relation i32)
+    (local $list i32)
+    (local $node i32)
+    (local $anchor i32)
+    (local.set $index (local.get $start))
+    (block $counted
+      (loop $branches
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (local.set $branchEnd (call $selectorListBranchEnd (local.get $pointer) (local.get $index) (local.get $end)))
+        (br_if $counted (i32.ge_u (local.get $branchEnd) (local.get $end)))
+        (local.set $index (i32.add (local.get $branchEnd) (i32.const 1)))
+        (br $branches)))
+    (local.set $table (call $selectorProgramReserve (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 2))))
+    (call $selectorProgramStore (local.get $table) (local.get $count))
+    (local.set $index (local.get $start))
+    (loop $branches
+      (local.set $branchEnd (call $selectorListBranchEnd (local.get $pointer) (local.get $index) (local.get $end)))
+      (local.set $branchStart (call $selectorTrimStart (local.get $pointer) (local.get $index) (local.get $branchEnd)))
+      (local.set $relation (i32.const 32))
+      (if (i32.lt_u (local.get $branchStart) (local.get $branchEnd))
+        (then
+          (local.set $relation (i32.load8_u (i32.add (local.get $pointer) (local.get $branchStart))))
+          (if (i32.or (i32.eq (local.get $relation) (i32.const 62))
+              (i32.or (i32.eq (local.get $relation) (i32.const 43)) (i32.eq (local.get $relation) (i32.const 126))))
+            (then
+              (local.set $branchStart (call $selectorTrimStart (local.get $pointer)
+                (i32.add (local.get $branchStart) (i32.const 1)) (local.get $branchEnd))))
+            (else (local.set $relation (i32.const 32))))))
+      (local.set $relative (call $selectorProgramReserve (i32.const 4)))
+      (call $selectorProgramStore
+        (i32.add (local.get $table) (i32.shl (i32.add (local.get $branch) (i32.const 1)) (i32.const 2)))
+        (i32.sub (local.get $relative) (local.get $table)))
+      (local.set $list (call $selectorCompileProgramList (local.get $pointer) (local.get $branchStart) (local.get $branchEnd)))
+      (if (call $selectorProgramListFiltered (local.get $list) (i32.const 0)) (then (return (i32.const 1))))
+      (local.set $node (i32.add (local.get $list)
+        (i32.load offset=4 (i32.add (global.get $selectorProgramBuffer) (local.get $list)))))
+      (if (i32.eq (i32.load (i32.add (global.get $selectorProgramBuffer) (local.get $node))) (i32.const 1))
+        (then
+          (call $selectorProgramStore (local.get $relative)
+            (select (i32.const 0) (local.get $relation) (i32.eq (local.get $relation) (i32.const 32)))))
+        (else
+          (call $selectorProgramStore (local.get $relative)
+            (i32.or (i32.eq (local.get $relation) (i32.const 43)) (i32.eq (local.get $relation) (i32.const 126))))
+          ;; The first compound (no fault is left in the chain) relates to
+          ;; the anchor compound: complex 0 kind 1, 4 compound at 12; the
+          ;; compound's one part, kind 10, at 16.
+          (block $first
+            (loop $chain
+              (br_if $first (i32.eq (i32.load (i32.add (global.get $selectorProgramBuffer) (local.get $node))) (i32.const 1)))
+              (local.set $node (i32.add (local.get $node)
+                (i32.load offset=8 (i32.add (global.get $selectorProgramBuffer) (local.get $node)))))
+              (br $chain)))
+          (local.set $anchor (call $selectorProgramReserve (i32.const 24)))
+          (call $selectorProgramStore (local.get $anchor) (i32.const 1))
+          (call $selectorProgramStore (i32.add (local.get $anchor) (i32.const 4)) (i32.const 12))
+          (call $selectorProgramStore (i32.add (local.get $anchor) (i32.const 12)) (i32.const 12))
+          (call $selectorProgramStore (i32.add (local.get $anchor) (i32.const 16)) (i32.const 10))
+          (call $selectorProgramStore (i32.add (local.get $anchor) (i32.const 20)) (i32.const 8))
+          (call $selectorProgramStore (local.get $node) (local.get $relation))
+          (call $selectorProgramStore (i32.add (local.get $node) (i32.const 8))
+            (i32.sub (local.get $anchor) (local.get $node)))))
+      (local.set $branch (i32.add (local.get $branch) (i32.const 1)))
+      (local.set $index (i32.add (local.get $branchEnd) (i32.const 1)))
+      (br_if $branches (i32.lt_u (local.get $branch) (local.get $count))))
+    (i32.const 0))
+
   ;; Complex selector: the last compound of [$start, $end) and, before a
   ;; combinator, the complex selector left of it. The combinator is the
   ;; last top-level >, +, ~, || (stored as 124) or whitespace run;
@@ -2387,28 +2486,16 @@
           (then (call $selectorProgramStore (local.get $part) (i32.const 1))))))
     (if (i32.eq (local.get $code) (i32.const 6))
       (then
-        ;; A leading >, + or ~ relates the argument to children or later
-        ;; siblings; otherwise to descendants.
-        (if (i32.lt_u (local.get $argumentStart) (local.get $argumentEnd))
-          (then
-            (local.set $relation (i32.load8_u (i32.add (local.get $pointer) (local.get $argumentStart))))
-            (if (i32.or (i32.eq (local.get $relation) (i32.const 62))
-                (i32.or (i32.eq (local.get $relation) (i32.const 43)) (i32.eq (local.get $relation) (i32.const 126))))
-              (then
-                (local.set $argumentStart (call $selectorTrimStart (local.get $pointer)
-                  (i32.add (local.get $argumentStart) (i32.const 1)) (local.get $argumentEnd))))
-              (else (local.set $relation (i32.const 0))))))
-        (call $selectorProgramStore (call $selectorProgramReserve (i32.const 4)) (local.get $relation))
-        ;; :has() takes a strict list, and no pseudo-element is valid in
-        ;; it (§4.5).
+        ;; :has() takes a strict relative selector list, and no
+        ;; pseudo-element is valid in it (§4.5).
         (global.set $selectorPseudoRestriction (i32.const 0))
         (global.set $selectorInLogical (i32.const 1))
         (global.set $selectorProgramLeft (i32.const 0))
-        (local.set $list (call $selectorCompileProgramList (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)))
+        (local.set $list (call $selectorCompileProgramRelativeList (local.get $pointer) (local.get $argumentStart) (local.get $argumentEnd)))
         (global.set $selectorPseudoRestriction (local.get $savedRestriction))
         (global.set $selectorInLogical (local.get $savedInLogical))
         (global.set $selectorProgramLeft (local.get $savedLeft))
-        (if (call $selectorProgramListFiltered (local.get $list) (i32.const 0))
+        (if (local.get $list)
           (then (call $selectorProgramStore (local.get $part) (i32.const 1))))))
     (if (i32.and (i32.ge_u (local.get $code) (i32.const 7)) (i32.le_u (local.get $code) (i32.const 10)))
       (then

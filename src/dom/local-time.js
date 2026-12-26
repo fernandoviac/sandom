@@ -5,7 +5,6 @@
 // (design/interaction.md, "Date and time inputs", D4).
 import { fixDocumentClock } from "./document-clock.js";
 
-const DAY = 86400000;
 const formatters = new Map();
 
 // The render surface of `node`'s document, or null.
@@ -55,20 +54,4 @@ export function localNow(document, clock = fixDocumentClock(document)) {
   const epoch = clock.epochNow();
   const parts = Object.fromEntries(formatter(timeZone).formatToParts(epoch).map(({ type, value }) => [type, Number(value)]));
   return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second, ((epoch % 1000) + 1000) % 1000);
-}
-
-// The number that an empty date or time input steps from, as Chrome's
-// DefaultValueForStepUp gives it: today, this month, this week's Monday,
-// now, or this time of day; NaN for another input or a value.
-export function emptyStepNumber(input) {
-  const type = input.type;
-  if (!["date", "month", "week", "time", "datetime-local"].includes(type) || input.value !== "") return NaN;
-  const now = localNow(input.ownerDocument);
-  const day = Math.floor(now / DAY) * DAY;
-  if (type === "date") return day;
-  if (type === "datetime-local") return Math.floor(now / 60000) * 60000;
-  if (type === "time") return Math.floor((now - day) / 60000) * 60000;
-  if (type === "week") return day - ((new Date(day).getUTCDay() + 6) % 7) * DAY;
-  const date = new Date(day);
-  return (date.getUTCFullYear() - 1970) * 12 + date.getUTCMonth();
 }

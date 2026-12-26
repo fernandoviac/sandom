@@ -1,7 +1,8 @@
   ;; ==========================================================================
-  ;; Stroked SVG text
+  ;; Stroked text
   ;;
-  ;; The stroke of an SVG text run paints the stroked outline of each glyph,
+  ;; The stroke of an SVG text run, and the -webkit-text-stroke of HTML text
+  ;; (Compatibility Standard §5), paint the stroked outline of each glyph,
   ;; as Blink strokes each glyph's path with the text's stroke data. Each
   ;; painted glyph is one CMD_SVG_PATH whose index names a text stroke slot:
   ;; the outline of (font, glyph) with one stroke style. The core writes the
@@ -17,16 +18,24 @@
   ;; the synthetic oblique of the raster plan's glyphs, then the text's own
   ;; transform.
   ;;
-  ;; The text record carries the stroke (dom-wasm engine-svg.watpart
-  ;; $engineSvgText): its color and opacity in NODE_SVG_STROKE_COLOR and
-  ;; NODE_SVG_STROKE_OPACITY, its cap and join in NODE_SVG_LINE_CAP and
-  ;; NODE_SVG_LINE_JOIN, and a geometry pool span: entry 0 holds the width,
-  ;; the miter limit, the dash phase and the dash count (f32, user units),
-  ;; the next entries the dash lengths (f32, six per entry). NODE_SVG_PAINT_ORDER
-  ;; orders the fill and the stroke ($advanceTextCommand).
+  ;; The text record carries the stroke. An SVG text's (dom-wasm
+  ;; engine-svg.watpart $engineSvgText): its color and opacity in
+  ;; NODE_SVG_STROKE_COLOR and NODE_SVG_STROKE_OPACITY, its cap and join in
+  ;; NODE_SVG_LINE_CAP and NODE_SVG_LINE_JOIN, and a geometry pool span:
+  ;; entry 0 holds the width, the miter limit, the dash phase and the dash
+  ;; count (f32, user units), the next entries the dash lengths (f32, six
+  ;; per entry). An HTML text's (dom-wasm text-paint-fields.watpart
+  ;; $textStrokeWrite): its width in NODE_TEXT_STROKE_WIDTH and its color in
+  ;; NODE_TEXT_STROKE_COLOR, or the text color; it strokes as Blink's
+  ;; GraphicsContext does, with butt caps, miter joins and a miter limit of
+  ;; 4, without dashes. NODE_SVG_PAINT_ORDER orders the fill and the stroke
+  ;; of both ($advanceTextCommand). The stroke of SVG text strokes its
+  ;; decorations ("Decoration strokes"); HTML text paints its decorations
+  ;; unstroked, in the stroke color for currentcolor (dom-wasm
+  ;; text-decoration.watpart), as Blink does.
   ;; ==========================================================================
 
-  (global $TEXT_STROKE_PATH_INDEX_BASE i32 (i32.const 0xc000))
+  (global $TEXT_STROKE_PATH_INDEX_BASE i32 (i32.const 0xc000)) (; host ;)
   (global $TEXT_STROKE_PATH_CAPACITY i32 (i32.const 0x3ffd))
 
   ;; Stroke styles in font units, 24 bytes each: f32 width, f32 miter limit,
@@ -289,12 +298,16 @@
     (f32.store offset=20 (local.get $record) (local.get $height))
     (local.get $slot))
 
-  ;; Whether the SVG text node at $nodePtr paints a stroke: an SVG text run
+  ;; Whether the text node at $nodePtr paints a stroke: an SVG text run
   ;; with a positive width, a visible stroke color or a paint server, and a
-  ;; stroke span.
+  ;; stroke span; HTML text with a positive -webkit-text-stroke-width and a
+  ;; visible stroke color.
   (func $textStrokePainted (param $nodePtr i32) (result i32)
     (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ANCHOR))))
-      (then (return (i32.const 0))))
+      (then
+        (return (i32.and
+          (f32.gt (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_STROKE_WIDTH))) (f32.const 0))
+          (f32.gt (f32.load offset=12 (call $tsHtmlColor (local.get $nodePtr))) (f32.const 0))))))
     (if (i32.eqz (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_GEOM_LENGTH))))
       (then (return (i32.const 0))))
     (i32.and
@@ -306,6 +319,34 @@
             (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_OPACITY))))
           (f32.const 0))
         (call $textPaintServer (local.get $nodePtr) (i32.const 1)))))
+
+  ;; Whether the node at $nodePtr is SVG text.
+  (func $tsSvgText (param $nodePtr i32) (result i32)
+    (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_TEXT_ANCHOR))) (i32.const 0)))
+
+  ;; Whether the stroke of the text node at $nodePtr strokes its
+  ;; decorations: SVG text that paints a stroke.
+  (func $tsDecorationsStroked (param $nodePtr i32) (result i32)
+    (i32.and (call $tsSvgText (local.get $nodePtr)) (call $textStrokePainted (local.get $nodePtr))))
+
+  ;; The f32 RGBA of the -webkit-text-stroke of the HTML text node at
+  ;; $nodePtr: its color (NODE_TEXT_STROKE_SET), else its text color. A
+  ;; stroke color lives in $tsHtmlColorScratch until the next call.
+  (global $tsHtmlColorScratch (mut i32) (i32.const 0))
+  (func $tsHtmlColor (param $nodePtr i32) (result i32)
+    (local $packed i32) (local $component i32)
+    (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_STROKE_SET))))
+      (then (return (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_COLOR)))))
+    (if (i32.eqz (global.get $tsHtmlColorScratch))
+      (then (global.set $tsHtmlColorScratch (call $cgAllocate (i32.const 16)))))
+    (local.set $packed (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_STROKE_COLOR))))
+    (loop $components
+      (f32.store (i32.add (global.get $tsHtmlColorScratch) (i32.shl (local.get $component) (i32.const 2)))
+        (f32.div (f32.convert_i32_u (i32.and (i32.shr_u (local.get $packed) (i32.shl (local.get $component) (i32.const 3))) (i32.const 0xFF)))
+          (f32.const 255)))
+      (local.set $component (i32.add (local.get $component) (i32.const 1)))
+      (br_if $components (i32.lt_u (local.get $component) (i32.const 4))))
+    (global.get $tsHtmlColorScratch))
 
   ;; ---- Paint servers ----
   ;;
@@ -404,7 +445,7 @@
         (local.set $te (f32.load offset=16 (local.get $xform))) (local.set $tf (f32.load offset=20 (local.get $xform)))))
     ;; The text's transform to the screen gives the scale at which its box
     ;; is measured, as getBBox measures it.
-    (call $svgTextBox (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE))
+    (call $svgTextObjectBox (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE))
       (call $svgScreenScale (local.get $ta) (local.get $tb) (local.get $tc) (local.get $td)))
     (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
     (if (f32.lt (local.get $right) (local.get $left))
@@ -527,10 +568,14 @@
         (if (i32.eq (global.get $commandCursor) (local.get $start)) (then (return)))))
     (call $paintTextStroke (local.get $start) (local.get $inner) (local.get $nodePtr)))
 
-  ;; The style index of the stroke of the SVG text node at $nodePtr in font
+  ;; The style index of the stroke of the text node at $nodePtr in font
   ;; units, at $scale user units per font unit.
   (func $tsNodeStyle (param $nodePtr i32) (param $scale f32) (result i32)
     (local $span i32) (local $dashCount i32) (local $dash i32)
+    (if (i32.eqz (call $tsSvgText (local.get $nodePtr)))
+      (then (return (call $tsStyleIndex
+        (f32.div (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_STROKE_WIDTH))) (local.get $scale))
+        (f32.const 4) (f32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))))
     (local.set $span (i32.add (global.get $SVG_GEOM_POOL_BASE)
       (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_GEOM_OFFSET)))))
     (local.set $dashCount (i32.trunc_f32_u (f32.load offset=12 (local.get $span))))
@@ -555,17 +600,20 @@
       (local.get $dashCount)))
 
   ;; The farthest a miter join, a square cap or a round part of the stroke
-  ;; of the SVG text node at $nodePtr reaches past the outline, plus one
-  ;; unit, in font units at $scale user units per font unit.
+  ;; of the text node at $nodePtr reaches past the outline, plus one unit,
+  ;; in font units at $scale user units per font unit.
   (func $tsReach (param $nodePtr i32) (param $scale f32) (result f32)
     (local $span i32)
+    (if (i32.eqz (call $tsSvgText (local.get $nodePtr)))
+      (then (return (f32.add (f32.mul (f32.div (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_STROKE_WIDTH)))
+        (local.get $scale)) (f32.const 2)) (f32.const 1)))))
     (local.set $span (i32.add (global.get $SVG_GEOM_POOL_BASE)
       (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_GEOM_OFFSET)))))
     (f32.add (f32.mul (f32.mul (f32.div (f32.load (local.get $span)) (local.get $scale)) (f32.const 0.5))
       (f32.max (f32.load offset=4 (local.get $span)) (f32.const 1.5))) (f32.const 1)))
 
-  ;; Emits the CMD_SVG_PATH of text stroke slot $slot of the SVG text node
-  ;; at $nodePtr: font units map to the text's space by q -> (originX +
+  ;; Emits the CMD_SVG_PATH of text stroke slot $slot of the text node at
+  ;; $nodePtr: font units map to the text's space by q -> (originX +
   ;; a q.x + c q.y, originY + a q.y), then by the text's transform at
   ;; $xform (six f32, 0 for none). $reach grows the slot's box to bound the
   ;; stroke. An empty box (a space) emits nothing.
@@ -603,11 +651,16 @@
     (f32.store (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_H))
       (f32.add (f32.sub (f32.load offset=20 (local.get $record)) (f32.load offset=12 (local.get $record)))
         (f32.mul (local.get $reach) (f32.const 2))))
-    (memory.copy (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_COLOR))
-      (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_COLOR)) (i32.const 12))
-    (f32.store (i32.add (local.get $command) (i32.add (global.get $CMD_SVG_PATH_OFFSET_COLOR) (i32.const 12)))
-      (f32.mul (f32.load offset=12 (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_COLOR)))
-        (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_OPACITY)))))
+    (if (call $tsSvgText (local.get $nodePtr))
+      (then
+        (memory.copy (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_COLOR))
+          (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_COLOR)) (i32.const 12))
+        (f32.store (i32.add (local.get $command) (i32.add (global.get $CMD_SVG_PATH_OFFSET_COLOR) (i32.const 12)))
+          (f32.mul (f32.load offset=12 (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_COLOR)))
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_SVG_STROKE_OPACITY))))))
+      (else
+        (memory.copy (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_COLOR))
+          (call $tsHtmlColor (local.get $nodePtr)) (i32.const 16))))
     ;; A paint server stroke's outlines make its mask ($textPaintServerWrap).
     (if (call $textPaintServer (local.get $nodePtr) (i32.const 1))
       (then (call $textPaintServerMaskColor (i32.add (local.get $command) (global.get $CMD_SVG_PATH_OFFSET_COLOR)))))
@@ -624,8 +677,8 @@
     (global.set $commandCursor (i32.add (local.get $command) (global.get $CMD_SVG_PATH_SIZE_XFORM))))
 
   ;; Emits the stroked outline of every glyph of the CMD_TEXT at $cmdPtr of
-  ;; the SVG text node at $nodePtr, as $textStrokePainted says it paints,
-  ;; then the strokes of the decorations that wait for them
+  ;; the text node at $nodePtr, as $textStrokePainted says it paints, then
+  ;; the strokes of the decorations that wait for them
   ;; ($tsDecorationsWithGlyphs).
   (func $emitTextStrokes (param $cmdPtr i32) (param $nodePtr i32)
     (local $scale f32) (local $style i32) (local $fontIndex i32) (local $reach f32)
@@ -764,7 +817,7 @@
   (func $paintTextDecorationStrokes (param $nodePtr i32) (param $fillStart i32) (param $scale f32) (param $from i32)
     (local $length i32) (local $fill i32) (local $start i32) (local $xform i32)
     (if (i32.or (i32.or (global.get $commandOverflow) (i32.le_u (global.get $tsDecorationCount) (local.get $from)))
-          (i32.eqz (call $textStrokePainted (local.get $nodePtr))))
+          (i32.eqz (call $tsDecorationsStroked (local.get $nodePtr))))
       (then (return)))
     (local.set $xform (call $tsCurrentXform))
     (local.set $length (i32.sub (global.get $commandCursor) (local.get $fillStart)))

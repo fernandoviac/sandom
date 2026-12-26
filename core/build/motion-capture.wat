@@ -6,7 +6,7 @@
   ;; Sibling source packages receive fixed non-overlapping scratch windows;
   ;; frame-sequence owns memory from page 14 onward.
   (memory $memory (export "memory") 18 4096)
-  (global $COLOR_BASE i32 (i32.const 786432))
+  (global $COLOR_BASE i32 (i32.const 786432)) (; host ;)
   (global $GIF_BASE i32 (i32.const 851968))
 
   ;; component: motion-capture.watpart
@@ -54,8 +54,8 @@
     (global.set $error (i32.const 0)))
 
   ;; flags: MOTION_EFFECT_PROGRESSING, MOTION_EFFECT_EXTERNAL_TIMELINE.
-  (global $MOTION_EFFECT_PROGRESSING i32 (i32.const 1))
-  (global $MOTION_EFFECT_EXTERNAL_TIMELINE i32 (i32.const 2))
+  (global $MOTION_EFFECT_PROGRESSING i32 (i32.const 1)) (; host ;)
+  (global $MOTION_EFFECT_EXTERNAL_TIMELINE i32 (i32.const 2)) (; host ;)
   (func (export "motion_add_effect")
     (param $flags i32)
     (param $startTime f64)
@@ -135,10 +135,10 @@
 
   ;; The motion of the inspected effects: static, finite, unbounded, or
   ;; external (a scroll-driven timeline).
-  (global $MOTION_STATIC i32 (i32.const 0))
-  (global $MOTION_FINITE i32 (i32.const 1))
-  (global $MOTION_UNBOUNDED i32 (i32.const 2))
-  (global $MOTION_EXTERNAL i32 (i32.const 3))
+  (global $MOTION_STATIC i32 (i32.const 0)) (; host ;)
+  (global $MOTION_FINITE i32 (i32.const 1)) (; host ;)
+  (global $MOTION_UNBOUNDED i32 (i32.const 2)) (; host ;)
+  (global $MOTION_EXTERNAL i32 (i32.const 3)) (; host ;)
   (func (export "motion_classification") (result i32) (global.get $classification))
   (func (export "motion_finite_end") (result f64) (global.get $finiteEnd))
   (func (export "motion_effect_start") (param $index i32) (result f64)
@@ -179,13 +179,13 @@
   ;; inspection (active, or before with a backwards fill, or after with a
   ;; forwards fill), _ITERATION_INDEX and _ITERATION_PROGRESS (NaN outside
   ;; the active phase or for a 0 duration).
-  (global $MOTION_PHASE_BEFORE i32 (i32.const 0))
-  (global $MOTION_PHASE_ACTIVE i32 (i32.const 1))
-  (global $MOTION_PHASE_AFTER i32 (i32.const 2))
-  (global $MOTION_PHASE_EXTERNAL i32 (i32.const 3))
-  (global $MOTION_PHASE_VALUE_MEMBERSHIP i32 (i32.const 0))
-  (global $MOTION_PHASE_VALUE_ITERATION_INDEX i32 (i32.const 1))
-  (global $MOTION_PHASE_VALUE_ITERATION_PROGRESS i32 (i32.const 2))
+  (global $MOTION_PHASE_BEFORE i32 (i32.const 0)) (; host ;)
+  (global $MOTION_PHASE_ACTIVE i32 (i32.const 1)) (; host ;)
+  (global $MOTION_PHASE_AFTER i32 (i32.const 2)) (; host ;)
+  (global $MOTION_PHASE_EXTERNAL i32 (i32.const 3)) (; host ;)
+  (global $MOTION_PHASE_VALUE_MEMBERSHIP i32 (i32.const 0)) (; host ;)
+  (global $MOTION_PHASE_VALUE_ITERATION_INDEX i32 (i32.const 1)) (; host ;)
+  (global $MOTION_PHASE_VALUE_ITERATION_PROGRESS i32 (i32.const 2)) (; host ;)
   (func (export "motion_effect_phase") (param $external i32) (param $activeTime f64) (param $duration f64)
       (param $iterations f64) (param $fill i32) (result i32)
     (local $phase i32) (local $index f64)
@@ -5838,9 +5838,9 @@
   ;; create, add a frame, finish) and the binding's argument rules.
   (data (i32.const 0x0800) "\05width\06height\09loopCount\0ealphaThreshold")
   (data (i32.const 0x0840) "\1cCannot create GIF recorder: \19Cannot encode GIF frame: \1cCannot finish GIF recorder: ")
-  (global $FRAME_SEQUENCE_CONTEXT_CREATE i32 (i32.const 0))
-  (global $FRAME_SEQUENCE_CONTEXT_ADD_FRAME i32 (i32.const 1))
-  (global $FRAME_SEQUENCE_CONTEXT_FINISH i32 (i32.const 2))
+  (global $FRAME_SEQUENCE_CONTEXT_CREATE i32 (i32.const 0)) (; host ;)
+  (global $FRAME_SEQUENCE_CONTEXT_ADD_FRAME i32 (i32.const 1)) (; host ;)
+  (global $FRAME_SEQUENCE_CONTEXT_FINISH i32 (i32.const 2)) (; host ;)
   (data (i32.const 0x08a0) "\19 must be an integer from \09 through \1cpixels must contain exactly \0d RGBA samples")
   (data (i32.const 0x0900) "candidateRectangles exceeds the WebAssembly capacity")
 

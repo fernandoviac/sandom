@@ -37,7 +37,7 @@ function readSection(module, label) {
 function constantOf(table, name, label) {
   const value = table.get(name);
   if (value === undefined) {
-    throw new Error(`${label} defines no layout constant ${name}; define it as an upper-case i32 global of the component that owns it`);
+    throw new Error(`${label} defines no layout constant ${name}; define it as an upper-case i32 global of the component that owns it, marked (; host ;)`);
   }
   return value;
 }

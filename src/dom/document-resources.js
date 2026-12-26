@@ -50,10 +50,15 @@ function resourceCacheKey(finalURL, digest) {
   return `${digest} ${finalURL}`;
 }
 
+// `settleInTask(promise)` gives a promise that settles in a task of the
+// document's task queue after `promise` settles (realm-host-completions.js,
+// settleInDocumentTask): the page's promise of a dynamic import. A loader
+// without it (a loader of images alone) opens no module session.
 export function createDocumentResourceLoader({
   host = noResourceHost,
   documentURL,
   topLevelOrigin = null,
+  settleInTask = null,
 }) {
   validateSandomHost(host, "Document resource loading");
   const normalizedDocumentURL = new URL(documentURL).href;
@@ -78,6 +83,31 @@ export function createDocumentResourceLoader({
   let classicScriptSession = null;
   let cachedRecords = null;
   let released = false;
+  // The host effects in flight after whose end page code continues or a
+  // task of the document runs: an image's fetch and decode, a linked style
+  // sheet's fetch, a font's fetch and decode, a classic script's fetch, a fetch of the page until its
+  // response body has arrived, and a load of the module session (a module
+  // graph's fetch and link, or a dynamic import's). The core takes their
+  // count for the document's page work (script_page_work; scripts.js,
+  // pageWork), which a host that settles the page on a virtual clock reads
+  // (pendingPageWork().resourceLoads in src/dom/render-surface.js).
+  const hostWork = new Set();
+  const trackHostWork = (work) => {
+    const held = Promise.resolve(work).finally(() => hostWork.delete(held));
+    held.catch(() => {});
+    hostWork.add(held);
+    return work;
+  };
+  // The promise of each queued task of the document until it has run: the
+  // core counts the tasks (script_task_queued, script_task_ran), and the
+  // host waits on these.
+  const taskWork = new Set();
+  const holdTask = (work) => {
+    const held = Promise.resolve(work).finally(() => taskWork.delete(held));
+    held.catch(() => {});
+    taskWork.add(held);
+    return work;
+  };
 
   const session = () => {
     if (released) {
@@ -267,7 +297,11 @@ export function createDocumentResourceLoader({
   }
 
   // Script fetch of the document environment. The host decides whether it
-  // has a script fetch provider; Sandom has none.
+  // has a script fetch provider; Sandom has none. The fetch is host work
+  // until its response body has arrived, whether or not the page reads it,
+  // as a browser receives the body into the response: a clone of the
+  // response reads the body to its end, and the page's response keeps the
+  // chunks for the page. A clone is made before the page's reaction runs.
   const fetch = (input, init) => {
     const fetchSession = session();
     if (typeof fetchSession.fetch !== "function") {
@@ -279,12 +313,31 @@ export function createDocumentResourceLoader({
         ),
       );
     }
-    return fetchSession.fetch(input, init);
+    const fetched = Promise.try(fetchSession.fetch, input, init);
+    trackHostWork(fetched.then((response) => response.body === null ? undefined : response.clone().body.pipeTo(new WritableStream())));
+    return unlessReleased(fetched);
   };
+
+  // The page's promise of a host load (a fetch, a dynamic import): one
+  // that settles after the release never settles, so no page code runs in
+  // the released document and no rejection reaches its realm, which no
+  // longer reports it (in Deno the runtime's default would end the
+  // process).
+  const unlessReleased = (load) =>
+    new Promise((resolve, reject) => {
+      load.then((value) => {
+        if (!released) resolve(value);
+      }, (error) => {
+        if (!released) reject(error);
+      });
+    });
 
   // The host module session of this document. It requests every module
   // through this loader, so each module is a recorded resource demand.
   const openModuleSession = () => {
+    if (settleInTask === null) {
+      throw new TypeError(`The resource loader of ${normalizedDocumentURL} has no settleInTask, which its module session needs: create it with the document's settleInTask`);
+    }
     const resourceSessionForModules = session();
     moduleSession ??= validateModuleSession(
       host.openModuleSession(Object.freeze({
@@ -302,6 +355,8 @@ export function createDocumentResourceLoader({
             signal,
           }),
         fetch,
+        trackLoad: trackHostWork,
+        settleLoad: settleInTask,
       })),
       host.backend,
     );
@@ -347,6 +402,18 @@ export function createDocumentResourceLoader({
     },
     resolveResource,
     fetch,
+    // Holds host effect `work` (a promise) as host work until it settles,
+    // and returns it.
+    trackHostWork,
+    // Holds the promise of a queued task until it settles, and returns it.
+    holdTask,
+    get hostWorkInFlight() {
+      return hostWork.size;
+    },
+    // The promises of the host work in flight and of the queued tasks.
+    heldWork() {
+      return [...hostWork, ...taskWork];
+    },
     supplyStylesheetSource(url, source) {
       if (released) session();
       suppliedStylesheetSources.set(new URL(url).href, source);

@@ -373,6 +373,130 @@
     (call $beginOperation)
     (call $fontCatalogSelectFace (local.get $handle) (local.get $key) (local.get $length)
       (local.get $weight) (local.get $stretch) (local.get $slope) (i32.const 0)))
+  ;; The faces of the FontFaceSet of document $document that match the CSS
+  ;; font value $font for the text $text (CSS Font Loading 3, 3.1, "find
+  ;; the matching font faces"). The value parses as the font shorthand,
+  ;; with relative values against the initial ones; a CSS-wide keyword does
+  ;; not parse. For each family of its list that an @font-face rule of the
+  ;; document names in catalog $handle, font matching (CSS Fonts 4, 5.2)
+  ;; selects the faces with the descriptors of the best face, loaded or
+  ;; declared, and of those the faces whose unicode-range holds a scalar of
+  ;; $text (none for an empty text). A list of u32 catalog face IDs as
+  ;; standard output, in the family list's order; the result is their
+  ;; count, or -1 for a value that does not parse as a font.
+  (func (export "font_face_set_matching_faces") (param $handle i64) (param $document i64)
+    (param $font i32) (param $fontLength i32) (param $text i32) (param $textLength i32) (result i32)
+    (local $catalog i32) (local $families i32) (local $familiesLength i32) (local $start i32) (local $end i32)
+    (local $alias i32) (local $family i32) (local $best i32) (local $bestFace i32) (local $face i32)
+    (local $out i32) (local $count i32) (local $capacity i32) (local $index i32)
+    (local $weight f64) (local $stretch f64) (local $slope f64)
+    (call $beginOperation)
+    (local.set $catalog (call $fontRequireCatalog (local.get $handle)))
+    (if (i32.eqz (local.get $catalog)) (then (return (i32.const -1))))
+    (if (i32.eqz (i32.and (call $validByteRange (local.get $font) (local.get $fontLength))
+          (call $validByteRange (local.get $text) (local.get $textLength))))
+      (then (call $continuationError) (return (i32.const -1))))
+    ;; The initial font: 16px (medium) for relative sizes, weight 400.
+    (global.set $fcParent (f64.const 16))
+    (global.set $fcRoot (f64.const 16))
+    (global.set $fcWidth (f64.const 0))
+    (global.set $fcHeight (f64.const 0))
+    (if (i32.eqz (call $fpParse (local.get $font) (local.get $fontLength) (f64.const 400)))
+      (then (return (i32.const -1))))
+    (local.set $weight (global.get $fpWeight))
+    (local.set $slope (global.get $fpSlope))
+    (local.set $stretch (call $measurementStretch (global.get $fpStretch)))
+    (local.set $familiesLength (i32.sub (global.get $textLength) (global.get $fpFamilyOffset)))
+    (local.set $families (call $copyString (i32.add (global.get $textBuffer) (global.get $fpFamilyOffset))
+      (local.get $familiesLength) (i32.const 0)))
+    ;; Room for every face of the catalog.
+    (local.set $family (i32.load offset=24 (local.get $catalog)))
+    (block $counted (loop $countFamilies
+      (br_if $counted (i32.eqz (local.get $family)))
+      (local.set $face (i32.load offset=32 (local.get $family)))
+      (block $facesCounted (loop $countFaces
+        (br_if $facesCounted (i32.eqz (local.get $face)))
+        (local.set $capacity (i32.add (local.get $capacity) (i32.const 1)))
+        (local.set $face (i32.load (local.get $face)))
+        (br $countFaces)))
+      (local.set $family (i32.load (local.get $family)))
+      (br $countFamilies)))
+    (local.set $out (call $allocateTransient (i32.shl (i32.add (local.get $capacity) (i32.const 1)) (i32.const 2))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $start) (local.get $familiesLength)))
+      (local.set $end (local.get $start))
+      (block $comma (loop $bytes
+        (br_if $comma (i32.ge_u (local.get $end) (local.get $familiesLength)))
+        (br_if $comma (i32.eq (i32.load8_u (i32.add (local.get $families) (local.get $end))) (i32.const 44)))
+        (local.set $end (i32.add (local.get $end) (i32.const 1))) (br $bytes)))
+      ;; An unquoted generic family keyword names no @font-face family.
+      (if (i32.eqz (call $fontEntryIsGenericKeyword (i32.add (local.get $families) (local.get $start)) (i32.sub (local.get $end) (local.get $start))))
+        (then
+          (drop (call $fontNormalize (i32.add (local.get $families) (local.get $start)) (i32.sub (local.get $end) (local.get $start)) (i32.const 1)))
+          (local.set $alias (call $fontCatalogFind (local.get $catalog) (global.get $outputPointer) (global.get $outputLength)
+            (i32.const 1) (local.get $document)))
+          (local.set $family (select (i32.const 0)
+            (call $fontCatalogFamily (local.get $catalog) (i32.load offset=12 (local.get $alias)) (i32.load offset=16 (local.get $alias)))
+            (i32.eqz (local.get $alias))))
+          (if (local.get $family)
+            (then
+              (local.set $best (call $fontCatalogSelectFace (local.get $handle) (i32.load offset=4 (local.get $family)) (i32.load offset=8 (local.get $family))
+                (local.get $weight) (local.get $stretch) (local.get $slope) (i32.const 1)))
+              (local.set $bestFace (select (i32.const 0) (call $fontFindFace (local.get $family) (local.get $best)) (i32.eqz (local.get $best))))
+              (if (local.get $bestFace)
+                (then
+                  (local.set $face (i32.load offset=32 (local.get $family)))
+                  (block $faced (loop $faces
+                    (br_if $faced (i32.eqz (local.get $face)))
+                    (if (i32.and (i32.ge_s (i32.load offset=24 (local.get $face)) (i32.const 0))
+                          (i32.and (call $fontFaceDescriptorsEqual (local.get $face) (local.get $bestFace))
+                            (call $fontFaceRangeHoldsText (local.get $face) (local.get $text) (local.get $textLength))))
+                      (then
+                        ;; A family that the list names twice adds its faces once.
+                        (local.set $index (i32.const 0))
+                        (block $listed (loop $known
+                          (br_if $listed (i32.ge_u (local.get $index) (local.get $count)))
+                          (br_if $listed (i32.eq (i32.load (i32.add (local.get $out) (i32.shl (local.get $index) (i32.const 2))))
+                            (i32.load offset=4 (local.get $face))))
+                          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                          (br $known)))
+                        (if (i32.eq (local.get $index) (local.get $count))
+                          (then
+                            (i32.store (i32.add (local.get $out) (i32.shl (local.get $count) (i32.const 2))) (i32.load offset=4 (local.get $face)))
+                            (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+                    (local.set $face (i32.load (local.get $face)))
+                    (br $faces)))))))))
+      (local.set $start (i32.add (local.get $end) (i32.const 1)))
+      (br $entries)))
+    (call $free (local.get $families))
+    (call $setStringOutput (local.get $out) (i32.shl (local.get $count) (i32.const 2)))
+    (local.get $count))
+
+  ;; Whether the unicode-range of catalog face $face holds a scalar of the
+  ;; UTF-8 text $text.
+  (func $fontFaceRangeHoldsText (param $face i32) (param $text i32) (param $length i32) (result i32)
+    (local $index i32) (local $lead i32) (local $scalar i32) (local $size i32) (local $byte i32)
+    (block $done (loop $scalars
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $lead (i32.load8_u (i32.add (local.get $text) (local.get $index))))
+      (local.set $size (if (result i32) (i32.lt_u (local.get $lead) (i32.const 0x80)) (then (i32.const 1))
+        (else (if (result i32) (i32.lt_u (local.get $lead) (i32.const 0xe0)) (then (i32.const 2))
+          (else (if (result i32) (i32.lt_u (local.get $lead) (i32.const 0xf0)) (then (i32.const 3)) (else (i32.const 4))))))))
+      (local.set $scalar (i32.and (local.get $lead)
+        (select (i32.const 0x7f) (i32.shr_u (i32.const 0x7f) (local.get $size)) (i32.eq (local.get $size) (i32.const 1)))))
+      (local.set $byte (i32.const 1))
+      (block $continued (loop $continuation
+        (br_if $continued (i32.ge_u (local.get $byte) (local.get $size)))
+        (br_if $continued (i32.ge_u (i32.add (local.get $index) (local.get $byte)) (local.get $length)))
+        (local.set $scalar (i32.or (i32.shl (local.get $scalar) (i32.const 6))
+          (i32.and (i32.load8_u (i32.add (local.get $text) (i32.add (local.get $index) (local.get $byte)))) (i32.const 0x3f))))
+        (local.set $byte (i32.add (local.get $byte) (i32.const 1)))
+        (br $continuation)))
+      (if (call $fontFaceRangeContains (local.get $face) (local.get $scalar)) (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (local.get $size)))
+      (br $scalars)))
+    (i32.const 0))
+
   (func $fontMetricEqual (param $left f64) (param $right f64) (result i32)
     (i32.or (f64.eq (local.get $left) (local.get $right))
       (i32.and (f64.ne (local.get $left) (local.get $left)) (f64.ne (local.get $right) (local.get $right)))))
@@ -479,11 +603,21 @@
     (call $free (i32.load offset=12 (local.get $family)))
     (call $free (i32.load offset=20 (local.get $family))) (call $free (local.get $family))
     (call $fontCatalogChanged (local.get $catalog)))
+  ;; The document leaves the catalog: a release of its fonts, before the
+  ;; collector disposes it. Its render context of this catalog goes with
+  ;; the binding, and with the context the FONT_STACK_TABLE entries that
+  ;; the document holds ($fontRenderDocumentRelease): a released document
+  ;; that waits for the collector holds no entry of the table.
   (func (export "font_catalog_unbind_document") (param $handle i64) (param $document i64) (result i32)
-    (local $catalog i32) (local $binding i32) (local $link i32)
+    (local $catalog i32) (local $binding i32) (local $link i32) (local $context i32)
     (call $beginOperation)
     (local.set $catalog (call $fontRequireCatalog (local.get $handle)))
     (if (i32.eqz (local.get $catalog)) (then (return (i32.const 0))))
+    (local.set $context (call $fontRenderDocumentFind (local.get $document)))
+    (if (if (result i32) (local.get $context)
+          (then (i64.eq (i64.load offset=16 (local.get $context)) (local.get $handle)))
+          (else (i32.const 0)))
+      (then (call $fontRenderDocumentRelease (local.get $document))))
     (local.set $link (i32.add (local.get $catalog) (i32.const 28)))
     (block $done (loop $bindings
       (local.set $binding (i32.load (local.get $link)))
@@ -502,7 +636,7 @@
     (if (i32.eqz (local.get $family)) (then (return (i32.const 0))))
     (i32.load offset=36 (local.get $family)))
   ;; The flag of font_catalog_family_flags for a variable family.
-  (global $FONT_FAMILY_VARIABLE i32 (i32.const 1))
+  (global $FONT_FAMILY_VARIABLE i32 (i32.const 1)) (; host ;)
   (func (export "font_catalog_family_flags") (param $handle i64) (param $key i32) (param $length i32) (result i32)
     (local $family i32) (call $beginOperation)
     (local.set $family (call $fontRequireFamily (local.get $handle) (local.get $key) (local.get $length)))
@@ -650,7 +784,7 @@
       (local.set $start (i32.add (local.get $end) (i32.const 1))) (br $entries))) (i32.const 0))
   (func $fontFreeFace (param $face i32)
     (call $free (i32.load offset=104 (local.get $face)))
-    (call $free (i32.load offset=112 (local.get $face)))
+    (call $renderer_engine_fontFileRelease (i32.load offset=112 (local.get $face)))
     (call $free (local.get $face)))
   ;; Whether the unicode-range of a catalog face contains $scalar.
   (func $fontFaceRangeContains (param $face i32) (param $scalar i32) (result i32)
@@ -792,7 +926,7 @@
   ;; The ranges of a unicode-range descriptor value as the output bytes
   ;; (UNICODE_RANGE records of u32 start and end, sorted and disjoint), and
   ;; their count; -1 with no output for an invalid descriptor.
-  (global $UNICODE_RANGE_SIZE i32 (i32.const 8))
+  (global $UNICODE_RANGE_SIZE i32 (i32.const 8)) (; host ;)
   (global $UNICODE_RANGE_START i32 (i32.const 0))
   (global $UNICODE_RANGE_END i32 (i32.const 4))
   (func (export "font_unicode_range_parse") (param $pointer i32) (param $length i32) (result i32)

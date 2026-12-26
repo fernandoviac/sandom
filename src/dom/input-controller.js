@@ -320,6 +320,9 @@ export function createInputController(layoutOptions, editingPlatform, document, 
       core.status("input_state_click_interval_set", state.handle, doubleClickInterval);
       states.set(owner, state);
       stateFinalizer?.register(state, { core, handle: state.handle });
+      // The pointer capture of the document's elements reads and changes
+      // this state's pointers.
+      owner._pointerController = pointerController;
     }
     return state;
   }
@@ -339,7 +342,10 @@ export function createInputController(layoutOptions, editingPlatform, document, 
   // with a run driver (src/dom/input-run-driver.js) gives the run to it,
   // which dispatches the events; the run's answers are then unknown, and
   // runOwned returns null.
-  function runOwned(state, root, run, records, hooks = {}) {
+  function runOwned(state, root, run, givenRecords, hooks = {}) {
+    // The run's own copies: a clipboard key gives its record a DataTransfer
+    // of its own, and a logged record (logInteraction) is frozen.
+    const records = givenRecords.map((record) => ({ ...record }));
     const core = state.core;
     const results = new Array(records.length);
     const viewportResults = new Set();
@@ -351,6 +357,12 @@ export function createInputController(layoutOptions, editingPlatform, document, 
     const eyedropperRequests = [];
     const clipboardReads = [];
     const host = {
+      // The input record of a notification: a click's release.
+      inputRecord(index) {
+        const record = records[index];
+        if (record === undefined) throw new RangeError(`Input record ${index} is not one of the batch's ${records.length}.`);
+        return record;
+      },
       batchEvent(notification) {
         const index = notification.record;
         let target;
@@ -423,7 +435,6 @@ export function createInputController(layoutOptions, editingPlatform, document, 
           results[index] = result;
           hooks.afterRecord?.(record, index, result, scrolled);
         } else if (notification.code === INPUT.ACTION_POINTER_TARGET) {
-          target._pointerController = pointerController;
           target._layoutOptions = layoutOptions;
         } else {
           throw new Error(`Unknown native input record hook ${notification.code}`);
@@ -535,7 +546,6 @@ export function createInputController(layoutOptions, editingPlatform, document, 
       throw new TypeError("Input snapshot must use the document's DOM core.");
     }
     bind(state, root);
-    const [pointer, length] = encodeRecords(state.core, root, records);
     // The surface's touch-panning opt-in travels with the batch; the engine
     // decides whether a drag pans.
     const touchPanning = root._renderSurface?._touchPanning ? 1 : 0;
@@ -549,6 +559,9 @@ export function createInputController(layoutOptions, editingPlatform, document, 
     state.core.exports.input_local_now_set(
       localNow(rootDocument, rootDocument._clock ?? root._renderSurface?._clockForDocument()),
     );
+    // The records are staged after input_local_now_set, whose operation
+    // start would release them.
+    const [pointer, length] = encodeRecords(state.core, root, records);
     const run = state.core.status("input_run_begin", state.handle, snapshot?.geometryHandle ?? 0n, pointer, length, records.length, touchPanning);
     const results = runOwned(state, root, run, records, hooks)?.results ?? null;
     // The scrollbar under the pointer shows an overlay bar and holds it
@@ -574,22 +587,28 @@ export function createInputController(layoutOptions, editingPlatform, document, 
     }
     return results;
   }
+  // setPointerCapture and releasePointerCapture (`release`) of the
+  // document's elements: the core decides (input_pointer_capture_begin)
+  // and answers 0n when the steps terminate.
   const pointerController = {
-    capture(element, pointerId) {
+    capture(element, pointerId, release) {
       const state = stateFor(element);
-      const run = adopt(state, state.root, () => state.core.status("input_pointer_capture_begin", state.handle, element._coreHandle, pointerId, false));
-      runOwned(state, state.root, run, [{ kind: "pointer-capture", pointerId }]);
-    },
-    release(element, pointerId) {
-      const state = stateFor(element);
-      const run = adopt(state, state.root, () => state.core.status("input_pointer_capture_begin", state.handle, element._coreHandle, pointerId, true));
-      runOwned(state, state.root, run, [{ kind: "pointer-release", pointerId }]);
+      bind(state, state.root);
+      const begun = state.core.status("input_pointer_capture_begin", state.handle, element._coreHandle, pointerId, release ? 1 : 0);
+      if (begun === 0n) return;
+      const run = state.core.status("input_run_adopt", begun);
+      runOwned(state, state.root, run, [{ kind: release ? "pointer-release" : "pointer-capture", pointerId }]);
     },
     has(element, pointerId) {
       const state = stateFor(element);
       return state.core.status("input_pointer_has_capture", state.handle, element._coreHandle, pointerId) !== 0;
     },
   };
+  // The pointer capture of the elements of a document whose input this
+  // controller runs goes through it (Element.setPointerCapture in
+  // src/dom/node.js): its own document's from the start, another's from
+  // its first input.
+  document._pointerController = pointerController;
   function one(root, record) { return dispatchBatch(root, [record])?.[0] ?? null; }
   // Host editing commands: 1 text edit (code = input type), 2 select all,
   // 3 clipboard (code 1 copy, 2 cut, 3 paste), 4 a command of execCommand
@@ -618,7 +637,6 @@ export function createInputController(layoutOptions, editingPlatform, document, 
     return runOwned(state, root, run, [record]);
   }
   const runtime = {
-    pointerController,
     dispatchInputRecords: dispatchBatch,
     resolveCursor(root, x, y) {
       const snapshot = snapshotFor(root);

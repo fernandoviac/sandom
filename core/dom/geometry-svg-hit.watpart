@@ -59,7 +59,7 @@
   ;; ($geometrySvgCaptureBox) takes kind 255.
   (global $geometrySvgOutlineCache (mut i32) (i32.const 0))
   (global $geometrySvgOutlineSource (mut i32) (i32.const 0))
-  (global $GEOMETRY_SVG_OUTLINE_BOX i32 (i32.const 255))
+  (global $GEOMETRY_SVG_OUTLINE_BOX i32 (i32.const 255)) (; host ;)
   ;; The zeroed source buffer the caller fills before $geometrySvgOutlineSlot.
   (func $geometrySvgOutlineSourceStart (result i32)
     (if (i32.eqz (global.get $geometrySvgOutlineCache)) (then
@@ -91,7 +91,10 @@
     (local $fillRule i32) (local $source i32) (local $index i32) (local $slot i32)
     (memory.fill (local.get $target) (i32.const 0) (i32.const 64))
     (local.set $kind (i32.load8_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_KIND))))
-    (if (i32.eq (i32.load8_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_DISPLAY))) (global.get $ENGINE_DISPLAY_SVG_ROOT))
+    ;; An svg root, and text content that holds elements, hit and outline
+    ;; as a group.
+    (if (i32.or (i32.eq (i32.load8_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_DISPLAY))) (global.get $ENGINE_DISPLAY_SVG_ROOT))
+          (i32.eq (local.get $kind) (global.get $ENGINE_SVG_KIND_TEXT)))
       (then (local.set $kind (global.get $ENGINE_SVG_KIND_GROUP))))
     (local.set $flags (i32.const 1))
     (if (i32.eq (local.get $kind) (global.get $ENGINE_SVG_KIND_GROUP)) (then (local.set $flags (i32.or (local.get $flags) (i32.const 2)))))
@@ -104,7 +107,8 @@
       (i32.store (local.get $target) (call $svgPathHeldWord (local.get $path))) (return)))
     (local.set $fillRule (i32.load8_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_RULE))))
     (local.set $source (call $geometrySvgOutlineSourceStart))
-    (if (i32.eq (local.get $kind) (global.get $ENGINE_SVG_KIND_GROUP))
+    ;; A group's outline is its bounds, as is an image's: its viewport.
+    (if (i32.or (i32.eq (local.get $kind) (global.get $ENGINE_SVG_KIND_GROUP)) (i32.eq (local.get $kind) (global.get $ENGINE_SVG_KIND_IMAGE)))
       (then (memory.copy (local.get $source) (local.get $bounds) (i32.const 32)))
       (else
         (if (i32.eqz (i32.load16_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GEOM_LENGTH)))) (then (return)))
@@ -116,10 +120,8 @@
       (then
         (i32.store (local.get $target) (i32.load offset=40 (local.get $slot)))
         (return)))
-    (if (i32.eq (local.get $kind) (global.get $ENGINE_SVG_KIND_GROUP)) (then
-      (drop (call $svgPathWriteShapeValues (i32.const 1) (f64.load (local.get $bounds)) (f64.load offset=8 (local.get $bounds))
-        (f64.sub (f64.load offset=16 (local.get $bounds)) (f64.load (local.get $bounds)))
-        (f64.sub (f64.load offset=24 (local.get $bounds)) (f64.load offset=8 (local.get $bounds))) (f64.const 0) (f64.const 0))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $ENGINE_SVG_KIND_GROUP)) (i32.eq (local.get $kind) (global.get $ENGINE_SVG_KIND_IMAGE)))
+      (then (call $geometrySvgBoxOutline (local.get $bounds)))
       (else
         (if (i32.eqz (call $svgPathWriteShapeOutline (i32.add (local.get $kind) (i32.const 1)) (local.get $geometry)))
           (then (call $resourceError) (return)))))
@@ -148,14 +150,27 @@
       (then
         (i32.store (local.get $target) (i32.load offset=40 (local.get $slot)))
         (return)))
-    (drop (call $svgPathWriteShapeValues (i32.const 1) (f64.load (local.get $bounds)) (f64.load offset=8 (local.get $bounds))
-      (f64.sub (f64.load offset=16 (local.get $bounds)) (f64.load (local.get $bounds)))
-      (f64.sub (f64.load offset=24 (local.get $bounds)) (f64.load offset=8 (local.get $bounds))) (f64.const 0) (f64.const 0)))
+    (call $geometrySvgBoxOutline (local.get $bounds))
     (if (global.get $svgPathTextLength) (then
       (local.set $index (call $svgPathHeldWord (call $svgPathEntryFor (global.get $svgPathText) (global.get $svgPathTextLength)
         (call $geometrySvgRequest) (i32.const 0))))))
     (call $geometrySvgOutlineKeep (local.get $slot) (global.get $GEOMETRY_SVG_OUTLINE_BOX) (i32.const 0) (local.get $index))
     (i32.store (local.get $target) (local.get $index)))
+  ;; The outline of box $bounds (left, top, right, bottom f64) as path
+  ;; text: its rectangle, or for a box without area (a group of horizontal
+  ;; lines: SVG 2's bounding box of a straight line is 0 tall) the line
+  ;; from its top left to its bottom right corner, whose contours hold the
+  ;; same box, so that getBBox reads it. Neither encloses any area to hit.
+  (func $geometrySvgBoxOutline (param $bounds i32)
+    (local $width f64) (local $height f64) (local $area i32)
+    (local.set $width (f64.sub (f64.load offset=16 (local.get $bounds)) (f64.load (local.get $bounds))))
+    (local.set $height (f64.sub (f64.load offset=24 (local.get $bounds)) (f64.load offset=8 (local.get $bounds))))
+    (local.set $area (i32.and (f64.gt (local.get $width) (f64.const 0)) (f64.gt (local.get $height) (f64.const 0))))
+    (drop (call $svgPathWriteShapeValues (select (i32.const 1) (i32.const 4) (local.get $area))
+      (f64.load (local.get $bounds)) (f64.load offset=8 (local.get $bounds))
+      (select (local.get $width) (f64.load offset=16 (local.get $bounds)) (local.get $area))
+      (select (local.get $height) (f64.load offset=24 (local.get $bounds)) (local.get $area))
+      (f64.const 0) (f64.const 0))))
   ;; Whether record $r hit-tests by its SVG regions rather than its box.
   (func $geometrySvgHitRegions (param $r i32) (result i32)
     (i32.and (i32.ne (i32.load offset=712 (local.get $r)) (i32.const 0))
@@ -230,6 +245,10 @@
     (if (i32.or (i32.eq (local.get $mode) (i32.const 5)) (i32.eq (local.get $mode) (i32.const 9)))
       (then (local.set $fill (i32.const 1)) (local.set $stroke (i32.const 1))))
     (if (i32.eq (local.get $mode) (i32.const 1)) (then (local.set $fill (i32.const 0)) (local.set $stroke (i32.const 0))))
+    ;; An image's whole viewport takes the pointer under every value but
+    ;; none: it has no fill or stroke (Blink's SVG image hit rules).
+    (if (i32.eq (call $sceneSvgTag (local.get $node)) (i32.const 21))
+      (then (local.set $fill (i32.ne (local.get $mode) (i32.const 1))) (local.set $stroke (i32.const 0))))
     (if (i32.eq (local.get $mode) (i32.const 10)) (then (local.set $flags (i32.or (local.get $flags) (i32.const 64)))))
     (if (i32.le_u (local.get $mode) (i32.const 5)) (then (local.set $flags (i32.or (local.get $flags) (i32.const 32)))))
     (if (i32.and (local.get $flags) (i32.const 2)) (then (local.set $fill (i32.const 0))))

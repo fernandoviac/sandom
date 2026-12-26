@@ -1,6 +1,5 @@
 import { installAbstractRangeBindings, installCaretPositionBindings, installRangeBindings, installSelectionBindings } from "./dom-bindings.generated.js";
-import { parseHTMLFragment } from "./html.js";
-import { parseXMLFragment } from "./xml.js";
+import { concealHostState, defineHostSlots } from "./host-slots.js";
 import { geometryRangeRects } from "./geometry.js";
 import { pagesOfNodes, withLiveGeometry } from "./live-geometry.js";
 import { executeActivationRun, scheduleFocusFixup } from "./input-activation.js";
@@ -14,15 +13,10 @@ const SELECTION_KIND_SELECTION = layoutConstant("SELECTION_KIND_SELECTION");
 const SELECTION_SET_BOTH = layoutConstant("SELECTION_SET_BOTH");
 const SELECTION_SET_START = layoutConstant("SELECTION_SET_START");
 const SELECTION_SET_END = layoutConstant("SELECTION_SET_END");
-const SELECTION_COLLAPSE_START = layoutConstant("SELECTION_COLLAPSE_START");
-const SELECTION_COLLAPSE_END = layoutConstant("SELECTION_COLLAPSE_END");
 const SELECTION_SELECT_NODE_CONTENTS = layoutConstant("SELECTION_SELECT_NODE_CONTENTS");
 const SELECTION_REMOVE = layoutConstant("SELECTION_REMOVE");
 const INPUT_OUTCOME_DONE = layoutConstant("INPUT_OUTCOME_DONE");
 const INPUT_OUTCOME_FAILED = layoutConstant("INPUT_OUTCOME_FAILED");
-// The Selection.type keywords of the core's selection types.
-const SELECTION_TYPES = new Map([["NONE", "None"], ["CARET", "Caret"], ["RANGE", "Range"]]
-  .map(([name, keyword]) => [layoutConstant(`SELECTION_TYPE_${name}`), keyword]));
 const SELECTION_SET_START_BEFORE = layoutConstant("SELECTION_SET_START_BEFORE");
 const SELECTION_SET_START_AFTER = layoutConstant("SELECTION_SET_START_AFTER");
 const SELECTION_SET_END_BEFORE = layoutConstant("SELECTION_SET_END_BEFORE");
@@ -110,7 +104,7 @@ export function compareBoundaryPoints(nodeA, offsetA, nodeB, offsetB) {
 class SelectionRecord {
   // A static range ($kind null) keeps its boundary points itself and has no
   // core record.
-  constructor(document, kind) {
+  constructor(document, kind, record = null) {
     this._document = document;
     this._core = document._domCore;
     // The registered highlights that hold this range: a change of its
@@ -118,13 +112,15 @@ class SelectionRecord {
     this._highlightCount = 0;
     if (kind === null) {
       this._handle = null;
+      concealHostState(this);
       return;
     }
-    this._handle = this._core.handle("selection_create", document._coreHandle, kind);
+    this._handle = record ?? this._core.handle("selection_create", document._coreHandle, kind);
     this._boundaryDocuments = null;
     const entry = { reference: new WeakRef(this), cancel: () => finalizer?.unregister(entry) };
     this._core.selectionRecords.set(this._handle, entry);
     finalizer?.register(this, { core: this._core, handle: this._handle, entry }, entry);
+    concealHostState(this);
   }
   _boundaries(ordered = false) {
     return this._core.selectionBoundaries(this._handle, ordered);
@@ -133,12 +129,18 @@ class SelectionRecord {
     requireCore(this._core, node);
     requireCore(this._core, other);
     const changed = this._core.selectionStatus("selection_set", this._handle, operation, node?._coreHandle ?? 0n, offset, other?._coreHandle ?? 0n, otherOffset);
-    this._core.syncSelectionDocuments();
-    if (this._highlightCount > 0) this._document._repaintHighlights();
+    this._afterRangeChange();
     return changed;
   }
-  _text() {
-    return this._core.selectionSpans(this._handle).map(([node, start, end]) => node.data.slice(start, end)).join("");
+  // After a change of this record's boundaries: the documents of its
+  // boundaries, its highlights, and the change of the selection that gave
+  // it as its associated range (getRangeAt, addRange), which the core
+  // passed to that selection while it still is (selection.watpart,
+  // $rangeSyncSelection).
+  _afterRangeChange() {
+    this._core.syncSelectionDocuments();
+    if (this._highlightCount > 0) this._document._repaintHighlights();
+    this._associatedSelection?._takeChange();
   }
   _release() {
     const entry = this._core.selectionRecords.get(this._handle);
@@ -159,10 +161,25 @@ export class SDAbstractRange extends SelectionRecord {
 }
 
 export class SDRange extends SDAbstractRange {
-  constructor(document) {
+  constructor(document, record = null) {
     if (document?.nodeType !== 9) throw new TypeError("Range requires a Document");
-    super(document, SELECTION_KIND_RANGE);
+    super(document, SELECTION_KIND_RANGE, record);
   }
+  // The wrapper of a Range record that a core operation made (range_clone),
+  // which it owns.
+  static _ofRecord(document, record) {
+    const range = new SDRange(document, record);
+    range._core.syncSelectionDocuments();
+    return range;
+  }
+  // A Range's boundaries are its core record's (selection_boundary_node,
+  // selection_boundary_offset, selection_collapsed), as the dom swarm
+  // module reads them.
+  _bindingStartContainer() { return this._core.wrapperFor(this._core.handle("selection_boundary_node", this._handle, 0)); }
+  _bindingStartOffset() { return this._core.selectionStatus("selection_boundary_offset", this._handle, 0); }
+  _bindingEndContainer() { return this._core.wrapperFor(this._core.handle("selection_boundary_node", this._handle, 1)); }
+  _bindingEndOffset() { return this._core.selectionStatus("selection_boundary_offset", this._handle, 1); }
+  _bindingCollapsed() { return this._core.selectionStatus("selection_collapsed", this._handle) === 1; }
   _bindingCommonAncestorContainer() {
     return this._core.wrapperFor(this._core.handle("selection_common_ancestor", this._handle));
   }
@@ -172,15 +189,15 @@ export class SDRange extends SDAbstractRange {
   _bindingSetStartAfter(node) { this._set(SELECTION_SET_START_AFTER, node); }
   _bindingSetEndBefore(node) { this._set(SELECTION_SET_END_BEFORE, node); }
   _bindingSetEndAfter(node) { this._set(SELECTION_SET_END_AFTER, node); }
-  _bindingCollapse(toStart = false) { this._set(toStart ? SELECTION_COLLAPSE_START : SELECTION_COLLAPSE_END); }
+  _bindingCollapse(toStart = false) {
+    this._core.selectionStatus("range_collapse", this._handle, toStart ? 1 : 0);
+    this._afterRangeChange();
+  }
   _bindingSelectNodeContents(node) { this._set(SELECTION_SELECT_NODE_CONTENTS, node); }
   _bindingCloneRange() {
-    const clone = new SDRange(this._document);
-    const [a, ao, b, bo] = this._boundaries();
-    try { clone._set(SELECTION_SET_BOTH, a, ao, b, bo); } catch (error) { clone._release(); throw error; }
-    return clone;
+    return SDRange._ofRecord(this._document, this._core.handle("range_clone", this._handle));
   }
-  _bindingToString() { return this._text(); }
+  _bindingToString() { return this._core.string("range_text", this._handle); }
   _bindingGetClientRects() { return rangeRectangles(this, false); }
   _bindingGetBoundingClientRect() { return rangeRectangles(this, true); }
   // The Range members below run in the core (selection.watpart); the
@@ -205,10 +222,9 @@ export class SDRange extends SDAbstractRange {
   _bindingSelectNode(node) {
     requireNode(node, "selectNode");
     this._core.selectionStatus("range_select_node", this._handle, node._coreHandle);
-    this._core.syncSelectionDocuments();
-    if (this._highlightCount > 0) this._document._repaintHighlights();
+    this._afterRangeChange();
   }
-  _bindingDetach() {}
+  _bindingDetach() { this._core.selectionStatus("range_detach", this._handle); }
   _bindingCloneContents() { return this._mutate(() => this._core.handle("range_clone_contents", this._handle)); }
   _bindingExtractContents() {
     const handle = runRangeMutation(this, RANGE_MUTATION_EXTRACT);
@@ -225,9 +241,7 @@ export class SDRange extends SDAbstractRange {
     runRangeMutation(this, RANGE_MUTATION_SURROUND, newParent._coreHandle);
   }
   _bindingCreateContextualFragment(markup) {
-    const element = this._mutate(() => this._core.handle("range_contextual_element", this._handle));
-    const document = this._document;
-    return document._xmlDocument ? parseXMLFragment(element, markup) : parseHTMLFragment(element, markup);
+    return this._mutate(() => this._core.handle("range_contextual_fragment", this._handle, ...this._core.input(String(markup))));
   }
   // A core operation that changes the tree: the records of the changes
   // reach the host even when it fails, and a node it made becomes a wrapper
@@ -297,13 +311,22 @@ function requireNode(node, method) {
 // the pages from the range's start to its end. A document without a
 // document element has no rendering.
 function rangeRectangles(range, bounding) {
-  const root = range._document.documentElement;
+  return recordRectangles(range._document, range._handle, bounding);
+}
+
+// The rectangles of Range record `record` of `document` (getClientRects),
+// or its bounding rectangle (getBoundingClientRect), in the document's live
+// geometry; the page reads those of a Range that a module holds.
+export function recordRectangles(document, record, bounding) {
+  const root = document.documentElement;
   if (root === null) {
     return bounding ? { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 } : [];
   }
+  const core = document._domCore;
+  const boundary = (field) => core.wrapperFor(core.handle("selection_boundary_node", record, field));
   return withLiveGeometry(root, root._resolvedLayoutOptions, ({ core, handle }) =>
-    geometryRangeRects(core, handle, range, bounding),
-  (paging, indexOf) => pagesOfNodes(paging, indexOf, [range.startContainer, range.endContainer]));
+    geometryRangeRects(core, handle, record, bounding),
+  (paging, indexOf) => pagesOfNodes(paging, indexOf, [boundary(0), boundary(1)]));
 }
 
 // A caret position (CSSOM View, caretPositionFromPoint): a node and an
@@ -313,6 +336,7 @@ export class SDCaretPosition {
     this._document = document;
     this._node = node;
     this._offset = offset;
+    concealHostState(this);
   }
   _bindingOffsetNode() { return this._node; }
   _bindingOffset() { return this._offset; }
@@ -334,83 +358,80 @@ export class SDCaretPosition {
 export class SDSelection extends SelectionRecord {
   constructor(document, onChange) {
     super(document, SELECTION_KIND_SELECTION);
-    this._onChange = onChange;
+    defineHostSlots(this, { _onChange: onChange });
   }
   _layoutUpdate() { scheduleFocusFixup(this._document); }
-  _bindingAnchorNode() { this._layoutUpdate(); return this._boundaries()[0]; }
-  _bindingAnchorOffset() { this._layoutUpdate(); return this._boundaries()[1]; }
-  _bindingFocusNode() { this._layoutUpdate(); return this._boundaries()[2]; }
-  _bindingFocusOffset() { this._layoutUpdate(); return this._boundaries()[3]; }
-  _bindingRangeCount() { this._layoutUpdate(); return this._boundaries()[0] === null ? 0 : 1; }
-  _bindingIsCollapsed() {
-    this._layoutUpdate();
-    const [a, ao, b, bo] = this._boundaries();
-    return a === null || (a === b && ao === bo);
-  }
-  // The core answers 0 None, 1 Caret, 2 Range: a Selection in a text
-  // control with a selected range is a Range, with isCollapsed true.
+  // The members read and change the core record, as the dom swarm module's
+  // natives do; the core keeps each change for selection_change_take.
+  _bindingAnchorNode() { this._layoutUpdate(); return this._core.wrapperFor(this._core.handle("selection_boundary_node", this._handle, 0)); }
+  _bindingAnchorOffset() { this._layoutUpdate(); return this._core.selectionStatus("selection_boundary_offset", this._handle, 0); }
+  _bindingFocusNode() { this._layoutUpdate(); return this._core.wrapperFor(this._core.handle("selection_boundary_node", this._handle, 1)); }
+  _bindingFocusOffset() { this._layoutUpdate(); return this._core.selectionStatus("selection_boundary_offset", this._handle, 1); }
+  _bindingRangeCount() { this._layoutUpdate(); return this._core.selectionStatus("selection_range_count", this._handle); }
+  _bindingIsCollapsed() { this._layoutUpdate(); return this._core.selectionStatus("selection_collapsed", this._handle) === 1; }
+  // A Selection in a text control with a selected range is a Range, with
+  // isCollapsed true.
   _bindingType() {
     this._layoutUpdate();
-    return SELECTION_TYPES.get(this._core.status("selection_type", this._handle));
-  }
-  _orderedRange() {
-    const boundaries = this._boundaries(true);
-    if (boundaries === null) return null;
-    const range = new SDRange(this._document);
-    try { range._set(SELECTION_SET_BOTH, ...boundaries); } catch (error) { range._release(); throw error; }
-    return range;
-  }
-  _setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
-    anchorOffset = requireBoundary(this._core, this, anchorNode, anchorOffset);
-    focusOffset = requireBoundary(this._core, this, focusNode, focusOffset);
-    const previous = this.focusNode ?? this.anchorNode;
-    if (this._set(SELECTION_SET_BOTH, anchorNode, anchorOffset, focusNode, focusOffset)) {
-      this._onChange(this.focusNode ?? previous);
-    }
+    return this._core.string("selection_type_text", this._handle);
   }
   _bindingSetBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
     this._layoutUpdate();
-    this._setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+    anchorOffset = requireBoundary(this._core, this, anchorNode, anchorOffset);
+    focusOffset = requireBoundary(this._core, this, focusNode, focusOffset);
+    this._changed(() => this._set(SELECTION_SET_BOTH, anchorNode, anchorOffset, focusNode, focusOffset));
   }
   _bindingCollapse(node, offset = 0) {
     this._layoutUpdate();
-    if (node === null) { this.removeAllRanges(); return; }
-    this._setBaseAndExtent(node, offset, node, offset);
+    if (node !== null) offset = requireBoundary(this._core, this, node, offset);
+    this._changed(() => this._core.selectionStatus("selection_collapse", this._handle, node?._coreHandle ?? 0n, Number(offset)));
   }
   _bindingSetPosition(node, offset = 0) { this.collapse(node, offset); }
   _bindingExtend(node, offset = 0) {
     this._layoutUpdate();
-    if (this.anchorNode === null) throw new DOMException("Selection has no range", "InvalidStateError");
-    this._setBaseAndExtent(this.anchorNode, this.anchorOffset, node, offset);
+    requireCore(this._core, node);
+    this._changed(() => this._core.selectionStatus("selection_extend", this._handle, node._coreHandle, Number(offset)));
   }
   _bindingSelectAllChildren(node) {
     this._layoutUpdate();
     requireBoundary(this._core, this, node, 0);
-    this._setBaseAndExtent(node, 0, node, this._core.status("selection_boundary_length", node._coreHandle));
+    this._changed(() => this._core.selectionStatus("selection_select_all_children", this._handle, node._coreHandle));
   }
   _bindingAddRange(range) {
     this._layoutUpdate();
     if (!(range instanceof SDRange)) throw new DOMException("Range belongs to another document", "WrongDocumentError");
     this._changed(() => this._core.selectionStatus("selection_add_range", this._handle, range._handle));
+    defineHostSlots(range, { _associatedSelection: this });
   }
-  // Runs a core change of this selection and reports it at the new focus
-  // (or the old one).
+  // Runs a core change of this selection, then reports the change that
+  // the core kept (_takeChange).
   _changed(operation) {
-    const previous = this.focusNode ?? this.anchorNode;
-    const changed = operation();
-    this._core.syncSelectionDocuments();
-    if (changed) this._onChange(this.focusNode ?? previous);
+    try {
+      operation();
+    } finally {
+      this._core.syncSelectionDocuments();
+      this._takeChange();
+    }
   }
+  // The selection's associated range (Selection API): the same Range each
+  // time until the selection changes, and a change of it changes the
+  // selection (the core passes it, selection.watpart). A wrapper that the
+  // collector took before its finalizer ran gives its record to a new one.
   _bindingGetRangeAt(index) {
     this._layoutUpdate();
-    if (index !== 0 || this._boundaries()[0] === null) {
-      throw new DOMException("Selection range does not exist", "IndexSizeError");
+    const handle = this._core.handle("selection_range_at", this._handle, index >>> 0);
+    const entry = this._core.selectionRecords.get(handle);
+    let range = entry?.reference.deref();
+    if (range === undefined) {
+      entry?.cancel();
+      this._core.selectionRecords.delete(handle);
+      range = SDRange._ofRecord(this._document, handle);
     }
-    return this._orderedRange();
+    defineHostSlots(range, { _associatedSelection: this });
+    return range;
   }
   _bindingRemoveAllRanges() {
-    const [anchor, , focus] = this._boundaries();
-    if (this._set(SELECTION_REMOVE)) this._onChange(focus ?? anchor);
+    this._changed(() => this._set(SELECTION_REMOVE));
   }
   _bindingEmpty() { this.removeAllRanges(); }
   _bindingContainsNode(node, allowPartialContainment = false) {

@@ -132,7 +132,11 @@ export function updateImageData(element) {
     queueImageEvent(element, generation, "load");
     return;
   }
-  queueMicrotask(() => continueUpdate(element, generation));
+  // The fetch and decode are host work of the document until the load or
+  // error event's task is queued.
+  documentScripts(document).trackHostWork(new Promise((resolve) => {
+    queueMicrotask(() => resolve(continueUpdate(element, generation)));
+  }));
 }
 
 function performFailure(element, generation, action) {
@@ -178,25 +182,42 @@ async function continueUpdate(element, generation) {
     return;
   }
   if (!current()) return;
-  let rendererEntry;
   try {
     await registerImage(element, resource);
-    // The decoded image of a canvas that draws this element: the
-    // renderer's entry of the same decode (an SVG image's raster).
-    rendererEntry = await rendererRuntime(document).canvasImageEntry(resource);
-    if (rendererEntry === null) throw new Error(`Image ${src}: the decoded image has no renderer entry`);
   } catch (error) {
     if (!current()) return;
     document._reportException?.(error);
     fetchFailed(element, generation);
     return;
   }
+  // The decoded image of a canvas that draws this element: the renderer's
+  // entry of the same decode, which for an SVG image is its raster, made
+  // now because a canvas draws synchronously. In a document whose frames
+  // one recorder receives (_rasterPlanRecorders), an SVG image gives its
+  // drawing for that recorder instead. With several recorders it gives its
+  // pixels, which each recorder's renderer draws. The request completes with
+  // the decode either way: a raster that fails is the failure of the canvas
+  // that draws the image, not of the image, which the frames draw from its
+  // registration on whatever its raster does here.
+  let rendererEntry = null;
+  let rendererFailure;
+  try {
+    const recorders = document._rasterPlanRecorders;
+    const recorder = recorders?.size === 1 ? recorders.values().next().value : null;
+    rendererEntry = await rendererRuntime(document).canvasImageEntry(resource, recorder);
+    if (rendererEntry === null) throw new Error(`Image ${src}: the decoded image has no renderer entry`);
+  } catch (error) {
+    rendererFailure = error;
+  }
+  if (!current()) return;
   const entry = nextImageEntry;
   nextImageEntry += 1;
   imageEntries.set(entry, {
     resource,
     canvasImage: Object.freeze({
       entry: rendererEntry,
+      // Why the image has no canvas entry (rendererEntry null).
+      failure: rendererFailure,
       // An opaque response taints a canvas that draws the image
       // (src/dom/document-resources.js).
       opaque: resource.opaque === true,

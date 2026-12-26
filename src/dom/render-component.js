@@ -8,7 +8,7 @@ import {
   createComponentEnvironment,
   normalizeComponentEnvironmentOptions,
 } from "./component-environment.js";
-import { closeComponentCode, enterComponentCode } from "./component-code.js";
+import { closeComponentCode, enterComponentCode, releaseComponentResources } from "./component-code.js";
 import { createEvent, dispatchEvent } from "./events.js";
 import { createSandomDOM } from "./sandom-dom.js";
 import { documentClockFromOptions } from "./document-clock.js";
@@ -235,7 +235,7 @@ export async function renderComponent(
   // "transparent" for a component that sits on its host's own background;
   // the renderer's white when omitted.
   const background = renderBackdrop(options.background, false);
-  if (!["auto", "webgpu", "webgl2"].includes(graphicsBackend)) {
+  if (!["auto", "webgpu", "webgl2", "plan"].includes(graphicsBackend)) {
     throw new RangeError(
       `Unknown graphicsBackend ${JSON.stringify(graphicsBackend)}`,
     );
@@ -372,8 +372,8 @@ export async function renderComponent(
         ? { renderMode: "high-dynamic-range" }
         : {}),
       // Presentation delivery (zero-copy): every frame is the renderer's
-      // texture image plus device (webgpu) or an explicit pixel frame (the
-      // webgl2 fallback). Pixels are an explicit request through
+      // texture image plus its device, a GPUDevice or a WebGL 2 device.
+      // Pixels are an explicit request through
       // session.render({ pixels: true }).
       presentFrame,
       createPersistentRenderer: (rendererOptions) =>
@@ -788,6 +788,15 @@ export async function renderComponent(
           return frame.inspection;
         });
       },
+      // The box tree of the current frame, as the render surface's
+      // layoutTree() gives it: one entry per layout box in tree order, each
+      // with the DOM node it comes from.
+      layoutTree() {
+        return runOperation(async () => {
+          await renderCurrentSurface();
+          return surface.layoutTree();
+        });
+      },
       // The display-list artifact of the current frame: every paint command
       // with its geometry, and each text command's glyphs, font and color.
       displayList() {
@@ -1137,6 +1146,11 @@ export async function renderComponent(
             }
           }
           try {
+            releaseComponentResources(preparedDocument.document);
+          } catch (error) {
+            collectCleanupError(cleanupErrors, error);
+          }
+          try {
             releaseAmbientOwnership();
             ownershipReleased = true;
           } catch (error) {
@@ -1211,6 +1225,13 @@ export async function renderComponent(
     if (globalsInstalled) {
       try {
         restoreAmbientGlobalDescriptors(previousGlobalDescriptors);
+      } catch (error) {
+        collectCleanupError(cleanupErrors, error);
+      }
+    }
+    if (preparedDocument) {
+      try {
+        releaseComponentResources(preparedDocument.document);
       } catch (error) {
         collectCleanupError(cleanupErrors, error);
       }

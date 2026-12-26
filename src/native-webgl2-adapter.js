@@ -21,12 +21,15 @@ const CONSTANTS = Object.freeze({
   LINK_STATUS: 0x8B82,
   MAX_FRAGMENT_UNIFORM_VECTORS: 0x8DFD,
   MAX_TEXTURE_SIZE: 0x0D33,
+  MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+  MAX_UNIFORM_BLOCK_SIZE: 0x8A30,
+  UNIFORM_BUFFER_OFFSET_ALIGNMENT: 0x8A34,
   MAX_VERTEX_ATTRIBS: 0x8869,
   NEAREST: 0x2600,
   NEAREST_MIPMAP_NEAREST: 0x2700,
   NO_ERROR: 0,
   ONE: 1,
-  ONE_MINUS_DST_ALPHA: 0x0307,
+  ONE_MINUS_DST_ALPHA: 0x0305,
   ONE_MINUS_SRC_ALPHA: 0x0303,
   PACK_ALIGNMENT: 0x0D05,
   READ_FRAMEBUFFER: 0x8CA8,
@@ -59,18 +62,79 @@ const CONSTANTS = Object.freeze({
   UNSIGNED_BYTE: 0x1401,
   VERTEX_SHADER: 0x8B31,
   ZERO: 0,
+  COLOR: 0x1800,
+  COPY_READ_BUFFER: 0x8F36,
+  COPY_WRITE_BUFFER: 0x8F37,
+  DEPTH24_STENCIL8: 0x88F0,
+  FUNC_SUBTRACT: 0x800A,
+  FUNC_REVERSE_SUBTRACT: 0x800B,
+  MIN: 0x8007,
+  MAX: 0x8008,
+  HALF_FLOAT: 0x140B,
+  LINES: 0x0001,
+  LINE_STRIP: 0x0003,
+  POINTS: 0x0000,
+  TRIANGLE_STRIP: 0x0005,
+  NEAREST_MIPMAP_LINEAR: 0x2702,
+  LINEAR_MIPMAP_NEAREST: 0x2701,
+  PACK_ROW_LENGTH: 0x0D02,
+  R8: 0x8229,
+  R8UI: 0x8232,
+  RED: 0x1903,
+  RED_INTEGER: 0x8D94,
+  RGBA16F: 0x881A,
+  RGBA16UI: 0x8D76,
+  RGBA_INTEGER: 0x8D99,
+  SRGB8_ALPHA8: 0x8C43,
+  SRC_COLOR: 0x0300,
+  ONE_MINUS_SRC_COLOR: 0x0301,
+  DST_COLOR: 0x0306,
+  ONE_MINUS_DST_COLOR: 0x0307,
+  SRC_ALPHA_SATURATE: 0x0308,
+  CONSTANT_COLOR: 0x8001,
+  ONE_MINUS_CONSTANT_COLOR: 0x8002,
+  UNIFORM_BUFFER: 0x8A11,
+  UNSIGNED_INT: 0x1405,
+  UNSIGNED_SHORT: 0x1403,
+  TEXTURE_COMPARE_MODE: 0x884C,
+  NEVER: 0x0200,
+  LESS: 0x0201,
+  EQUAL: 0x0202,
+  LEQUAL: 0x0203,
+  GREATER: 0x0204,
+  NOTEQUAL: 0x0205,
+  GEQUAL: 0x0206,
+  ALWAYS: 0x0207,
+  KEEP: 0x1E00,
+  REPLACE: 0x1E01,
+  INCR: 0x1E02,
+  DECR: 0x1E03,
+  INVERT: 0x150A,
+  INCR_WRAP: 0x8507,
+  DECR_WRAP: 0x8508,
+  FRONT: 0x0404,
+  BACK: 0x0405,
+  CW: 0x0900,
+  CCW: 0x0901,
+  DEPTH_STENCIL: 0x84F9,
+  DEPTH_STENCIL_ATTACHMENT: 0x821A,
+  RENDERBUFFER: 0x8D41,
+  RGBA32UI: 0x8D70,
 });
+
+// A bare specifier, as for woff-lib (src/web-font.js): Deno refuses an
+// `npm:` specifier inside an installed package. The import names a variable,
+// so a bundler leaves out the optional native addon, which no bundle can
+// hold.
+const NATIVE_GLES = "native-gles";
 
 let nativeWebgl2HostPromise = null;
 
 export function prepareNativeWebgl2Host() {
   nativeWebgl2HostPromise ??= (async () => {
-    const packageSpecifier = typeof Deno === "object"
-      ? "npm:native-gles@0.6.1"
-      : "native-gles";
     let imported;
     try {
-      imported = await import(packageSpecifier);
+      imported = await import(NATIVE_GLES);
     } catch (error) {
       // The package is not installed.
       if (error?.code === "ERR_MODULE_NOT_FOUND") {
@@ -166,12 +230,39 @@ export async function createNativeWebgl2Context(width, height) {
       nativeGraphics.glBindVertexArray(identifier ?? 0);
     },
     blendEquation: nativeGraphics.glBlendEquation.bind(nativeGraphics),
+    blendEquationSeparate: nativeGraphics.glBlendEquationSeparate.bind(nativeGraphics),
     blendFunc: nativeGraphics.glBlendFunc.bind(nativeGraphics),
     blendFuncSeparate: nativeGraphics.glBlendFuncSeparate.bind(nativeGraphics),
     blitFramebuffer: nativeGraphics.glBlitFramebuffer.bind(nativeGraphics),
-    bufferData(target, data, usage) {
-      nativeGraphics.glBufferData(target, bytes(data), usage);
+    bindBufferRange: nativeGraphics.glBindBufferRange.bind(nativeGraphics),
+    bindSampler(unit, identifier) {
+      nativeGraphics.glBindSampler(unit, identifier ?? 0);
     },
+    // A size allocates an uninitialized store; a typed array fills it.
+    bufferData(target, data, usage) {
+      nativeGraphics.glBufferData(target, typeof data === "number" ? new Uint8Array(data) : bytes(data), usage);
+    },
+    bufferSubData(target, offset, data) {
+      nativeGraphics.glBufferSubData(target, offset, bytes(data));
+    },
+    clearBufferfv: nativeGraphics.glClearBufferfv.bind(nativeGraphics),
+    clearBufferuiv: nativeGraphics.glClearBufferuiv.bind(nativeGraphics),
+    colorMask: nativeGraphics.glColorMask.bind(nativeGraphics),
+    copyBufferSubData: nativeGraphics.glCopyBufferSubData.bind(nativeGraphics),
+    createSampler() {
+      return createIdentifier(nativeGraphics.glGenSamplers.bind(nativeGraphics));
+    },
+    deleteSampler(identifier) {
+      deleteIdentifier(nativeGraphics.glDeleteSamplers.bind(nativeGraphics), identifier);
+    },
+    depthRange: nativeGraphics.glDepthRangef.bind(nativeGraphics),
+    disableVertexAttribArray: nativeGraphics.glDisableVertexAttribArray.bind(nativeGraphics),
+    getUniformBlockIndex: nativeGraphics.glGetUniformBlockIndex.bind(nativeGraphics),
+    readBuffer: nativeGraphics.glReadBuffer.bind(nativeGraphics),
+    samplerParameterf: nativeGraphics.glSamplerParameterf.bind(nativeGraphics),
+    samplerParameteri: nativeGraphics.glSamplerParameteri.bind(nativeGraphics),
+    uniformBlockBinding: nativeGraphics.glUniformBlockBinding.bind(nativeGraphics),
+    vertexAttribIPointer: nativeGraphics.glVertexAttribIPointer.bind(nativeGraphics),
     checkFramebufferStatus: nativeGraphics.glCheckFramebufferStatus.bind(
       nativeGraphics,
     ),
@@ -181,6 +272,29 @@ export async function createNativeWebgl2Context(width, height) {
     createBuffer() {
       return createIdentifier(nativeGraphics.glGenBuffers.bind(nativeGraphics));
     },
+    createRenderbuffer() {
+      return createIdentifier(nativeGraphics.glGenRenderbuffers.bind(nativeGraphics));
+    },
+    deleteRenderbuffer(identifier) {
+      deleteIdentifier(nativeGraphics.glDeleteRenderbuffers.bind(nativeGraphics), identifier);
+    },
+    bindRenderbuffer(target, identifier) {
+      nativeGraphics.glBindRenderbuffer(target, identifier ?? 0);
+    },
+    renderbufferStorage: nativeGraphics.glRenderbufferStorage.bind(nativeGraphics),
+    renderbufferStorageMultisample: nativeGraphics.glRenderbufferStorageMultisample.bind(nativeGraphics),
+    framebufferRenderbuffer: nativeGraphics.glFramebufferRenderbuffer.bind(nativeGraphics),
+    clearBufferfi: nativeGraphics.glClearBufferfi.bind(nativeGraphics),
+    invalidateFramebuffer(target, attachments) {
+      nativeGraphics.glInvalidateFramebuffer(target, Uint32Array.from(attachments));
+    },
+    depthFunc: nativeGraphics.glDepthFunc.bind(nativeGraphics),
+    depthMask: nativeGraphics.glDepthMask.bind(nativeGraphics),
+    stencilFuncSeparate: nativeGraphics.glStencilFuncSeparate.bind(nativeGraphics),
+    stencilOpSeparate: nativeGraphics.glStencilOpSeparate.bind(nativeGraphics),
+    stencilMaskSeparate: nativeGraphics.glStencilMaskSeparate.bind(nativeGraphics),
+    stencilMask: nativeGraphics.glStencilMask.bind(nativeGraphics),
+    frontFace: nativeGraphics.glFrontFace.bind(nativeGraphics),
     createFramebuffer() {
       return createIdentifier(
         nativeGraphics.glGenFramebuffers.bind(nativeGraphics),
@@ -240,6 +354,15 @@ export async function createNativeWebgl2Context(width, height) {
     getParameter(parameter) {
       return nativeGraphics.glGetIntegerv(parameter);
     },
+    // The WebGL form of an OpenGL ES extension: an object when the context
+    // has GL_<name>, else null. An OpenGL ES 3.0 extension needs no enable.
+    getExtension(name) {
+      const count = nativeGraphics.glGetIntegerv(0x821D); // NUM_EXTENSIONS
+      for (let index = 0; index < count; index++) {
+        if (nativeGraphics.glGetStringi(0x1F03, index) === `GL_${name}`) return {};
+      }
+      return null;
+    },
     getProgramInfoLog: nativeGraphics.glGetProgramInfoLog.bind(nativeGraphics),
     getProgramParameter(program, parameter) {
       return nativeGraphics.glGetProgramiv(program, parameter);
@@ -292,6 +415,12 @@ export async function createNativeWebgl2Context(width, height) {
         (validLocation) => nativeGraphics.glUniform1f(validLocation, value),
       );
     },
+    uniform1ui(location, value) {
+      locationCall(
+        location,
+        (validLocation) => nativeGraphics.glUniform1ui(validLocation, value),
+      );
+    },
     uniform1i(location, value) {
       locationCall(
         location,
@@ -330,6 +459,70 @@ export async function createNativeWebgl2Context(width, height) {
     ),
     viewport: nativeGraphics.glViewport.bind(nativeGraphics),
   };
+  // The live objects of each kind, as a browser's context tracks them: a
+  // loss deletes each one.
+  const live = new Map();
+  for (const [create, remove] of [
+    ["createBuffer", "deleteBuffer"], ["createTexture", "deleteTexture"], ["createFramebuffer", "deleteFramebuffer"],
+    ["createRenderbuffer", "deleteRenderbuffer"], ["createProgram", "deleteProgram"], ["createShader", "deleteShader"],
+    ["createSampler", "deleteSampler"], ["createVertexArray", "deleteVertexArray"],
+  ]) {
+    const objects = new Set();
+    live.set(remove, objects);
+    const created = context[create];
+    const deleted = context[remove];
+    context[create] = (...values) => {
+      const object = created(...values);
+      if (object) objects.add(object);
+      return object;
+    };
+    context[remove] = (object) => {
+      if (object === null || object === undefined || object === 0) return;
+      objects.delete(object);
+      deleted(object);
+    };
+  }
+  // WEBGL_lose_context and the context events, as a browser gives them: a
+  // loss deletes every object and fires webglcontextlost; a restoration of
+  // a loss whose event the page prevented fires webglcontextrestored.
+  const listeners = { webglcontextlost: new Set(), webglcontextrestored: new Set() };
+  let lost = false;
+  let restorable = false;
+  // The extensions that a restoration leaves out, for a test of a restored
+  // context with other capabilities.
+  let missingExtensions = new Set();
+  const dispatch = (type) => {
+    const event = { type, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    for (const listener of [...listeners[type]]) listener(event);
+    return event;
+  };
+  const loseContext = {
+    loseContext() {
+      if (lost) return;
+      context.activate();
+      for (const [remove, objects] of live) {
+        for (const object of [...objects]) context[remove](object);
+      }
+      lost = true;
+      restorable = dispatch("webglcontextlost").defaultPrevented;
+    },
+    restoreContext({ withoutExtensions = [] } = {}) {
+      if (!lost || !restorable) return;
+      missingExtensions = new Set(withoutExtensions);
+      lost = false;
+      restorable = false;
+      dispatch("webglcontextrestored");
+    },
+  };
+  const getExtension = context.getExtension;
+  context.getExtension = (name) => name === "WEBGL_lose_context" ? loseContext
+    : missingExtensions.has(name) ? null : getExtension(name);
+  const isContextLost = context.isContextLost;
+  context.isContextLost = () => lost || isContextLost();
+  context.addEventListener = (type, listener) => listeners[type]?.add(listener);
+  context.removeEventListener = (type, listener) => listeners[type]?.delete(listener);
+  // The count of live objects of each kind, for a test that follows leaks.
+  context.liveObjectCounts = () => Object.fromEntries([...live].map(([remove, objects]) => [remove.slice("delete".length), objects.size]));
   context.activate();
   return Object.freeze(context);
 }

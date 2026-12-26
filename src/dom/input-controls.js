@@ -1,19 +1,12 @@
 import { createEvent, dispatchEvent } from "./events.js";
 import { documentScripts } from "./scripts.js";
 import { layoutConstant } from "../wasm/layout-table.js";
-import { activationClock, emptyStepNumber, localNow, renderSurfaceOf } from "./local-time.js";
+import { activationClock, localNow, renderSurfaceOf } from "./local-time.js";
 import { inputFiles, SDFileList, selectInputFiles } from "./file-list.js";
+import { withCustomElementReactions } from "./custom-elements.js";
 
 const SELECTION_FIELD_DIRECTION = layoutConstant("SELECTION_FIELD_DIRECTION");
-const SELECTION_SET_NOT_APPLICABLE = layoutConstant("SELECTION_SET_NOT_APPLICABLE");
-const RANGE_TEXT_INDEX_SIZE = layoutConstant("RANGE_TEXT_INDEX_SIZE");
-const SELECTION_MODES = new Map(["select", "start", "end", "preserve"].map((name) =>
-  [name, layoutConstant(`SELECTION_MODE_${name.toUpperCase()}`)]));
 const NUMBER_STEP_CHANGED = layoutConstant("NUMBER_STEP_CHANGED");
-const NUMBER_STEP_NOT_APPLICABLE = layoutConstant("NUMBER_STEP_NOT_APPLICABLE");
-const NUMBER_STEP_ANY = layoutConstant("NUMBER_STEP_ANY");
-const INPUT_SHOW_PICKER_IMMUTABLE = layoutConstant("INPUT_SHOW_PICKER_IMMUTABLE");
-const INPUT_SHOW_PICKER_NO_ACTIVATION = layoutConstant("INPUT_SHOW_PICKER_NO_ACTIVATION");
 
 function status(node, operation, ...args) {
   return node._domCore.status(`input_control_${operation}`, node._coreHandle, ...args);
@@ -27,18 +20,27 @@ function unsignedLong(value) {
   const number = +value;
   return Number.isFinite(number) ? Math.trunc(number) >>> 0 : 0;
 }
-// HTML "set the selection range" ends: the core answers not applicable
-// when the selection APIs do not apply, else whether the selection
-// changed. A change queues one select event, as Chrome does. The setter
-// can also have moved the document Selection to the control.
-function selectionChanged(node, result) {
+// HTML "set the selection range" ends: the core throws when the selection
+// APIs do not apply, else answers whether the selection changed. A change
+// queues one select event in the core (select_event_take), which fires on
+// the document's task queue, as Chrome does. The setter can also have
+// moved the document Selection to the control.
+function selectionChanged(node, changed) {
   documentSelectionChanged(node);
-  if (result === SELECTION_SET_NOT_APPLICABLE) {
-    throw new DOMException("The input element's type does not support selection.", "InvalidStateError");
-  }
-  if (!result) return;
+  if (!changed) return;
   node._notifyMutation("selection");
-  documentScripts(node.ownerDocument).queueTask(() => dispatchEvent(node, createEvent("select", { bubbles: true })));
+  queueSelectEvents(node._domCore);
+}
+// Fires each select event that the core's selection setters queued, on its
+// control's document's task queue.
+export function queueSelectEvents(core) {
+  const count = core.status("select_event_take");
+  if (count === 0) return;
+  const view = core.output("select_event_take");
+  for (let index = 0; index < count; index++) {
+    const control = core.wrapperFor(view.getBigUint64(index * 8, true));
+    documentScripts(control.ownerDocument).queueTask(() => dispatchEvent(control, createEvent("select", { bubbles: true })));
+  }
 }
 // The core keeps a change of the document Selection that a control setter
 // made (selection_change_take); the Selection reports it.
@@ -46,7 +48,9 @@ function documentSelectionChanged(node) {
   node.ownerDocument?.getSelection()?._takeChange();
 }
 export function controlSelectionQueued(node) {
-  selectionChanged(node, true);
+  documentSelectionChanged(node);
+  node._notifyMutation("selection");
+  documentScripts(node.ownerDocument).queueTask(() => dispatchEvent(node, createEvent("select", { bubbles: true })));
 }
 // The core set a text control's value as the user edits it, with its
 // selection and direction none (input run state 6, the core invalidated a
@@ -61,16 +65,14 @@ export function controlSelectionSet(node, selectDue) {
   if (selectDue) dispatchEvent(node, createEvent("select", { bubbles: true }));
   node._notifyMutation("selection");
 }
-// The result of a core number operation that sets the value as the value
-// setter does: an InvalidStateError where it does not apply, else the
-// setter's mutation steps for a changed value.
-function numberValueSet(node, result, member) {
-  if (result === NUMBER_STEP_NOT_APPLICABLE) {
-    throw new DOMException(`Failed to execute '${member}' on 'HTMLInputElement': it does not apply to this input type.`, "InvalidStateError");
-  }
-  if (result === NUMBER_STEP_ANY) {
-    throw new DOMException(`Failed to execute '${member}' on 'HTMLInputElement': the step attribute is 'any'.`, "InvalidStateError");
-  }
+function stepBy(node, n, down) {
+  const changed = status(node, "step", Number(n), n === null || n === undefined ? 0 : 1, down, localNow(node.ownerDocument));
+  if (changed) node._notifyMutation("property");
+  documentSelectionChanged(node);
+}
+// The end of a core number operation that sets the value as the value
+// setter does: the setter's mutation steps for a changed value.
+function numberValueSet(node, result) {
   if (result === NUMBER_STEP_CHANGED) node._notifyMutation("property");
   documentSelectionChanged(node);
 }
@@ -100,12 +102,17 @@ export const inputControlRuntime = {
     if (select) node._domCore.deliverSelectedContent();
     else documentSelectionChanged(node);
   },
+  // defaultValue: a textarea's text content, else the value attribute
+  // (input_control_default_value); the setter changes the tree, so its
+  // records reach the facade.
   defaultValue(node) {
-    return status(node, "is_textarea") ? node.textContent : node.getAttribute("value") ?? "";
+    return string(node, "default_value");
   },
   setDefaultValue(node, value) {
-    if (status(node, "is_textarea")) node.textContent = String(value);
-    else node.setAttribute("value", String(value));
+    withCustomElementReactions(() => {
+      status(node, "default_value_set", ...node._domCore.input(String(value)));
+      node._deliverCoreTreeRecords();
+    }, node._domCore);
   },
   disabled(node) { return Boolean(status(node, "disabled")); },
   setDisabled(node, value) { node.toggleAttribute("disabled", Boolean(value)); },
@@ -141,12 +148,10 @@ export const inputControlRuntime = {
   // valueAsNumber, valueAsDate, stepUp() and stepDown()
   // (core/dom/input-number.watpart, core/dom/input-date.watpart).
   valueAsNumber(node) { return status(node, "value_as_number"); },
+  // The core throws for an infinite value and for an input that
+  // valueAsNumber does not apply to (input_control_value_as_number_set).
   setValueAsNumber(node, value) {
-    const number = +value;
-    if (number === Infinity || number === -Infinity) {
-      throw new TypeError(`Failed to set the 'valueAsNumber' property on 'HTMLInputElement': the value ${number} is not finite.`);
-    }
-    numberValueSet(node, status(node, "value_as_number_set", number), "valueAsNumber");
+    numberValueSet(node, status(node, "value_as_number_set", +value));
   },
   // valueAsDate gives a Date of the document's window, and takes a Date
   // of any realm (its [[DateValue]] slot, which Date.prototype.getTime
@@ -157,19 +162,21 @@ export const inputControlRuntime = {
     const RealmDate = node.ownerDocument?.defaultView?.Date ?? Date;
     return new RealmDate(time);
   },
+  // The core checks that the value is a Date, then that valueAsDate
+  // applies, as Chrome does: the value's kind 0 null, 1 a Date (of any
+  // realm: its [[DateValue]] slot, which Date.prototype.getTime reads), 2
+  // another value (input_control_value_as_date_set).
   setValueAsDate(node, value) {
-    if (!status(node, "value_as_date_applies")) {
-      throw new DOMException("Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.", "InvalidStateError");
-    }
     let time = NaN;
-    if (value !== null) {
+    let kind = value === null || value === undefined ? 0 : 1;
+    if (kind === 1) {
       try {
         time = Date.prototype.getTime.call(value);
       } catch {
-        throw new TypeError("Failed to set the 'valueAsDate' property on 'HTMLInputElement': The provided value is not a Date.");
+        kind = 2;
       }
     }
-    numberValueSet(node, status(node, "value_as_date_set", time), "valueAsDate");
+    numberValueSet(node, status(node, "value_as_date_set", time, kind));
   },
   // files (src/dom/file-list.js): a file input's FileList, null for
   // another type. Setting takes a FileList; null, or another type, keeps
@@ -185,22 +192,18 @@ export const inputControlRuntime = {
     // The label of the files changes with them.
     node._notifyMutation("property");
   },
-  // An empty date or time input steps from today or now (local-time.js).
-  stepUp(node, n = 1) { numberValueSet(node, status(node, "step", n | 0, 0, emptyStepNumber(node)), "stepUp"); },
-  stepDown(node, n = 1) { numberValueSet(node, status(node, "step", n | 0, 1, emptyStepNumber(node)), "stepDown"); },
+  // stepUp(n) and stepDown(n): the core takes Number(n) and whether n is a
+  // value (an omitted n steps by 1), steps an empty date or time input
+  // from the document's local date and time, and throws its
+  // InvalidStateError (input_control_step).
+  stepUp(node, n) { stepBy(node, n, 0); },
+  stepDown(node, n) { stepBy(node, n, 1); },
   // showPicker(): a date or time input opens its picker, a color input its
   // own (core/dom/date-picker.watpart), and a select its list, placed over
   // `geometry`, the live geometry of the current layout (node.js); the
   // picker shows today and now.
   showPicker(node, geometry = 0n) {
-    const result = status(node, "show_picker", localNow(node.ownerDocument), activationClock(node), geometry);
-    const name = node.localName === "select" ? "HTMLSelectElement" : "HTMLInputElement";
-    if (result === INPUT_SHOW_PICKER_IMMUTABLE) {
-      throw new DOMException(`Failed to execute 'showPicker' on '${name}': ${name}::showPicker() cannot be used on immutable controls.`, "InvalidStateError");
-    }
-    if (result === INPUT_SHOW_PICKER_NO_ACTIVATION) {
-      throw new DOMException(`Failed to execute 'showPicker' on '${name}': ${name}::showPicker() requires a user gesture.`, "NotAllowedError");
-    }
+    status(node, "show_picker", localNow(node.ownerDocument), activationClock(node), geometry);
     // The picker, or the host's request for it, shows at the next frame.
     const surface = renderSurfaceOf(node);
     if (surface) {
@@ -209,9 +212,10 @@ export const inputControlRuntime = {
     }
   },
   // selectionStart and selectionEnd: null when the selection APIs do not
-  // apply to the control.
+  // apply to the control (input_control_selection_offset answers NaN).
   selection(node, field) {
-    return status(node, "selection_applies") ? status(node, "selection_get", field) : null;
+    const offset = status(node, "selection_offset", field);
+    return Number.isNaN(offset) ? null : offset;
   },
   // The setters take unsigned long? (null as 0).
   setSelection(node, field, value) {
@@ -219,8 +223,8 @@ export const inputControlRuntime = {
     selectionChanged(node, status(node, "selection_field_set", field, offset, 0, 0));
   },
   direction(node) {
-    if (!status(node, "selection_applies")) return null;
-    return string(node, "direction");
+    if (!status(node, "selection_direction")) return null;
+    return node._domCore.outputString("input_control_selection_direction");
   },
   setDirection(node, value) {
     const text = value === null ? "" : String(value);
@@ -236,29 +240,19 @@ export const inputControlRuntime = {
   },
   // setRangeText(DOMString replacement) and setRangeText(DOMString
   // replacement, unsigned long start, unsigned long end, optional
-  // SelectionMode selectMode = "preserve"): WebIDL overload resolution by
-  // the argument count, then the conversions in argument order. The
-  // binding passes the arguments after the replacement.
+  // SelectionMode selectMode = "preserve"): the core resolves the overload
+  // by the passed arguments and checks the mode
+  // (input_control_range_text_set). The binding passes the arguments after
+  // the replacement.
   setRangeText(node, replacement, rest) {
-    if (rest.length === 1) throw new TypeError("setRangeText: 2 arguments match no overload.");
+    const core = node._domCore;
     const text = String(replacement);
-    let start = 0;
-    let end = 0;
-    let mode = SELECTION_MODES.get("preserve");
-    if (rest.length > 1) {
-      start = unsignedLong(rest[0]);
-      end = unsignedLong(rest[1]);
-      if (rest[2] !== undefined) {
-        const name = String(rest[2]);
-        mode = SELECTION_MODES.get(name);
-        if (mode === undefined) throw new TypeError(`setRangeText: "${name}" is not a SelectionMode.`);
-      }
-    }
-    const result = status(node, "range_text_set", ...node._domCore.input(text), start, end, mode, rest.length > 1 ? 1 : 0);
-    if (result === RANGE_TEXT_INDEX_SIZE) {
-      throw new DOMException("setRangeText: the start is after the end.", "IndexSizeError");
-    }
-    if (result !== SELECTION_SET_NOT_APPLICABLE) node._notifyMutation("property");
-    selectionChanged(node, result);
+    const start = unsignedLong(rest[0]);
+    const end = unsignedLong(rest[1]);
+    const mode = rest[2] === undefined ? null : String(rest[2]);
+    const changed = status(node, "range_text_set", ...core.input(text), start, end, rest.length > 0 ? 1 : 0,
+      rest.length > 1 ? 1 : 0, ...(mode === null ? [0, 0] : core.input(mode)));
+    node._notifyMutation("property");
+    selectionChanged(node, changed);
   },
 };

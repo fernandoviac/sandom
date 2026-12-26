@@ -10,7 +10,7 @@
 (module
   (memory (export "memory") 1)
 
-  (global $INPUT i32 (i32.const 1024))
+  (global $INPUT i32 (i32.const 1024)) (; host ;)
   (global $inputLength (mut i32) (i32.const 0))
   (global $mediaType (mut i32) (i32.const 0))
   (global $mediaTypeLength (mut i32) (i32.const 0))
@@ -18,8 +18,8 @@
   (global $bodyLength (mut i32) (i32.const 0))
 
   ;; Results of data_url_decode.
-  (global $DATA_URL_DECODED i32 (i32.const 1))
-  (global $DATA_URL_NO_COMMA i32 (i32.const 2))
+  (global $DATA_URL_DECODED i32 (i32.const 1)) (; host ;)
+  (global $DATA_URL_NO_COMMA i32 (i32.const 2)) (; host ;)
   (global $DATA_URL_INVALID_BASE64 i32 (i32.const 3))
 
   (data (i32.const 256) "text/plain" "text/plain;charset=US-ASCII" "base64")

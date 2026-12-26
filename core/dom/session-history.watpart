@@ -3,15 +3,17 @@
   ;; keeps the entry count and the current entry of each document; the
   ;; host keeps each entry's URL and state at the same index.
   ;;
-  ;; Document cell (32 bytes): next0, document8 (i64), count16, index20,
+  ;; Document cell (48 bytes): next0, document8 (i64), count16, index20,
   ;; hidden24 (the visibility state is hidden), dateFacts28 (the date and
-  ;; time facts of the document's language, input-date-fields.watpart).
+  ;; time facts of the document's language, input-date-fields.watpart),
+  ;; readyState32 (DOCUMENT_READY_*), currentScript40 (i64, the element that
+  ;; is document.currentScript, 0 for null).
   (global $historyCells (mut i32) (i32.const 0))
 
   ;; history_go: HISTORY_GO_RELOAD (a delta of 0 reloads), HISTORY_GO_NONE
   ;; (the entry is out of range), else the index of the entry it moves to.
-  (global $HISTORY_GO_RELOAD i32 (i32.const -2))
-  (global $HISTORY_GO_NONE i32 (i32.const -1))
+  (global $HISTORY_GO_RELOAD i32 (i32.const -2)) (; host ;)
+  (global $HISTORY_GO_NONE i32 (i32.const -1)) (; host ;)
 
   (func $historyCell (param $document i64) (result i32)
     (local $cell i32)
@@ -21,13 +23,15 @@
       (if (i64.eq (i64.load offset=8 (local.get $cell)) (local.get $document)) (then (return (local.get $cell))))
       (local.set $cell (i32.load (local.get $cell)))
       (br $cells)))
-    (local.set $cell (call $allocate (i32.const 32)))
+    (local.set $cell (call $allocate (i32.const 48)))
     (i32.store (local.get $cell) (global.get $historyCells))
     (i64.store offset=8 (local.get $cell) (local.get $document))
     (i32.store offset=16 (local.get $cell) (i32.const 1))
     (i32.store offset=20 (local.get $cell) (i32.const 0))
     (i32.store offset=24 (local.get $cell) (i32.const 0))
     (i32.store offset=28 (local.get $cell) (i32.const 0))
+    (i32.store offset=32 (local.get $cell) (global.get $DOCUMENT_READY_COMPLETE))
+    (i64.store offset=40 (local.get $cell) (i64.const 0))
     (global.set $historyCells (local.get $cell))
     (local.get $cell))
 
@@ -45,6 +49,75 @@
     (local.set $hidden (i32.ne (local.get $hidden) (i32.const 0)))
     (if (i32.eq (i32.load offset=24 (local.get $cell)) (local.get $hidden)) (then (return (i32.const 0))))
     (i32.store offset=24 (local.get $cell) (local.get $hidden))
+    (i32.const 1))
+
+  ;; Document.readyState (HTML): complete (a document that loads no input),
+  ;; loading or interactive, which its script processing sets.
+  (global $DOCUMENT_READY_COMPLETE i32 (i32.const 0)) (; host ;)
+  (global $DOCUMENT_READY_LOADING i32 (i32.const 1)) (; host ;)
+  (global $DOCUMENT_READY_INTERACTIVE i32 (i32.const 2)) (; host ;)
+  (data (i32.const 0x036e3910) "completeloadinginteractivevisiblehidden")
+
+  ;; The readyState of document $document as standard output.
+  (func (export "document_ready_state") (param $document i64) (result i32)
+    (local $cell i32) (local $state i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (local.set $state (i32.load offset=32 (local.get $cell)))
+    (if (i32.eq (local.get $state) (global.get $DOCUMENT_READY_LOADING))
+      (then (call $setStringOutput (i32.const 0x036e3918) (i32.const 7)) (return (i32.const 1))))
+    (if (i32.eq (local.get $state) (global.get $DOCUMENT_READY_INTERACTIVE))
+      (then (call $setStringOutput (i32.const 0x036e391f) (i32.const 11)) (return (i32.const 1))))
+    (call $setStringOutput (i32.const 0x036e3910) (i32.const 8))
+    (i32.const 1))
+
+  ;; Sets the readyState of document $document to $state (DOCUMENT_READY_*).
+  (func (export "document_ready_state_set") (param $document i64) (param $state i32) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (if (i32.gt_u (local.get $state) (global.get $DOCUMENT_READY_INTERACTIVE))
+      (then
+        (call $setError (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x036e3940) (i32.const 45)
+          (local.get $state) (global.get $DOCUMENT_READY_INTERACTIVE))
+        (return (i32.const 0))))
+    (i32.store offset=32 (local.get $cell) (local.get $state))
+    (i32.const 1))
+  (data (i32.const 0x036e3940) "the ready state is not a DOCUMENT_READY value")
+
+  ;; Document.currentScript (HTML): the element that its script processing
+  ;; gave, 0 for null.
+  (func (export "document_current_script") (param $document i64) (result i64)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i64.const 0))))
+    (i64.load offset=40 (local.get $cell)))
+
+  ;; Sets the currentScript of document $document to element $element (0
+  ;; for null).
+  (func (export "document_current_script_set") (param $document i64) (param $element i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (if (i64.ne (local.get $element) (i64.const 0))
+      (then (if (i32.eqz (call $requireNode (local.get $element))) (then (return (i32.const 0))))))
+    (i64.store offset=40 (local.get $cell) (local.get $element))
+    (i32.const 1))
+
+  ;; Document.visibilityState (HTML): "hidden" or "visible" as standard
+  ;; output.
+  (func (export "document_visibility_state") (param $document i64) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $historyRequire (local.get $document)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (if (i32.load offset=24 (local.get $cell))
+      (then (call $setStringOutput (i32.const 0x036e3931) (i32.const 6)))
+      (else (call $setStringOutput (i32.const 0x036e392a) (i32.const 7))))
     (i32.const 1))
 
   ;; Whether the visibility state of document $document is hidden (visible
@@ -134,8 +207,8 @@
   ;; The orientation of a screen without a configured orientation:
   ;; SCREEN_LANDSCAPE_PRIMARY when it is at least as wide as high, else
   ;; SCREEN_PORTRAIT_PRIMARY; the angle is 0.
-  (global $SCREEN_LANDSCAPE_PRIMARY i32 (i32.const 0))
-  (global $SCREEN_PORTRAIT_PRIMARY i32 (i32.const 1))
+  (global $SCREEN_LANDSCAPE_PRIMARY i32 (i32.const 0)) (; host ;)
+  (global $SCREEN_PORTRAIT_PRIMARY i32 (i32.const 1)) (; host ;)
   (func (export "screen_orientation") (param $width f64) (param $height f64) (result i32)
     (call $beginOperation)
     (select (global.get $SCREEN_LANDSCAPE_PRIMARY) (global.get $SCREEN_PORTRAIT_PRIMARY)

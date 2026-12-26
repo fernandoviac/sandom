@@ -4,25 +4,26 @@
   ;; load and fires the load and error events; the core decides when a
   ;; load starts, is superseded or settles.
   ;;
-  ;; Link cell (48 bytes): next0, link handle8 (i64), document16 (i64),
+  ;; Link cell (56 bytes): next0, link handle8 (i64), document16 (i64),
   ;; state24 (LINK_SHEET_*), generation28, signature32/36 (the requested URL
   ;; and the base URL of the load), failed signature40/44 (the href and
-  ;; base URL that last failed to resolve).
+  ;; base URL that last failed to resolve), sheet48 (the sheet of the
+  ;; settled load that the host attached, link_sheet_attach; 0 for none).
   (global $linkSheets (mut i32) (i32.const 0))
 
-  (global $LINK_SHEET_INACTIVE i32 (i32.const 0))
-  (global $LINK_SHEET_PENDING i32 (i32.const 1))
-  (global $LINK_SHEET_LOADED i32 (i32.const 2))
-  (global $LINK_SHEET_FAILED i32 (i32.const 3))
+  (global $LINK_SHEET_INACTIVE i32 (i32.const 0)) (; host ;)
+  (global $LINK_SHEET_PENDING i32 (i32.const 1)) (; host ;)
+  (global $LINK_SHEET_LOADED i32 (i32.const 2)) (; host ;)
+  (global $LINK_SHEET_FAILED i32 (i32.const 3)) (; host ;)
 
   ;; What the host does after link_sheet_update.
   ;; - NONE: nothing.
   ;; - ERROR: the href does not resolve: fire error.
   ;; - LOAD: abort the link's previous load and load the sheet at the
   ;;   requested URL for generation link_sheet_generation.
-  (global $LINK_SHEET_ACTION_NONE i32 (i32.const 0))
-  (global $LINK_SHEET_ACTION_ERROR i32 (i32.const 1))
-  (global $LINK_SHEET_ACTION_LOAD i32 (i32.const 2))
+  (global $LINK_SHEET_ACTION_NONE i32 (i32.const 0)) (; host ;)
+  (global $LINK_SHEET_ACTION_ERROR i32 (i32.const 1)) (; host ;)
+  (global $LINK_SHEET_ACTION_LOAD i32 (i32.const 2)) (; host ;)
 
   (data (i32.const 0x036efd40) "relstylesheetdisabledhref")
 
@@ -36,8 +37,8 @@
       (local.set $cell (i32.load (local.get $cell)))
       (br $cells)))
     (if (i32.eqz (local.get $create)) (then (return (i32.const 0))))
-    (local.set $cell (call $allocate (i32.const 48)))
-    (memory.fill (local.get $cell) (i32.const 0) (i32.const 48))
+    (local.set $cell (call $allocate (i32.const 56)))
+    (memory.fill (local.get $cell) (i32.const 0) (i32.const 56))
     (i32.store (local.get $cell) (global.get $linkSheets))
     (i64.store offset=8 (local.get $cell) (local.get $handle))
     (global.set $linkSheets (local.get $cell))
@@ -191,6 +192,8 @@
       (local.get $url) (local.get $urlLength) (local.get $base) (local.get $baseLength))
     (i32.store offset=28 (local.get $cell) (i32.add (i32.load offset=28 (local.get $cell)) (i32.const 1)))
     (i32.store offset=24 (local.get $cell) (global.get $LINK_SHEET_PENDING))
+    ;; The link has no sheet until the new load settles.
+    (i32.store offset=48 (local.get $cell) (i32.const 0))
     (global.get $LINK_SHEET_ACTION_LOAD))
 
   ;; The generation of link $handle's load: each LOAD advances it.
@@ -215,6 +218,34 @@
     (i32.store offset=24 (local.get $cell)
       (select (global.get $LINK_SHEET_LOADED) (global.get $LINK_SHEET_FAILED) (local.get $loaded)))
     (i32.const 1))
+
+  ;; The host made sheet $sheet of link $handle's loaded sheet: the link's
+  ;; `sheet` (element_sheet). Returns 1, or 0 when the link's load is not
+  ;; loaded (a later load superseded it).
+  (func (export "link_sheet_attach") (param $handle i64) (param $sheet i32) (result i32)
+    (local $cell i32)
+    (call $beginOperation)
+    (local.set $cell (call $linkSheetCell (local.get $handle) (i32.const 0)))
+    (if (i32.eqz (local.get $cell)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=24 (local.get $cell)) (global.get $LINK_SHEET_LOADED)) (then (return (i32.const 0))))
+    (i32.store offset=48 (local.get $cell) (local.get $sheet))
+    (i32.const 1))
+
+  ;; LinkStyle.sheet of element $handle (CSSOM 6.3): the sheet of a style
+  ;; element of an accepted type (scope_element_stylesheet), the attached
+  ;; sheet of a link's loaded sheet, else 0.
+  (func (export "element_sheet") (param $handle i64) (result i32)
+    (local $cell i32) (local $node i32)
+    (call $beginOperation)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (local.set $cell (call $linkSheetCell (local.get $handle) (i32.const 0)))
+    (if (local.get $cell)
+      (then (return (select (i32.load offset=48 (local.get $cell)) (i32.const 0)
+        (i32.eq (i32.load offset=24 (local.get $cell)) (global.get $LINK_SHEET_LOADED))))))
+    (if (i32.eqz (call $scopeIsStyleElement (local.get $node))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $scopeStyleTypeAccepted (local.get $node))) (then (return (i32.const 0))))
+    (call $scopeEnsureStyleSheet (i32.wrap_i64 (local.get $handle)) (local.get $node)))
 
   ;; The state of link $handle's sheet (LINK_SHEET_*).
   (func (export "link_sheet_state") (param $handle i64) (result i32)

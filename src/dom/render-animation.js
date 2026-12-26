@@ -874,7 +874,6 @@ export async function inspectDocumentLayout(
       width,
       height,
       nodes: serialized.nodes,
-      generatedBoxRows: serialized.generatedBoxRows,
       imageSources: serialized.imageSources,
     }, {
       resolveResource,
@@ -953,7 +952,6 @@ export async function inspectDocumentPaint(
       width,
       height,
       nodes: serialized.nodes,
-      generatedBoxRows: serialized.generatedBoxRows,
       imageSources: serialized.imageSources,
     }, {
       resolveResource,

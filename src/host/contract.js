@@ -127,7 +127,10 @@ export function validateModuleSession(session, backend) {
 
 // A classic-script session evaluates in one realm: `globalObject` is the
 // global object of that realm, where Sandom installs the document's window
-// bindings. `evaluateScript` and `compileEventHandler` are synchronous and
+// bindings. `Promise` is the realm's intrinsic Promise constructor: the
+// promises that the page receives from the host (a fetch, a dynamic import)
+// are its own, so the realm reports their unhandled rejections.
+// `evaluateScript` and `compileEventHandler` are synchronous and
 // return completion records. `trackUnhandledRejections(report, owns)` is
 // optional: the session calls `report(reason, promise)` for each promise
 // rejection that the realm leaves unhandled, instead of the realm's default,
@@ -135,7 +138,12 @@ export function validateModuleSession(session, backend) {
 // runs is the document's: a session that hears the rejections of another
 // realm reports one only when the document's code rejected it. A session
 // without it leaves Sandom to hear the `unhandledrejection` event of
-// `globalObject`.
+// `globalObject`. `trackUncaughtExceptions(report, owns)` is optional too:
+// the session calls `report(error)` for each exception of the document's
+// code that the realm would report itself (a callback of the realm's own
+// that threw), instead of the realm's default, until the function it
+// returns runs. A session without it leaves the realm's reports to the
+// window's `dispatchEvent` (src/dom/component-globals.js).
 export function validateClassicScriptSession(session, backend) {
   if (session === null || typeof session !== "object") {
     throw new TypeError(
@@ -147,6 +155,7 @@ export function validateClassicScriptSession(session, backend) {
       `Host ${backend} classic-script session globalObject must be an object; received ${describe(session.globalObject)}`,
     );
   }
+  requireFunction(session.Promise, `Host ${backend} classic-script session Promise`);
   requireFunction(session.evaluateScript, `Host ${backend} classic-script session evaluateScript`);
   requireFunction(session.compileEventHandler, `Host ${backend} classic-script session compileEventHandler`);
   requireFunction(session.release, `Host ${backend} classic-script session release`);
@@ -154,6 +163,12 @@ export function validateClassicScriptSession(session, backend) {
     requireFunction(
       session.trackUnhandledRejections,
       `Host ${backend} classic-script session trackUnhandledRejections`,
+    );
+  }
+  if (session.trackUncaughtExceptions !== undefined) {
+    requireFunction(
+      session.trackUncaughtExceptions,
+      `Host ${backend} classic-script session trackUncaughtExceptions`,
     );
   }
   return session;

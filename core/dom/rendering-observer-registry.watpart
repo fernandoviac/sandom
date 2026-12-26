@@ -1,0 +1,374 @@
+  ;; The targets and options of the rendering observers (ResizeObserver,
+  ;; IntersectionObserver), and the entries that a rendering checkpoint
+  ;; gathers for one of them. observer_create makes the observer and the
+  ;; rendering checkpoint (rendering_checkpoint_*) orders the callbacks;
+  ;; this file keeps, for each observer, a registry: its targets in the
+  ;; order of their observation, each with the target (whose node the
+  ;; registry holds) and its geometry state (geometry_observer_create), and
+  ;; the options of an IntersectionObserver. A host reads a checkpoint's
+  ;; entries of an observer with rendering_observer_gather.
+  ;;
+  ;; Registry (RENDERING_REGISTRY_SIZE bytes): 0 the next registry, 4 the
+  ;; observer, 8 the first target, 12 the last, 16 the root (a node handle
+  ;; that the registry holds, 0 for the viewport), 24 the thresholds (f64)
+  ;; and 28 their count, 32 and 36 the canonical root margin text, 40 the
+  ;; four parsed margins (GEOMETRY_MARGINS_SIZE).
+  ;; Target (RENDERING_TARGET_SIZE bytes): 0 the next target, 8 the target,
+  ;; 16 its geometry state, 24 its box (RESIZE_BOX_*).
+  (global $RENDERING_REGISTRY_SIZE i32 (i32.const 104)) (; host ;)
+  (global $RENDERING_TARGET_SIZE i32 (i32.const 32)) (; host ;)
+  (global $renderingRegistries (mut i32) (i32.const 0))
+
+  ;; The output of rendering_observer_gather: a header, then the entries.
+  ;; Header: the entry count, whether a resize target waits for a deeper
+  ;; pass (skipped), and the depth of the shallowest observed resize
+  ;; target (-1 for none). A resize entry: the target (u64), then ten f64
+  ;; values (the content rectangle x, y, width, height, the border box
+  ;; inline and block sizes, the content box's, the device pixel content
+  ;; box's). An intersection entry: the target (u64), thirteen f64 values
+  ;; (root bounds, bounding client rectangle and intersection rectangle as
+  ;; x, y, width, height, then the ratio) and whether it intersects (u32).
+  (global $RENDERING_GATHER_HEADER_SIZE i32 (i32.const 16)) (; host ;)
+  (global $RENDERING_GATHER_COUNT i32 (i32.const 0)) (; host ;)
+  (global $RENDERING_GATHER_SKIPPED i32 (i32.const 4)) (; host ;)
+  (global $RENDERING_GATHER_DEPTH i32 (i32.const 8)) (; host ;)
+  (global $RENDERING_RESIZE_ENTRY_SIZE i32 (i32.const 88)) (; host ;)
+  (global $RENDERING_INTERSECTION_ENTRY_SIZE i32 (i32.const 120)) (; host ;)
+  (global $RENDERING_ENTRY_TARGET i32 (i32.const 0)) (; host ;)
+  (global $RENDERING_ENTRY_VALUES i32 (i32.const 8)) (; host ;)
+  (global $RENDERING_INTERSECTION_ENTRY_INTERSECTING i32 (i32.const 112)) (; host ;)
+
+  (data (i32.const 0x036ee540) "content-boxborder-boxdevice-pixel-content-box0px")
+  (data (i32.const 0x036ee580) "The provided value is not a valid enum value of type ResizeObserverBoxOptions.")
+  (data (i32.const 0x036ee5d0) "The observation target is not an Element.")
+
+  (func $renderingRegistryFind (param $id i32) (result i32)
+    (local $registry i32)
+    (local.set $registry (global.get $renderingRegistries))
+    (block $done (loop $registries
+      (br_if $done (i32.eqz (local.get $registry)))
+      (if (i32.eq (i32.load offset=4 (local.get $registry)) (local.get $id)) (then (return (local.get $registry))))
+      (local.set $registry (i32.load (local.get $registry)))
+      (br $registries)))
+    (i32.const 0))
+  (func $renderingRegistryEnsure (param $id i32) (result i32)
+    (local $registry i32)
+    (local.set $registry (call $renderingRegistryFind (local.get $id)))
+    (if (local.get $registry) (then (return (local.get $registry))))
+    (local.set $registry (call $allocate (global.get $RENDERING_REGISTRY_SIZE)))
+    (memory.fill (local.get $registry) (i32.const 0) (global.get $RENDERING_REGISTRY_SIZE))
+    (i32.store offset=4 (local.get $registry) (local.get $id))
+    (i32.store (local.get $registry) (global.get $renderingRegistries))
+    (global.set $renderingRegistries (local.get $registry))
+    (local.get $registry))
+
+  ;; The observer $id of kind $kind (OBSERVER_RESIZE, OBSERVER_INTERSECTION),
+  ;; with the error of another.
+  (func $renderingObserverRequire (param $id i32) (param $kind i32) (result i32)
+    (call $observerStateRequire (local.get $id) (local.get $kind)))
+
+  (func $renderingTargetFree (param $target i32)
+    (drop (call $geometry_observer_release (i64.load offset=16 (local.get $target))))
+    (call $selectionRetainNode (i64.load offset=8 (local.get $target)) (i32.const -1))
+    (call $free (local.get $target)))
+
+  ;; Observes element $handle (replacing an observation of it) with box
+  ;; $box, and makes the observer active.
+  (func $renderingObserve (param $id i32) (param $handle i64) (param $box i32) (result i32)
+    (local $registry i32) (local $target i32) (local $state i64) (local $node i32)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1))
+      (then (call $setError (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x036ee5d0) (i32.const 41) (i32.const 0) (i32.const 0))
+        (return (i32.const 0))))
+    (local.set $registry (call $renderingRegistryEnsure (local.get $id)))
+    (drop (call $renderingUnobserve (local.get $registry) (local.get $handle)))
+    (local.set $state (call $geometry_observer_create (i64.load offset=8 (call $observerStateFind (local.get $id)))))
+    (if (i64.eqz (local.get $state)) (then (return (i32.const 0))))
+    (local.set $target (call $allocate (global.get $RENDERING_TARGET_SIZE)))
+    (memory.fill (local.get $target) (i32.const 0) (global.get $RENDERING_TARGET_SIZE))
+    (call $selectionRetainNode (local.get $handle) (i32.const 1))
+    (i64.store offset=8 (local.get $target) (local.get $handle))
+    (i64.store offset=16 (local.get $target) (local.get $state))
+    (i32.store offset=24 (local.get $target) (local.get $box))
+    (if (i32.load offset=12 (local.get $registry))
+      (then (i32.store (i32.load offset=12 (local.get $registry)) (local.get $target)))
+      (else (i32.store offset=8 (local.get $registry) (local.get $target))))
+    (i32.store offset=12 (local.get $registry) (local.get $target))
+    (call $renderingObserverActive (local.get $id) (i32.const 1)))
+
+  ;; Removes the target $handle of $registry: 1 when it was observed.
+  (func $renderingUnobserve (param $registry i32) (param $handle i64) (result i32)
+    (local $target i32) (local $previous i32)
+    (local.set $target (i32.load offset=8 (local.get $registry)))
+    (block $done (loop $targets
+      (br_if $done (i32.eqz (local.get $target)))
+      (if (i64.eq (i64.load offset=8 (local.get $target)) (local.get $handle))
+        (then
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (i32.load (local.get $target))))
+            (else (i32.store offset=8 (local.get $registry) (i32.load (local.get $target)))))
+          (if (i32.eq (i32.load offset=12 (local.get $registry)) (local.get $target))
+            (then (i32.store offset=12 (local.get $registry) (local.get $previous))))
+          (call $renderingTargetFree (local.get $target))
+          (return (i32.const 1))))
+      (local.set $previous (local.get $target))
+      (local.set $target (i32.load (local.get $target)))
+      (br $targets)))
+    (i32.const 0))
+
+  ;; Releases every target of observer $id's registry.
+  (func $renderingUnobserveAll (param $registry i32)
+    (local $target i32) (local $next i32)
+    (local.set $target (i32.load offset=8 (local.get $registry)))
+    (block $done (loop $targets
+      (br_if $done (i32.eqz (local.get $target)))
+      (local.set $next (i32.load (local.get $target)))
+      (call $renderingTargetFree (local.get $target))
+      (local.set $target (local.get $next))
+      (br $targets)))
+    (i32.store offset=8 (local.get $registry) (i32.const 0))
+    (i32.store offset=12 (local.get $registry) (i32.const 0)))
+
+  ;; observer_release of a rendering observer: its registry goes.
+  (func $renderingRegistryRelease (param $id i32)
+    (local $registry i32) (local $previous i32)
+    (local.set $registry (global.get $renderingRegistries))
+    (block $done (loop $registries
+      (br_if $done (i32.eqz (local.get $registry)))
+      (if (i32.eq (i32.load offset=4 (local.get $registry)) (local.get $id))
+        (then
+          (call $renderingUnobserveAll (local.get $registry))
+          (call $selectionRetainNode (i64.load offset=16 (local.get $registry)) (i32.const -1))
+          (if (i32.load offset=24 (local.get $registry)) (then (call $free (i32.load offset=24 (local.get $registry)))))
+          (if (i32.load offset=32 (local.get $registry)) (then (call $free (i32.load offset=32 (local.get $registry)))))
+          (if (local.get $previous)
+            (then (i32.store (local.get $previous) (i32.load (local.get $registry))))
+            (else (global.set $renderingRegistries (i32.load (local.get $registry)))))
+          (call $free (local.get $registry))
+          (return)))
+      (local.set $previous (local.get $registry))
+      (local.set $registry (i32.load (local.get $registry)))
+      (br $registries))))
+
+  ;; ResizeObserver.observe(target, options): the box of options.box
+  ;; (absent: content-box; TypeError for another value).
+  (func (export "resize_observer_observe") (param $id i32) (param $handle i64) (param $boxPresent i32)
+    (param $boxPointer i32) (param $boxLength i32) (result i32)
+    (local $box i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $renderingObserverRequire (local.get $id) (global.get $OBSERVER_RESIZE))) (then (return (i32.const 0))))
+    (local.set $box (global.get $RESIZE_BOX_CONTENT))
+    (if (local.get $boxPresent)
+      (then
+        (local.set $box (i32.const -1))
+        (if (call $stringsEqual (local.get $boxPointer) (local.get $boxLength) (i32.const 0x036ee540) (i32.const 11))
+          (then (local.set $box (global.get $RESIZE_BOX_CONTENT))))
+        (if (call $stringsEqual (local.get $boxPointer) (local.get $boxLength) (i32.const 0x036ee54b) (i32.const 10))
+          (then (local.set $box (global.get $RESIZE_BOX_BORDER))))
+        (if (call $stringsEqual (local.get $boxPointer) (local.get $boxLength) (i32.const 0x036ee555) (i32.const 24))
+          (then (local.set $box (global.get $RESIZE_BOX_DEVICE_PIXEL_CONTENT))))
+        (if (i32.lt_s (local.get $box) (i32.const 0))
+          (then (call $setError (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x036ee580) (i32.const 78) (i32.const 0) (i32.const 0))
+            (return (i32.const 0))))))
+    (call $renderingObserve (local.get $id) (local.get $handle) (local.get $box)))
+
+  ;; IntersectionObserver.observe(target).
+  (func (export "intersection_observer_observe") (param $id i32) (param $handle i64) (result i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $renderingObserverRequire (local.get $id) (global.get $OBSERVER_INTERSECTION))) (then (return (i32.const 0))))
+    (call $renderingObserve (local.get $id) (local.get $handle) (i32.const 0)))
+
+  ;; unobserve(target) of either observer.
+  (func (export "rendering_observer_unobserve") (param $id i32) (param $handle i64) (result i32)
+    (local $registry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $observerStateFind (local.get $id))) (then (call $observerFault) (return (i32.const 0))))
+    (if (i32.eqz (call $requireNode (local.get $handle))) (then (return (i32.const 0))))
+    (local.set $registry (call $renderingRegistryFind (local.get $id)))
+    (if (local.get $registry) (then (drop (call $renderingUnobserve (local.get $registry) (local.get $handle)))))
+    (i32.const 1))
+
+  ;; disconnect() of either observer: no targets, and the observer leaves
+  ;; the rendering checkpoints.
+  (func (export "rendering_observer_disconnect") (param $id i32) (result i32)
+    (local $registry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $observerStateFind (local.get $id))) (then (call $observerFault) (return (i32.const 0))))
+    (local.set $registry (call $renderingRegistryFind (local.get $id)))
+    (if (local.get $registry) (then (call $renderingUnobserveAll (local.get $registry))))
+    (call $renderingObserverActive (local.get $id) (i32.const 0)))
+
+  ;; The options of an IntersectionObserver (its construction): the root
+  ;; (0 for the viewport), the root margin (absent: 0px; SyntaxError for
+  ;; another grammar), and the thresholds as f64 values (absent: [0]; a
+  ;; number is a list of one; RangeError outside [0, 1]), which the core
+  ;; sorts and deduplicates.
+  (func (export "intersection_observer_configure") (param $id i32) (param $root i64)
+    (param $marginPresent i32) (param $marginPointer i32) (param $marginLength i32)
+    (param $thresholdsPresent i32) (param $thresholdsPointer i32) (param $thresholdsLength i32) (param $thresholdCount i32)
+    (result i32)
+    (local $registry i32) (local $records i32) (local $index i32) (local $count i32) (local $copy i32) (local $text i32)
+    (local $textLength i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $renderingObserverRequire (local.get $id) (global.get $OBSERVER_INTERSECTION))) (then (return (i32.const 0))))
+    (if (i64.ne (local.get $root) (i64.const 0))
+      (then (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i32.const 0))))))
+    ;; The thresholds' records, copied before the margin's parse rotates
+    ;; the transient memory.
+    (if (i32.eqz (local.get $thresholdsPresent))
+      (then (local.set $thresholdCount (i32.const 1))))
+    (local.set $records (call $allocate (i32.mul (i32.add (local.get $thresholdCount) (i32.const 1)) (global.get $GEOMETRY_THRESHOLD_SIZE))))
+    (block $done (loop $thresholds
+      (br_if $done (i32.ge_u (local.get $index) (local.get $thresholdCount)))
+      (f64.store offset=$GEOMETRY_THRESHOLD_VALUE
+        (i32.add (local.get $records) (i32.mul (local.get $index) (global.get $GEOMETRY_THRESHOLD_SIZE)))
+        (select (f64.load (i32.add (local.get $thresholdsPointer) (i32.shl (local.get $index) (i32.const 3)))) (f64.const 0)
+          (local.get $thresholdsPresent)))
+      (i32.store offset=$GEOMETRY_THRESHOLD_PRESENT
+        (i32.add (local.get $records) (i32.mul (local.get $index) (global.get $GEOMETRY_THRESHOLD_SIZE))) (i32.const 1))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $thresholds)))
+    (if (i32.eqz (local.get $marginPresent))
+      (then (local.set $marginPointer (i32.const 0x036ee56d)) (local.set $marginLength (i32.const 3))))
+    (if (i32.eqz (call $geometry_root_margin (local.get $marginPointer) (local.get $marginLength)))
+      (then
+        (call $free (local.get $records))
+        (if (i32.eqz (global.get $errorKind))
+          (then (call $setError (global.get $ERROR_KIND_SYNTAX) (global.get $outputPointer) (global.get $outputLength) (i32.const 0) (i32.const 0))))
+        (return (i32.const 0))))
+    (local.set $registry (call $renderingRegistryEnsure (local.get $id)))
+    (memory.copy (i32.add (local.get $registry) (i32.const 40)) (global.get $outputPointer) (global.get $GEOMETRY_MARGINS_SIZE))
+    (local.set $textLength (i32.sub (global.get $outputLength) (global.get $GEOMETRY_MARGINS_SIZE)))
+    (local.set $text (call $allocate (i32.add (local.get $textLength) (i32.const 1))))
+    (memory.copy (local.get $text) (i32.add (global.get $outputPointer) (global.get $GEOMETRY_MARGINS_SIZE)) (local.get $textLength))
+    (local.set $count (call $geometry_thresholds (local.get $records) (local.get $thresholdCount)))
+    (call $free (local.get $records))
+    (if (global.get $errorKind) (then (call $free (local.get $text)) (return (i32.const 0))))
+    (local.set $copy (call $allocate (i32.add (i32.shl (local.get $count) (i32.const 3)) (i32.const 8))))
+    (memory.copy (local.get $copy) (global.get $outputPointer) (i32.shl (local.get $count) (i32.const 3)))
+    (if (i32.load offset=32 (local.get $registry)) (then (call $free (i32.load offset=32 (local.get $registry)))))
+    (if (i32.load offset=24 (local.get $registry)) (then (call $free (i32.load offset=24 (local.get $registry)))))
+    (call $selectionRetainNode (i64.load offset=16 (local.get $registry)) (i32.const -1))
+    (call $selectionRetainNode (local.get $root) (i32.const 1))
+    (i64.store offset=16 (local.get $registry) (local.get $root))
+    (i32.store offset=32 (local.get $registry) (local.get $text))
+    (i32.store offset=36 (local.get $registry) (local.get $textLength))
+    (i32.store offset=24 (local.get $registry) (local.get $copy))
+    (i32.store offset=28 (local.get $registry) (local.get $count))
+    (i32.const 1))
+
+  ;; IntersectionObserver.takeRecords: no entries, since a checkpoint
+  ;; hands each to the callback at once (the result counts its handles).
+  (func (export "intersection_observer_take_records") (param $id i32) (result i32)
+    (call $beginOperation)
+    (drop (call $renderingObserverRequire (local.get $id) (global.get $OBSERVER_INTERSECTION)))
+    (i32.const 0))
+  ;; IntersectionObserver.root: the borrowed root, 0 for null.
+  (func (export "intersection_observer_root") (param $id i32) (result i64)
+    (local $registry i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $renderingObserverRequire (local.get $id) (global.get $OBSERVER_INTERSECTION))) (then (return (i64.const 0))))
+    (local.set $registry (call $renderingRegistryFind (local.get $id)))
+    (if (i32.eqz (local.get $registry)) (then (return (i64.const 0))))
+    (i64.load offset=16 (local.get $registry)))
+  ;; IntersectionObserver.rootMargin: its canonical text as standard output.
+  (func (export "intersection_observer_root_margin") (param $id i32) (result i32)
+    (local $registry i32) (local $output i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $renderingObserverRequire (local.get $id) (global.get $OBSERVER_INTERSECTION))) (then (return (i32.const 0))))
+    (local.set $registry (call $renderingRegistryFind (local.get $id)))
+    (if (i32.eqz (local.get $registry)) (then (call $setStringOutput (i32.const 0) (i32.const 0)) (return (i32.const 1))))
+    (local.set $output (call $allocateTransient (i32.add (i32.load offset=36 (local.get $registry)) (i32.const 1))))
+    (memory.copy (local.get $output) (i32.load offset=32 (local.get $registry)) (i32.load offset=36 (local.get $registry)))
+    (call $setStringOutput (local.get $output) (i32.load offset=36 (local.get $registry)))
+    (i32.const 1))
+  ;; IntersectionObserver.thresholds: their f64 values as standard output;
+  ;; their count.
+  (func (export "intersection_observer_thresholds") (param $id i32) (result i32)
+    (local $registry i32) (local $output i32) (local $length i32)
+    (call $beginOperation)
+    (if (i32.eqz (call $renderingObserverRequire (local.get $id) (global.get $OBSERVER_INTERSECTION))) (then (return (i32.const 0))))
+    (local.set $registry (call $renderingRegistryFind (local.get $id)))
+    (if (i32.eqz (local.get $registry)) (then (call $setStringOutput (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (local.set $length (i32.shl (i32.load offset=28 (local.get $registry)) (i32.const 3)))
+    (local.set $output (call $allocateTransient (i32.add (local.get $length) (i32.const 8))))
+    (memory.copy (local.get $output) (i32.load offset=24 (local.get $registry)) (local.get $length))
+    (call $setStringOutput (local.get $output) (local.get $length))
+    (i32.load offset=28 (local.get $registry)))
+
+  ;; The entries of observer $id in geometry $geometry (a checkpoint's
+  ;; snapshot): for each target in the order of its observation, a resize
+  ;; target whose observed size changed (geometry_resize with
+  ;; $minimumDepth; a target that is not deeper waits for a later pass), or
+  ;; an intersection target whose threshold changed (geometry_intersection
+  ;; with the observer's options). The output holds the header and the
+  ;; entries (RENDERING_GATHER_*, RENDERING_*_ENTRY_*); the result is the
+  ;; entry count.
+  (func (export "rendering_observer_gather") (param $id i32) (param $geometry i64) (param $minimumDepth i32) (result i32)
+    (local $state i32) (local $registry i32) (local $target i32) (local $kind i32) (local $size i32)
+    (local $capacity i32) (local $buffer i32) (local $count i32) (local $skipped i32) (local $depth i32)
+    (local $outcome i32) (local $record i32) (local $entry i32) (local $output i32) (local $targetDepth i32)
+    (call $beginOperation)
+    (local.set $state (call $observerStateFind (local.get $id)))
+    (if (i32.eqz (local.get $state)) (then (call $observerFault) (return (i32.const 0))))
+    (local.set $kind (i32.load offset=36 (local.get $state)))
+    (local.set $size (select (global.get $RENDERING_RESIZE_ENTRY_SIZE) (global.get $RENDERING_INTERSECTION_ENTRY_SIZE)
+      (i32.eq (local.get $kind) (global.get $OBSERVER_RESIZE))))
+    (local.set $depth (i32.const -1))
+    (local.set $registry (call $renderingRegistryFind (local.get $id)))
+    (if (local.get $registry)
+      (then
+        (local.set $target (i32.load offset=8 (local.get $registry)))
+        (block $counted (loop $counting
+          (br_if $counted (i32.eqz (local.get $target)))
+          (local.set $capacity (i32.add (local.get $capacity) (i32.const 1)))
+          (local.set $target (i32.load (local.get $target)))
+          (br $counting)))))
+    (local.set $buffer (call $allocate (i32.add (global.get $RENDERING_GATHER_HEADER_SIZE)
+      (i32.mul (local.get $capacity) (local.get $size)))))
+    (if (local.get $registry) (then (local.set $target (i32.load offset=8 (local.get $registry)))))
+    (block $done (loop $targets
+      (br_if $done (i32.eqz (local.get $target)))
+      (local.set $entry (i32.add (i32.add (local.get $buffer) (global.get $RENDERING_GATHER_HEADER_SIZE))
+        (i32.mul (local.get $count) (local.get $size))))
+      (if (i32.eq (local.get $kind) (global.get $OBSERVER_RESIZE))
+        (then
+          (local.set $outcome (call $geometry_resize (i64.load offset=16 (local.get $target)) (local.get $geometry)
+            (i64.load offset=8 (local.get $target)) (i32.load offset=24 (local.get $target)) (local.get $minimumDepth)))
+          (if (i32.eq (local.get $outcome) (global.get $RESIZE_SKIPPED)) (then (local.set $skipped (i32.const 1))))
+          (if (i32.eq (local.get $outcome) (global.get $RESIZE_OBSERVED))
+            (then
+              (local.set $record (call $continuationFind (i64.load offset=16 (local.get $target)) (i32.const 14)))
+              (i64.store offset=$RENDERING_ENTRY_TARGET (local.get $entry) (i64.load offset=8 (local.get $target)))
+              (memory.copy (i32.add (local.get $entry) (global.get $RENDERING_ENTRY_VALUES))
+                (i32.add (local.get $record) (global.get $GEOMETRY_OBSERVER_INTERSECTION)) (i32.const 80))
+              (local.set $targetDepth (i32.load offset=52 (local.get $record)))
+              (if (i32.or (i32.lt_s (local.get $depth) (i32.const 0)) (i32.lt_s (local.get $targetDepth) (local.get $depth)))
+                (then (local.set $depth (local.get $targetDepth))))
+              (local.set $count (i32.add (local.get $count) (i32.const 1))))))
+        (else
+          (if (call $geometry_intersection (i64.load offset=16 (local.get $target)) (local.get $geometry)
+                (i64.load offset=8 (local.get $target)) (i64.load offset=16 (local.get $registry))
+                (i32.add (local.get $registry) (i32.const 40)) (i32.load offset=24 (local.get $registry))
+                (i32.load offset=28 (local.get $registry)))
+            (then
+              (local.set $record (call $continuationFind (i64.load offset=16 (local.get $target)) (i32.const 14)))
+              (i64.store offset=$RENDERING_ENTRY_TARGET (local.get $entry) (i64.load offset=8 (local.get $target)))
+              (memory.copy (i32.add (local.get $entry) (global.get $RENDERING_ENTRY_VALUES))
+                (i32.add (local.get $record) (global.get $GEOMETRY_OBSERVER_INTERSECTION)) (i32.const 104))
+              (i32.store offset=$RENDERING_INTERSECTION_ENTRY_INTERSECTING (local.get $entry)
+                (i32.load (i32.add (i32.add (local.get $record) (global.get $GEOMETRY_OBSERVER_INTERSECTION))
+                  (global.get $GEOMETRY_INTERSECTION_INTERSECTING))))
+              (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+      (local.set $target (i32.load (local.get $target)))
+      (br $targets)))
+    (i32.store offset=$RENDERING_GATHER_COUNT (local.get $buffer) (local.get $count))
+    (i32.store offset=$RENDERING_GATHER_SKIPPED (local.get $buffer) (local.get $skipped))
+    (i32.store offset=$RENDERING_GATHER_DEPTH (local.get $buffer) (local.get $depth))
+    (local.set $size (i32.add (global.get $RENDERING_GATHER_HEADER_SIZE) (i32.mul (local.get $count) (local.get $size))))
+    (local.set $output (call $allocateTransient (local.get $size)))
+    (memory.copy (local.get $output) (local.get $buffer) (local.get $size))
+    (call $free (local.get $buffer))
+    (call $setStringOutput (local.get $output) (local.get $size))
+    (local.get $count))

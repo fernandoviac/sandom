@@ -745,16 +745,16 @@
   (global $MAX_CHORDS i32 (i32.const 65536))
   (global $MAX_VERTICES i32 (i32.const 16384))
   (global $MAX_INTERVALS i32 (i32.const 16384))
-  (global $EDGE_STRIDE i32 (i32.const 48))
+  (global $EDGE_STRIDE i32 (i32.const 48)) (; host ;)
   ;; An edge (EDGE_*): x0, y0, x1, y1 (f64, y0 ≤ y1), direction (i32), part
   ;; (i32), band radius (f64).
-  (global $EDGE_X0 i32 (i32.const 0))
-  (global $EDGE_Y0 i32 (i32.const 8))
-  (global $EDGE_X1 i32 (i32.const 16))
-  (global $EDGE_Y1 i32 (i32.const 24))
-  (global $EDGE_DIRECTION i32 (i32.const 32))
-  (global $EDGE_PART i32 (i32.const 36))
-  (global $EDGE_RADIUS i32 (i32.const 40))
+  (global $EDGE_X0 i32 (i32.const 0)) (; host ;)
+  (global $EDGE_Y0 i32 (i32.const 8)) (; host ;)
+  (global $EDGE_X1 i32 (i32.const 16)) (; host ;)
+  (global $EDGE_Y1 i32 (i32.const 24)) (; host ;)
+  (global $EDGE_DIRECTION i32 (i32.const 32)) (; host ;)
+  (global $EDGE_PART i32 (i32.const 36)) (; host ;)
+  (global $EDGE_RADIUS i32 (i32.const 40)) (; host ;)
 
   (global $width (mut i32) (i32.const 0))
   (global $height (mut i32) (i32.const 0))
@@ -781,11 +781,11 @@
   ;; reach factor 1 / (2 tan(θ / 2)), the shorter side's length, and the
   ;; reach its class gives it (all f64); then 1 for an outer point, 0 for
   ;; an inner notch (i32).
-  (global $VERTEX_STRIDE i32 (i32.const 64))
-  (global $VERTEX_X i32 (i32.const 0))
-  (global $VERTEX_Y i32 (i32.const 8))
-  (global $VERTEX_REACH i32 (i32.const 48))
-  (global $VERTEX_OUTER i32 (i32.const 56))
+  (global $VERTEX_STRIDE i32 (i32.const 64)) (; host ;)
+  (global $VERTEX_X i32 (i32.const 0)) (; host ;)
+  (global $VERTEX_Y i32 (i32.const 8)) (; host ;)
+  (global $VERTEX_REACH i32 (i32.const 48)) (; host ;)
+  (global $VERTEX_OUTER i32 (i32.const 56)) (; host ;)
 
   ;; Envelope state (see "Envelope" above).
   (global $envelopeMode (mut i32) (i32.const 0))
@@ -3404,14 +3404,14 @@
   ;; the side of a straight segment or of a curve, a butt end (a cap or
   ;; dash end without a cap), a round or square cap, a round join, a bevel
   ;; or miter edge.
-  (global $SVG_PART_SIDE i32 (i32.const 1))
-  (global $SVG_PART_CURVE_SIDE i32 (i32.const 2))
-  (global $SVG_PART_BUTT_END i32 (i32.const 3))
-  (global $SVG_PART_ROUND_CAP i32 (i32.const 4))
-  (global $SVG_PART_SQUARE_CAP i32 (i32.const 5))
-  (global $SVG_PART_ROUND_JOIN i32 (i32.const 6))
-  (global $SVG_PART_BEVEL_EDGE i32 (i32.const 7))
-  (global $SVG_PART_MITER_EDGE i32 (i32.const 8))
+  (global $SVG_PART_SIDE i32 (i32.const 1)) (; host ;)
+  (global $SVG_PART_CURVE_SIDE i32 (i32.const 2)) (; host ;)
+  (global $SVG_PART_BUTT_END i32 (i32.const 3)) (; host ;)
+  (global $SVG_PART_ROUND_CAP i32 (i32.const 4)) (; host ;)
+  (global $SVG_PART_SQUARE_CAP i32 (i32.const 5)) (; host ;)
+  (global $SVG_PART_ROUND_JOIN i32 (i32.const 6)) (; host ;)
+  (global $SVG_PART_BEVEL_EDGE i32 (i32.const 7)) (; host ;)
+  (global $SVG_PART_MITER_EDGE i32 (i32.const 8)) (; host ;)
   (global $strokeMode (mut i32) (i32.const 0))
   (global $edgeKind (mut i32) (i32.const 0))
   ;; 1 while an SVG fill's envelope is built: its outline edges carry the
@@ -6030,10 +6030,10 @@
   ;; alpha, α = α + a c (1 - α). $layers holds per layer (lower plane,
   ;; upper plane) as i32 and the paint alpha as f64 (16 bytes); all planes
   ;; share the rectangle of $count pixels.
-  (global $LAYER_SIZE i32 (i32.const 16))
-  (global $LAYER_LOWER i32 (i32.const 0))
-  (global $LAYER_UPPER i32 (i32.const 4))
-  (global $LAYER_ALPHA i32 (i32.const 8))
+  (global $LAYER_SIZE i32 (i32.const 16)) (; host ;)
+  (global $LAYER_LOWER i32 (i32.const 0)) (; host ;)
+  (global $LAYER_UPPER i32 (i32.const 4)) (; host ;)
+  (global $LAYER_ALPHA i32 (i32.const 8)) (; host ;)
   (func (export "paint_source_alpha") (param $layers i32) (param $layerCount i32) (param $count i32)
     (param $outLo i32) (param $outHi i32)
     (local $index i32) (local $layer i32) (local $entry i32) (local $lo f64) (local $hi f64)
@@ -6408,7 +6408,7 @@
   (global $interiorG (mut f64) (f64.const 0))
   (global $interiorB (mut f64) (f64.const 0))
   (global $MAX_FREE i32 (i32.const 16))
-  (global $MAX_DEPTH i32 (i32.const 32))
+  (global $MAX_DEPTH i32 (i32.const 32)) (; host ;)
   (global $EVALUATION_BUDGET i32 (i32.const 1048576))
   (global $BOX_LIMIT i32 (i32.const 4096))
   ;; Search boxes narrower than 2^-12 in every coverage are accepted: the

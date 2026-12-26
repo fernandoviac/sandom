@@ -12,12 +12,30 @@ import { runDocumentBatch } from "./document-operations.js";
 import { activationHost, claimTopLayerTask, executeNotification, readNotification } from "./input-activation.js";
 import { clearInputRunDriver, setInputRunDriver } from "./input-run-driver.js";
 import { setDroneListenerDelivery } from "./events.js";
-import { activationClock } from "./local-time.js";
+import { activationClock, localNow } from "./local-time.js";
 import { documentScripts } from "./scripts.js";
 import { BatchEncoder } from "../dom-wasm/dom-batch-encoder.js";
 import { SDFileList } from "./file-list.js";
 import { ComputedStyleDeclaration } from "./stylesheet.js";
-import { SDCaretPosition } from "./selection.js";
+import { recordRectangles, SDCaretPosition } from "./selection.js";
+import { checkpointRecords, MutationRecord } from "./mutation-observer.js";
+import {
+  DocumentIntersectionObserver,
+  DocumentResizeObserver,
+  IntersectionObserverEntry,
+  ResizeObserverEntry,
+} from "./rendering-observers.js";
+import { layoutConstant } from "../wasm/layout-table.js";
+import { Animation, animationOfEffect, encodeKeyframesArgument } from "./animation.js";
+import { fixDocumentClock, isDocumentTimeline } from "./document-clock.js";
+import { CSSUnitValue, ScrollTimeline, ViewTimeline } from "./scroll-timeline.js";
+import { pseudoElementCode } from "./pseudo-element-target.js";
+import { defaultFontRegistry } from "../font-registry.js";
+import { readEffectKeyframes, readEffectTiming } from "./frame-transitions.js";
+import { CanvasRenderingContext2D, ImageData, Path2D } from "./canvas-2d.js";
+import { CanvasGradient } from "./canvas-2d-gradient.js";
+import { CanvasPattern } from "./canvas-2d-pattern.js";
+import { TextMetrics } from "./canvas-2d-text.js";
 
 // The member kinds of page.hostMember and page.layout: a read, a write and a
 // call.
@@ -26,20 +44,71 @@ const MEMBER_SET = 1;
 const MEMBER_CALL = 2;
 
 // The resource numbers of the module's host resources
-// (host-resources.watpart in sandom-mothership-capability); 0 is a node.
-const RESOURCE_FILE = 9;
-const RESOURCE_BLOB = 10;
-const RESOURCE_STREAM = 11;
-const RESOURCE_READER = 12;
-const RESOURCE_COMPUTED_STYLE = 13;
-const RESOURCE_CARET_POSITION = 14;
+// (host-resources.watpart in sandom-mothership-capability); 0 is a node,
+// and 1 to 9 are the native resources of dom-module-interface.json.
+const RESOURCE_FILE = 10;
+const RESOURCE_BLOB = 11;
+const RESOURCE_STREAM = 12;
+const RESOURCE_READER = 13;
+const RESOURCE_COMPUTED_STYLE = 14;
+const RESOURCE_CARET_POSITION = 15;
+// The module's resources of a core Range or Selection record.
+const RESOURCE_RANGE = 16;
+const RESOURCE_SELECTION = 17;
+// A mutation observer (its node is the page's observer identifier) and a
+// MutationRecord, which is a host resource.
+const RESOURCE_MUTATION_OBSERVER = 18;
+const RESOURCE_MUTATION_RECORD = 19;
+// A ResizeObserver and an IntersectionObserver (their nodes are the page's
+// observer identifiers), and their entries, which are host resources.
+const RESOURCE_RESIZE_OBSERVER = 20;
+const RESOURCE_INTERSECTION_OBSERVER = 21;
+const RESOURCE_RESIZE_ENTRY = 22;
+const RESOURCE_INTERSECTION_ENTRY = 23;
+// An Animation and its KeyframeEffect: the page numbers the JavaScript
+// DOM's objects, which hold the animation's record.
+const RESOURCE_ANIMATION = 24;
+const RESOURCE_KEYFRAME_EFFECT = 25;
+// The timelines of animations and a progress timeline's current time
+// (CSSUnitValue): host resources whose members the JavaScript DOM's
+// objects answer.
+const RESOURCE_DOCUMENT_TIMELINE = 26;
+const RESOURCE_SCROLL_TIMELINE = 27;
+const RESOURCE_VIEW_TIMELINE = 28;
+const RESOURCE_CSS_UNIT_VALUE = 29;
+// A core tree walker record (the module's resource 34).
+const RESOURCE_TREE_WALKER = 34;
+// A canvas's 2D context and its objects (the module's canvas.watpart).
+const RESOURCE_CANVAS_CONTEXT = 37;
+const RESOURCE_CANVAS_GRADIENT = 38;
+const RESOURCE_CANVAS_PATTERN = 39;
+const RESOURCE_PATH2D = 40;
+// The fields of a TextMetrics, which a drone gets as a plain record.
+const TEXT_METRICS_FIELDS = Object.freeze(["width", "actualBoundingBoxLeft", "actualBoundingBoxRight",
+  "fontBoundingBoxAscent", "fontBoundingBoxDescent", "actualBoundingBoxAscent", "actualBoundingBoxDescent",
+  "emHeightAscent", "emHeightDescent", "hangingBaseline", "alphabeticBaseline", "ideographicBaseline"]);
+const OBSERVER_RESOURCES = new Set([RESOURCE_MUTATION_OBSERVER, RESOURCE_RESIZE_OBSERVER, RESOURCE_INTERSECTION_OBSERVER]);
+
+// A Range record that the module owns (createRange, cloneRange), or the
+// document's Selection record (getSelection), which the core owns.
+class PageRecord {
+  constructor(resource, handle) {
+    this.resource = resource;
+    this.handle = handle;
+  }
+}
 
 // The objects that the page gives the module's host resources a number
 // for: each object keeps its number while the module holds a handle of it.
-// `nodeOf(number)` answers the node of a node number.
-function createHostResources(nodeOf) {
+// The core's Range and Selection records that the module holds take
+// numbers too (PageRecord). `nodeOf(number)` answers the node of a node
+// number; `releaseRange(handle)` releases a Range record,
+// `rangeRectangles(handle, bounding)` reads its rectangles, and
+// `releaseTreeWalker(handle)` releases a tree walker record.
+function createHostResources(nodeOf, releaseRange, rangeRectangles, releaseTreeWalker) {
   const objects = new Map();
   const numbers = new Map();
+  const records = new Map();
   let nextNumber = 1;
   const resourceOf = (value) => {
     if (value instanceof File) return RESOURCE_FILE;
@@ -48,6 +117,20 @@ function createHostResources(nodeOf) {
     if (value instanceof ReadableStreamDefaultReader || value instanceof ReadableStreamBYOBReader) return RESOURCE_READER;
     if (value instanceof ComputedStyleDeclaration) return RESOURCE_COMPUTED_STYLE;
     if (value instanceof SDCaretPosition) return RESOURCE_CARET_POSITION;
+    if (value instanceof PageRecord) return value.resource;
+    if (value instanceof Animation) return RESOURCE_ANIMATION;
+    if (isDocumentTimeline(value)) return RESOURCE_DOCUMENT_TIMELINE;
+    if (value instanceof ViewTimeline) return RESOURCE_VIEW_TIMELINE;
+    if (value instanceof ScrollTimeline) return RESOURCE_SCROLL_TIMELINE;
+    if (value instanceof CSSUnitValue) return RESOURCE_CSS_UNIT_VALUE;
+    if (animationOfEffect(value) !== undefined) return RESOURCE_KEYFRAME_EFFECT;
+    if (value instanceof MutationRecord) return RESOURCE_MUTATION_RECORD;
+    if (value instanceof ResizeObserverEntry) return RESOURCE_RESIZE_ENTRY;
+    if (value instanceof IntersectionObserverEntry) return RESOURCE_INTERSECTION_ENTRY;
+    if (value instanceof CanvasRenderingContext2D) return RESOURCE_CANVAS_CONTEXT;
+    if (value instanceof CanvasGradient) return RESOURCE_CANVAS_GRADIENT;
+    if (value instanceof CanvasPattern) return RESOURCE_CANVAS_PATTERN;
+    if (value instanceof Path2D) return RESOURCE_PATH2D;
     return 0;
   };
   const numberOf = (value) => {
@@ -64,11 +147,24 @@ function createHostResources(nodeOf) {
   // them. A host resource is no node, though a computed style has a core
   // handle.
   const answer = (value) => {
+    // A method that answers undefined (fillRect, a reader's releaseLock):
+    // code 4, which the module answers as undefined.
+    if (value === undefined) return [4, null];
     if (value instanceof ArrayBuffer) return [0, new Uint8Array(value)];
+    // An ImageData and a TextMetrics are plain values for a drone: its
+    // size and bytes, and its numbers.
+    if (value instanceof ImageData) {
+      return [0, { width: value.width, height: value.height, data: new Uint8Array(value.data.buffer, value.data.byteOffset, value.data.byteLength) }];
+    }
+    if (value instanceof TextMetrics) {
+      return [0, Object.fromEntries(TEXT_METRICS_FIELDS.filter((field) => value[field] !== undefined).map((field) => [field, value[field]]))];
+    }
     const resource = resourceOf(value);
     if (resource !== 0) return [1, [resource, numberOf(value)]];
     if (isNodeValue(value)) return [1, [0, Number(value._coreHandle)]];
     if (isRectangle(value)) return [0, rectangleRecord(value)];
+    // Nodes (a MutationRecord's addedNodes and removedNodes).
+    if (Array.isArray(value) && value.every(isNodeValue)) return [2, [0, value.map((node) => Number(node._coreHandle))]];
     if (value instanceof SDFileList || (Array.isArray(value) && value.length > 0 && resourceOf(value[0]) !== 0)) {
       const values = [...value];
       const kinds = new Set(values.map(resourceOf));
@@ -93,16 +189,57 @@ function createHostResources(nodeOf) {
   return {
     // The answer of a value, as member answers it.
     answer,
-    // The module found the member (host-resources.watpart): a read or a
-    // call.
-    member(resource, number, memberKind, name, memberArguments) {
-      const object = objectOf(resource, number);
+    // The module found the member (host-resources.watpart): a read, a
+    // write or a call. `descriptors` describes each argument
+    // ($write-argument-descriptor): a node's number, [resource, number] of
+    // a host resource, 0 for null or undefined, -1 for another value,
+    // which the drone's value gives. A plain { width, height, data } of a
+    // drone is an ImageData.
+    member(resource, number, memberKind, descriptors, name, droneArguments) {
+      const object = resource === RESOURCE_PATH2D && number === 0 && name === "constructor" ? null : objectOf(resource, number);
+      const memberArguments = droneArguments.map((value, index) => {
+        const descriptor = descriptors[index];
+        if (Array.isArray(descriptor)) return objectOf(descriptor[0], descriptor[1]);
+        if (descriptor > 0) return nodeOf(descriptor);
+        if (descriptor === -1 && value !== null && typeof value === "object" && !Array.isArray(value) &&
+          value.data instanceof Uint8Array && typeof value.width === "number" && typeof value.height === "number") {
+          return new ImageData(new Uint8ClampedArray(value.data), value.width, value.height);
+        }
+        return value;
+      });
+      // getClientRects and getBoundingClientRect of a Range (a layout
+      // read of the module).
+      if (object instanceof PageRecord) {
+        if (resource !== RESOURCE_RANGE || (name !== "getClientRects" && name !== "getBoundingClientRect")) {
+          throw new TypeError(`page.hostMember: a record of resource ${resource} has no host member ${name}`);
+        }
+        const rectangles = rangeRectangles(object.handle, name === "getBoundingClientRect");
+        return [0, Array.isArray(rectangles) ? rectangles.map(rectangleRecord) : rectangleRecord(rectangles)];
+      }
+      // `new Path2D(path)` of a drone (the module's root Path2D).
+      if (object === null) return answer(new Path2D(...memberArguments));
       if (memberKind === MEMBER_GET) return answer(object[name]);
+      if (memberKind === MEMBER_SET) {
+        object[name] = memberArguments[0];
+        return [4, null];
+      }
       if (memberKind === MEMBER_CALL) {
+        // A drone's canvas has a 2D context only (no WebGL).
+        if (resource === 0 && name === "getContext" && String(memberArguments[0]) !== "2d") return [0, null];
+        if (resource === 0 && name === "transferControlToOffscreen") {
+          throw new DOMException("Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': a drone's canvas has no OffscreenCanvas.", "NotSupportedError");
+        }
         const result = object[name](...memberArguments);
         return result instanceof Promise ? result.then(answer) : answer(result);
       }
-      throw new TypeError(`page.hostMember: member kind ${memberKind} is neither a read (0) nor a call (2)`);
+      throw new TypeError(`page.hostMember: member kind ${memberKind} is neither a read (0), a write (1) nor a call (2)`);
+    },
+    // The host object of number `number`, whatever its resource (a
+    // timeline that Animation.timeline's setter takes).
+    value(number) {
+      const value = objects.get(number);
+      if (value === undefined) throw new Error(`page.call: no host resource has the number ${number}`);
+      return value;
     },
     object(resource, number) {
       if (resource === 0 || resource >= RESOURCE_READER) throw new Error(`page.hostObject: resource ${resource} has no host object`);
@@ -112,10 +249,45 @@ function createHostResources(nodeOf) {
       const value = objectOf(resource, number);
       objects.delete(number);
       numbers.delete(value);
+      if (value instanceof PageRecord) {
+        records.delete(value.handle);
+        if (value.resource === RESOURCE_RANGE) releaseRange(value.handle);
+        if (value.resource === RESOURCE_TREE_WALKER) releaseTreeWalker(value.handle);
+      }
+    },
+    // The number of core record `handle` of resource `resource`
+    // (RESOURCE_RANGE or RESOURCE_SELECTION): one number while the module
+    // holds a handle of it.
+    recordNumber(resource, handle) {
+      let record = records.get(handle);
+      if (record === undefined) {
+        record = new PageRecord(resource, handle);
+        records.set(handle, record);
+      }
+      return numberOf(record);
+    },
+    // The number of host object `value`.
+    number: numberOf,
+    // The core record handle of number `number` (the conversion "record"):
+    // a Range's or the Selection's, or the record of an Animation or of
+    // its KeyframeEffect.
+    record(number) {
+      const value = objects.get(number);
+      if (value instanceof PageRecord) return value.handle;
+      if (value instanceof Animation) return value._animationId;
+      const animation = value === undefined ? undefined : animationOfEffect(value);
+      if (animation !== undefined) return animation._animationId;
+      throw new Error(`page.call: no Range, Selection, Animation or KeyframeEffect has the number ${number}`);
     },
     holds(resource, number) {
       objectOf(resource, number);
       return true;
+    },
+    // The Animation of number `number`.
+    animation(number) {
+      const value = objects.get(number);
+      if (!(value instanceof Animation)) throw new Error(`page.animationPromise: no Animation has the number ${number}`);
+      return value;
     },
   };
 }
@@ -155,7 +327,10 @@ function layoutAnswer(name, value, hostAnswer) {
 // and the flags of an operation.
 const CONVERSIONS = ["node", "nullable-node", "string", "nullable-string", "null-empty-string", "i32", "f64",
   "items", "item-node", "item-string", "boolean", "optional-boolean", "tokens", "presence", "node-list", "truth",
-  "sheet-list", "uint32"];
+  "sheet-list", "uint32", "present", "optional-string", "local-now", "activation-clock", "date", "record",
+  "animation-surface", "animation-clock", "animation-rows-owned", "nullable-f64", "i64", "animation-keyframes",
+  "animation-options", "animation-pseudo", "font-catalog", "timeline", "animation-timeline", "node-filter-what-to-show", "defined",
+  "optional-node", "optional-index"];
 const FLAG_AUTHORING = 2;
 // The operation's standard output is text (4) or u64 node handles (8), or
 // its result counts the handles that selector_result_handle reads (16).
@@ -164,6 +339,38 @@ const FLAG_OUTPUT_HANDLES = 8;
 const FLAG_RESULT_HANDLES = 16;
 // The operation's standard output is u32 identifiers (style sheets').
 const FLAG_OUTPUT_IDENTIFIERS = 128;
+// The result is a Range record that the module then owns, or the
+// document's Selection record: the answer is the page's number for it.
+const FLAG_RESULT_RANGE = 256;
+const FLAG_RESULT_SELECTION = 512;
+// range_mutation_begin, whose mutation the page keeps (rangeMutations); and
+// range_mutation_next, range_mutation_resume, range_mutation_result and
+// range_mutation_release of the latest kept mutation, which the page passes
+// first (and its step's token to range_mutation_resume).
+const FLAG_MUTATION_BEGIN = 1024;
+const FLAG_MUTATION = 2048;
+// mutation_observer_take_records: the page reads and releases the records
+// and answers them as host resources.
+const FLAG_RESULT_RECORDS = 4096;
+// The standard output holds f64 values, which the page answers as an array
+// (the result "numbers").
+const FLAG_OUTPUT_NUMBERS = 8192;
+// The animation results: the standard output's u64 animation records,
+// whose Animation objects the page numbers (the result "animations"); the
+// EffectTiming, ComputedEffectTiming or keyframes that the page reads of
+// the standard output; and an animation record, whose KeyframeEffect the
+// page numbers (the result "keyframe-effect").
+const FLAG_RESULT_ANIMATIONS = 16384;
+const FLAG_RESULT_EFFECT_TIMING = 32768;
+const FLAG_RESULT_COMPUTED_TIMING = 65536;
+const FLAG_RESULT_KEYFRAMES = 131072;
+const FLAG_RESULT_EFFECT = 262144;
+// The record of a new script animation (Element.animate), whose Animation
+// object the page numbers (the result "animation").
+const FLAG_RESULT_ANIMATION = 524288;
+// A new tree walker record (createTreeWalker), which the module then owns:
+// the answer is the page's number for it.
+const FLAG_RESULT_TREE_WALKER = 1048576;
 // The conversions of `batch`: a node, a string (or the empty string for
 // null and undefined), a word, the items marker with their count, and an
 // item that is a node or a string.
@@ -189,6 +396,16 @@ const EVENT_KIND_FRAME_EVENT = 3;
 const EVENT_KIND_REMOVAL_BLUR = 4;
 const EVENT_KIND_CUSTOM_REACTIONS = 5;
 const EVENT_KIND_LISTENER = 6;
+const EVENT_KIND_MUTATION_RECORDS = 10;
+// The Blob of a drone's canvas.toBlob: [token, resource, number].
+const EVENT_KIND_CANVAS_BLOB = 11;
+const OBSERVER_MUTATION = layoutConstant("OBSERVER_MUTATION");
+const OBSERVER_RESIZE = layoutConstant("OBSERVER_RESIZE");
+const OBSERVER_INTERSECTION = layoutConstant("OBSERVER_INTERSECTION");
+const INPUT_FRAME_EVENT_SELECT = layoutConstant("INPUT_FRAME_EVENT_SELECT");
+const RANGE_MUTATION_EXTRACT = layoutConstant("RANGE_MUTATION_EXTRACT");
+const RANGE_MUTATION_STEP_TOKEN = layoutConstant("RANGE_MUTATION_STEP_TOKEN");
+const RANGE_MUTATION_STEP_RUN = layoutConstant("RANGE_MUTATION_STEP_RUN");
 // The field of custom_host_inspect that counts the reactions that wait
 // for a host operation.
 const CUSTOM_HOST_PENDING_REACTIONS = 2;
@@ -209,6 +426,11 @@ const pages = new WeakMap();
 export function createPage(document) {
   let page = pages.get(document);
   if (page !== undefined) return page;
+  // The page begins: a document without a clock of its host takes the
+  // clock of the surface that drives it, else the real clock
+  // (fixDocumentClock), which its timers, events and document timeline
+  // read.
+  fixDocumentClock(document);
   const core = document._domCore;
   const customRegistry = core.status("custom_registry_create");
   core.status("document_custom_registry_set", document._coreHandle, customRegistry);
@@ -238,7 +460,10 @@ export function createPage(document) {
   const waitingRuns = [];
   const heldInputs = [];
   const idleCallbacks = [];
-  const busy = () => activeRun !== null || waitingRuns.length > 0;
+  // The Blobs of a drone's toBlob that the page still owes the module
+  // (EVENT_KIND_CANVAS_BLOB): the page is busy until each is delivered.
+  let pendingBlobs = 0;
+  const busy = () => activeRun !== null || waitingRuns.length > 0 || pendingBlobs > 0;
   // A held input that throws when its run begins (a pointer up whose
   // pointer down failed) has no caller left: its error goes to
   // reportError, as a failed delivery's does.
@@ -252,7 +477,7 @@ export function createPage(document) {
     }
     if (activeRun !== null) return;
     if (waitingRuns.length === 0) {
-      for (const idle of idleCallbacks.splice(0)) idle();
+      if (pendingBlobs === 0) for (const idle of idleCallbacks.splice(0)) idle();
       return;
     }
     activeRun = waitingRuns.shift();
@@ -323,6 +548,78 @@ export function createPage(document) {
     });
   };
   setDroneListenerDelivery(document, deliverListener);
+  // The mutation observers of the modules, by identifier: each is an
+  // observer of the document's checkpoints (DomCore.observersById) whose
+  // callback gives its records, as host resources, to its owner's module
+  // on the document's task queue (event 10 [observer, [record...]]).
+  const moduleObservers = new Map();
+  // Hands the records or entries of observer `id` (host objects) to the
+  // module of `owner` on the document's task queue (event 10 [observer,
+  // [record...], resource]).
+  const deliverObserved = (owner, id, kind, values, resource) => {
+    const numbers = values.map((value) => page.hostResources.number(value));
+    documentScripts(document).queueTask(() => {
+      const deliver = modules.get(owner);
+      if (deliver === undefined) {
+        for (const number of numbers) page.hostResources.release(resource, number);
+        return;
+      }
+      deliver(EVENT_KIND_MUTATION_RECORDS, [id, numbers, resource], [], (error, ownerName) => {
+        reportError(new Error(`dom: the ${kind} of drone ${ownerName ?? `of dom module owner ${owner}`} failed: ${error?.message ?? error}`,
+          { cause: error }));
+      });
+    });
+  };
+  // An observer of the module of `owner` (OBSERVER_MUTATION,
+  // OBSERVER_RESIZE, OBSERVER_INTERSECTION): its identifier. A mutation
+  // observer takes part in the document's mutation checkpoints
+  // (DomCore.observersById); a ResizeObserver or an IntersectionObserver
+  // of the JavaScript document, whose callback hands its entries on, in
+  // the rendering checkpoints of its frames. An IntersectionObserver takes
+  // its root (a node number, 0 for null) and the rootMargin and threshold
+  // of `options`.
+  const createModuleObserver = (owner, kind, root, options) => {
+    if (kind === OBSERVER_MUTATION) {
+      const observer = {
+        _document: document,
+        _callback(records) {
+          deliverObserved(owner, observer._id, "mutation observer", records, RESOURCE_MUTATION_RECORD);
+        },
+      };
+      observer._id = core.registerObserver(observer);
+      core.status("observer_create", observer._id, document._coreHandle, OBSERVER_MUTATION);
+      core.retainObserver(observer);
+      moduleObservers.set(observer._id, { kind, observer });
+      return observer._id;
+    }
+    let observer;
+    if (kind === OBSERVER_RESIZE) {
+      observer = new DocumentResizeObserver(document, (entries) =>
+        deliverObserved(owner, observer._id, "ResizeObserver", entries, RESOURCE_RESIZE_ENTRY));
+    } else if (kind === OBSERVER_INTERSECTION) {
+      observer = new DocumentIntersectionObserver(document, (entries) =>
+        deliverObserved(owner, observer._id, "IntersectionObserver", entries, RESOURCE_INTERSECTION_ENTRY),
+        { root: root === 0 ? null : core.wrapperFor(BigInt(root)), rootMargin: options?.rootMargin, threshold: options?.threshold });
+    } else {
+      throw new TypeError(`page.observerCreate: kind ${kind} names no observer`);
+    }
+    // The checkpoints of the frames find it while the module holds it.
+    observer._observed();
+    moduleObservers.set(observer._id, { kind, observer });
+    return observer._id;
+  };
+  const releaseModuleObserver = (id) => {
+    const kept = moduleObservers.get(id);
+    if (kept === undefined) throw new Error(`page.hostRelease: no observer has the number ${id}`);
+    moduleObservers.delete(id);
+    if (kept.kind === OBSERVER_MUTATION) {
+      core.observersById.delete(id);
+      core.observingObserversByDocument.get(document)?.delete(kept.observer);
+    } else {
+      kept.observer._transportDisconnect();
+    }
+    core.status("observer_release", id);
+  };
   const listenerDone = (dispatch) => {
     const invocation = handed.get(dispatch);
     if (invocation === undefined) throw new Error(`page.listenerDone: dispatch ${dispatch} handed no invocation`);
@@ -372,7 +669,14 @@ export function createPage(document) {
   page = {
     core,
     customRegistry,
-    hostResources: createHostResources((number) => core.wrapperFor(BigInt(number))),
+    // An identity that no other page has had (a random integer below
+    // 2^53): a drone restored on a page of another identity keeps none of
+    // its handles of its earlier page.
+    identity: Number(crypto.getRandomValues(new BigUint64Array(1))[0] >> 11n) || 1,
+    hostResources: createHostResources((number) => core.wrapperFor(BigInt(number)),
+      (handle) => core.selectionStatus("selection_release", handle),
+      (handle, bounding) => recordRectangles(document, handle, bounding),
+      (handle) => core.status("tree_walker_release", handle)),
     deliverTask,
     pendingNotifications,
     runHosts,
@@ -388,6 +692,9 @@ export function createPage(document) {
     },
     deliverListener,
     listenerDone,
+    moduleObservers,
+    createModuleObserver,
+    releaseModuleObserver,
     // The waiters of customElements.whenDefined of every module, by name.
     definitionWaiters: new Map(),
     // The latest table sizes that each owner's module reported
@@ -396,6 +703,17 @@ export function createPage(document) {
     reactionsPending,
     drainTerminatedReactions,
     queueCustomReactions,
+    // A drone's canvas.toBlob with its callback's token and the type and
+    // quality arguments: the page delivers the Blob in a task of its own
+    // (EVENT_KIND_CANVAS_BLOB), and is busy until it has.
+    canvasToBlob(canvas, token, rest) {
+      pendingBlobs++;
+      canvas.toBlob((blob) => {
+        deliverTask(EVENT_KIND_CANVAS_BLOB, [token, ...page.hostResources.answer(blob)[1]]);
+        pendingBlobs--;
+        startNextRun();
+      }, ...rest);
+    },
     // The module of `owner` delivers with `deliver` and is live; the first
     // live module installs the run driver.
     attach(owner, deliver) {
@@ -470,13 +788,113 @@ export function connectPageOwner(document, deliver) {
     const removed = core.handle("input_focus_removed_take");
     if (removed !== 0n) deliverTask(EVENT_KIND_REMOVAL_BLUR, [Number(removed)]);
   };
+  // The select events that an authoring operation's selection setters
+  // queued (select_event_take): a module fires each at its control on the
+  // document's task queue, as a frame event (INPUT_FRAME_EVENT_SELECT).
+  // The range mutations that a module steps (FLAG_MUTATION_BEGIN), latest
+  // last. A step that fails, the result and the release release the
+  // mutation (range_mutation_release).
+  const rangeMutations = [];
+  const releaseRangeMutation = () => core.exports.range_mutation_release(rangeMutations.pop().mutation);
+  const rangeMutationStep = (operation, parameters) => {
+    const kept = rangeMutations.at(-1);
+    if (kept === undefined) throw new Error(`page.call ${operation}: no range mutation is kept`);
+    if (operation === "range_mutation_release") {
+      releaseRangeMutation();
+      return [1, null];
+    }
+    let status;
+    try {
+      status = core.selectionStatus(operation, kept.mutation,
+        ...(operation === "range_mutation_resume" ? [kept.token] : []), ...parameters);
+    } catch (error) {
+      releaseRangeMutation();
+      throw error;
+    }
+    // The step's input run, which the module drives, and its token.
+    if (operation === "range_mutation_next") {
+      if (status === 0) return [0, null];
+      const view = core.output("range_mutation_next");
+      kept.token = view.getBigUint64(RANGE_MUTATION_STEP_TOKEN, true);
+      return [Number(view.getBigUint64(RANGE_MUTATION_STEP_RUN, true)), null];
+    }
+    // The extracted fragment, whose reference the module takes; 0 for the
+    // other mutations.
+    if (operation === "range_mutation_result") {
+      releaseRangeMutation();
+      return [kept.extract ? Number(status) : 0, null];
+    }
+    return [Number(status), null];
+  };
+  const queueSelectEvents = () => {
+    const count = core.status("select_event_take");
+    if (count === 0) return;
+    const view = core.output("select_event_take");
+    for (let index = 0; index < count; index++) {
+      deliverTask(EVENT_KIND_FRAME_EVENT, [INPUT_FRAME_EVENT_SELECT, Number(view.getBigUint64(index * 8, true)), 0, 0, ""]);
+    }
+  };
   // Whether reactions wait for this module ($called-reactions): the
   // module drains its own; another owner's go to that owner afterwards.
   const reactionsForModule = () => page.drainTerminatedReactions() !== 0;
+  // The render surface whose frame surface runs the document's animations:
+  // the primary surface of its root.
+  // The operations that read the animations: each takes the style change
+  // since the last frame first, with the transitions that it starts
+  // (DOMRenderSurface._applyStyleChange).
+  const animationReads = new Set(["frame_animation_value", "frame_animation_pending", "frame_animation_play_state",
+    "frame_animations_report"]);
+  const animationSurface = (operation) => {
+    for (const surface of document._liveRenderSurfaces ?? []) {
+      if (!surface._shutdown && surface._root._renderSurface === surface) return surface;
+    }
+    throw new Error(`page.call ${operation}: the document has no render surface, whose frame surface runs its animations`);
+  };
+  // The options of Element.animate (a duration, or an object) as the
+  // arguments of frame_script_animation_create, with the defaults of
+  // KeyframeAnimationOptions: the duration and whether it is auto, the
+  // delay, iterations, iteration start and end delay, then the direction,
+  // fill, composite, easing, timeline, range start and range end texts
+  // (empty for the default).
+  // The timeline option that the module read of the options (the
+  // conversion animation-timeline): -1 for none, 0 for null, else the
+  // number of a timeline host resource.
+  let optionTimeline = -1;
+  // A scroll or view timeline object of the options, which the created
+  // Animation takes (Element.animate's result).
+  let optionTimelineObject = null;
+  const optionTimelineText = () => {
+    const number = optionTimeline;
+    optionTimeline = -1;
+    if (number === -1) return null;
+    if (number === 0) return "none";
+    const timeline = hostResources.value(number);
+    if (!isDocumentTimeline(timeline)) optionTimelineObject = timeline;
+    return "auto";
+  };
+  const animationOptions = (operation, value) => {
+    const timelineText = optionTimelineText();
+    const options = value !== null && typeof value === "object" ? value : { duration: value };
+    const duration = options.duration;
+    if (typeof duration === "string" && duration !== "auto") {
+      throw new TypeError(`page.call ${operation}: the duration ${JSON.stringify(duration)} is neither a number nor "auto"`);
+    }
+    const auto = duration === undefined || duration === "auto";
+    const number = (member, fallback) => options[member] === undefined ? fallback : Number(options[member]);
+    const text = (member) => core.input(options[member] === undefined ? "" : String(options[member]));
+    return [auto ? 0 : Number(duration), auto ? 1 : 0, number("delay", 0), number("iterations", 1),
+      number("iterationStart", 0), number("endDelay", 0), ...text("direction"), ...text("fill"), ...text("composite"),
+      ...text("easing"), ...(timelineText === null ? text("timeline") : core.input(timelineText)), ...text("rangeStart"),
+      ...text("rangeEnd")];
+  };
   const parameter = (operation, conversion, value) => {
     switch (CONVERSIONS[conversion]) {
-      case "node":
+      // A nullable node passes null and undefined as no node (0).
       case "nullable-node":
+        if (value === null || value === undefined) return [0n];
+        if (typeof value !== "number") throw new TypeError(`page.call ${operation}: the node ${value} is not a number`);
+        return [BigInt(value)];
+      case "node":
         if (typeof value !== "number") throw new TypeError(`page.call ${operation}: the node ${value} is not a number`);
         return [BigInt(value)];
       case "string":
@@ -489,6 +907,27 @@ export function connectPageOwner(document, deliver) {
         return [value | 0];
       case "f64":
         return [Number(value)];
+      // A nullable double: null and undefined as NaN.
+      case "nullable-f64":
+        return [value === null || value === undefined ? NaN : Number(value)];
+      case "i64":
+        return [BigInt(value)];
+      // Element.animate's keyframes, encoded (encodeKeyframesArgument).
+      case "animation-keyframes":
+        return core.byteInput(encodeKeyframesArgument(value));
+      case "animation-timeline":
+        optionTimeline = Number(value);
+        return [];
+      case "animation-options":
+        return animationOptions(operation, value);
+      // The pseudoElement option: its core code (pseudoElementCode).
+      case "animation-pseudo": {
+        const pseudo = value !== null && typeof value === "object" ? value.pseudoElement : undefined;
+        if (pseudo === null || pseudo === undefined) return [0];
+        return [pseudoElementCode(core, pseudo)];
+      }
+      case "font-catalog":
+        return [BigInt((document._sandomFontRegistry ?? defaultFontRegistry).fontCatalogHandle)];
       case "boolean":
         return [value ? 1 : 0];
       case "optional-boolean":
@@ -508,6 +947,47 @@ export function connectPageOwner(document, deliver) {
         return [value ? 1 : 0];
       case "uint32":
         return [Number(value) >>> 0];
+      case "node-filter-what-to-show":
+        return [value === undefined ? -1 : Number(value) | 0];
+      case "defined":
+        return [value === undefined ? 0 : 1];
+      // The module passes the node, or 0 for another value.
+      case "optional-node":
+        return [BigInt(value)];
+      case "optional-index":
+        return value === null || value === undefined || typeof value === "object" ? [0, 0] : [1, Number(value) | 0];
+      // The module passes whether the call passed the argument, 1 or 0.
+      case "present":
+        return [value ? 1 : 0];
+      case "optional-string":
+        return value === undefined ? [0, 0] : core.input(String(value));
+      // The host's clocks (an argument { host }): the module passes no value.
+      case "local-now":
+        return [localNow(document)];
+      case "activation-clock":
+        return [activationClock(document)];
+      // The module read the value (EFFECT_SWARM_DATE_VALUE): a time value
+      // for a Date, null for null or undefined, false for another value.
+      case "date":
+        return typeof value === "number" ? [value, 1] : value === false ? [NaN, 2] : [NaN, 0];
+      // A Range or Selection record, or an Animation's: the page's number
+      // for it.
+      case "record":
+        return [page.hostResources.record(value)];
+      // The page's animation host values (an argument { host }): the frame
+      // surface of the document's render surface, its timeline's current
+      // time, and whether the engine's rows fill its buffer.
+      case "animation-surface":
+        return [animationSurface(operation)._frameOwner];
+      case "animation-clock":
+        return [animationSurface(operation).currentTime];
+      case "animation-rows-owned":
+        return [animationSurface(operation)._frameTransitions._rowsOwned()];
+      // A timeline: the module passes the page's number of its host
+      // resource, 0 for null (frame_animation_set_timeline, which the page
+      // runs on the JavaScript DOM's Animation).
+      case "timeline":
+        return [Number(value)];
       case "sheet-list": {
         // The u32 identifiers of the sheet numbers, and their count.
         if (!Array.isArray(value)) throw new TypeError(`page.call ${operation}: the sheets ${value} are not an array`);
@@ -517,7 +997,9 @@ export function connectPageOwner(document, deliver) {
         return [core.byteInput(bytes)[0], value.length];
       }
       case "tokens": {
-        // Each value as a string followed by byte FF, and their count.
+        // Each value as a string followed by byte FF, and their count; a
+        // null or undefined dictionary member has none.
+        if (value === null || value === undefined) return [0, 0, 0];
         if (!Array.isArray(value)) throw new TypeError(`page.call ${operation}: the tokens ${value} are not an array`);
         const encoder = new TextEncoder();
         const parts = value.map((token) => encoder.encode(String(token)));
@@ -560,6 +1042,10 @@ export function connectPageOwner(document, deliver) {
     ownerLive() {
       return page.serves(owner, deliver);
     },
+    // The page's identity (page.identity).
+    pageIdentity() {
+      return page.identity;
+    },
     // Hands the pending invocation of `dispatch` to `listenerOwner`'s
     // module: answers once that module resumed the dispatch, or null at
     // once for an owner whose drone terminated. A failure of that module's
@@ -577,7 +1063,31 @@ export function connectPageOwner(document, deliver) {
     // Whether the page holds host resource `number` (a restore checks it);
     // throws for one that it does not hold.
     hostHolds(resource, number) {
+      if (OBSERVER_RESOURCES.has(resource)) {
+        if (!page.moduleObservers.has(number)) throw new Error(`page.hostHolds: no observer has the number ${number}`);
+        return true;
+      }
       return hostResources.holds(resource, number);
+    },
+    // `new ScrollTimeline(options)` (kind 0) or `new ViewTimeline(options)`
+    // (1) of a module: its source or subject node `node` (-1 without one:
+    // a scroll timeline's source is then the document's scrolling element;
+    // 0 for null) and the options' axis and inset. Answers the timeline's
+    // number.
+    timelineCreate(kind, node, options) {
+      const members = options !== null && typeof options === "object" ? options : {};
+      const element = node === -1 ? undefined : node === 0 ? null : core.wrapperFor(BigInt(node));
+      if (element !== undefined && element !== null && element.nodeType !== 1) {
+        throw new TypeError(`page.timelineCreate: the node ${node} is not an element`);
+      }
+      const timeline = kind === 1
+        ? new ViewTimeline({ subject: element ?? null, axis: members.axis, inset: members.inset })
+        : new ScrollTimeline({ source: element === undefined ? document.scrollingElement : element, axis: members.axis });
+      return hostResources.number(timeline);
+    },
+    // An observer of the module of `owner` (createModuleObserver).
+    observerCreate(owner, kind, root, options) {
+      return page.createModuleObserver(owner, kind, root, options);
     },
     // The module reports its table sizes after the releases that follow a
     // compaction: node entries, event entries in use, kept listener
@@ -597,8 +1107,16 @@ export function connectPageOwner(document, deliver) {
     // A member of a host resource or of a node (host-resources.watpart):
     // [0, value], [1, [resource, number]], [2, [resource, [number...]]] or
     // [3, null] for no such member.
-    hostMember(resource, number, memberKind, name, ...memberArguments) {
-      return hostResources.member(resource, number, memberKind, String(name), memberArguments);
+    hostMember(resource, number, memberKind, descriptors, name, ...memberArguments) {
+      // canvas.toBlob(token, type, quality) of a drone (canvas.watpart):
+      // the call answers at once, and the Blob goes to the module later,
+      // in a task of its own, with the token of the drone's callback.
+      if (resource === 0 && String(name) === "toBlob") {
+        const [token, ...rest] = memberArguments;
+        page.canvasToBlob(core.wrapperFor(BigInt(number)), token, rest);
+        return [4, null];
+      }
+      return hostResources.member(resource, number, memberKind, descriptors, String(name), memberArguments);
     },
     // A member that reads or scrolls the document's layout (a native
     // { layout } of the member table): the node's member as the JavaScript
@@ -629,7 +1147,8 @@ export function connectPageOwner(document, deliver) {
     },
     // The module dropped its handle of a host resource.
     hostRelease(resource, number) {
-      hostResources.release(resource, number);
+      if (OBSERVER_RESOURCES.has(resource)) page.releaseModuleObserver(number);
+      else hostResources.release(resource, number);
     },
     // The next reaction of this module's definitions in host context
     // `context` (hostReactionRecord); another owner's wait for that owner,
@@ -739,20 +1258,100 @@ export function connectPageOwner(document, deliver) {
       // [0, null, reactions waiting] ($called-reactions in the module).
       return [0, null, reactionsForModule()];
     },
+    // An Animation's ready (kind 0) or finished (kind 1): answers the
+    // Animation once the promise resolves, and rejects as it rejects (an
+    // AbortError of a cancel).
+    animationPromise(number, kind) {
+      const animation = hostResources.animation(number);
+      const promise = kind === 0 ? animation.ready : animation.finished;
+      return promise.then(() => hostResources.answer(animation));
+    },
     call(operation, flags, conversions, ...values) {
       if (conversions.length !== values.length) {
         throw new TypeError(`page.call ${operation}: ${conversions.length} conversions for ${values.length} values`);
       }
       const call = () => {
         const parameters = conversions.flatMap((conversion, index) => parameter(operation, conversion, values[index]));
-        const result = Number(core.status(operation, ...parameters) ?? 0);
+        if (flags & FLAG_MUTATION) return rangeMutationStep(operation, parameters);
+        if (flags & FLAG_RESULT_RECORDS) {
+          const records = core.status(operation, ...parameters);
+          try {
+            const numbers = checkpointRecords(core, records, document._coreHandle).map((record) => hostResources.number(record));
+            return [numbers.length, numbers];
+          } finally {
+            core.status("observer_checkpoint_abort", records, document._coreHandle, 0n);
+          }
+        }
+        if (animationReads.has(operation)) animationSurface(operation)._applyStyleChange();
+        // The timeline of an Animation and of the document: the JavaScript
+        // DOM's objects answer and take them (Web Animations 1, 4.4 and
+        // 6.3), as host resources.
+        if (operation === "frame_animation_timeline" || operation === "frame_animation_set_timeline") {
+          const [animation] = animationSurface(operation)._frameTransitions.objectsOfRecords([parameters[1]]);
+          if (operation === "frame_animation_timeline") return hostResources.answer(animation.timeline);
+          animation.timeline = parameters[2] === 0 ? null : hostResources.value(parameters[2]);
+          return [0, null];
+        }
+        if (operation === "frame_document_timeline") return hostResources.answer(document.timeline);
+        const status = core.status(operation, ...parameters) ?? 0;
+        // A control operation of an animation: the record's actions settle
+        // the JavaScript DOM's Animation, its promises and events, as its
+        // own operations do (Animation._applyActions); the core ran the
+        // track operations.
+        if (operation === "frame_animation_control") {
+          const frames = animationSurface(operation)._frameTransitions;
+          const [animation] = frames.objectsOfRecords([parameters[1]]);
+          animation._applyActions(status, animation._hasEntry ? () => frames.settleControl(animation, status) : null);
+          return [0, null];
+        }
+        // A mutation to step: the page keeps it, latest last, as the core
+        // nests them.
+        if (flags & FLAG_MUTATION_BEGIN) {
+          if (status === 0n) return [0, null];
+          rangeMutations.push({ mutation: status, token: 0n, extract: parameters[1] === RANGE_MUTATION_EXTRACT });
+          return [1, null];
+        }
+        if (flags & FLAG_RESULT_ANIMATION) {
+          const frames = animationSurface(operation)._frameTransitions;
+          frames.deliver(false);
+          const [animation] = frames.objectsOfRecords([BigInt(status)]);
+          if (optionTimelineObject !== null) {
+            const timeline = optionTimelineObject;
+            optionTimelineObject = null;
+            animation.timeline = timeline;
+          }
+          return [hostResources.number(animation), null];
+        }
+        if (flags & FLAG_RESULT_EFFECT) {
+          const [animation] = animationSurface(operation)._frameTransitions.objectsOfRecords([BigInt(status)]);
+          return [hostResources.number(animation.effect), null];
+        }
+        if (flags & FLAG_RESULT_ANIMATIONS) {
+          const bytes = core.outputBytes(operation);
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const records = Array.from({ length: Number(status) }, (_, index) => view.getBigUint64(index * 8, true));
+          const animations = animationSurface(operation)._frameTransitions.objectsOfRecords(records);
+          return [animations.length, animations.map((animation) => hostResources.number(animation))];
+        }
+        if (flags & (FLAG_RESULT_EFFECT_TIMING | FLAG_RESULT_COMPUTED_TIMING)) {
+          return [Number(status), readEffectTiming(core.output(operation), (flags & FLAG_RESULT_COMPUTED_TIMING) !== 0)];
+        }
+        if (flags & FLAG_RESULT_KEYFRAMES) return [Number(status), readEffectKeyframes(core.output(operation))];
+        if (flags & (FLAG_RESULT_RANGE | FLAG_RESULT_SELECTION | FLAG_RESULT_TREE_WALKER)) {
+          const resource = flags & FLAG_RESULT_RANGE ? RESOURCE_RANGE
+            : flags & FLAG_RESULT_SELECTION ? RESOURCE_SELECTION : RESOURCE_TREE_WALKER;
+          return [BigInt(status) === 0n ? 0 : page.hostResources.recordNumber(resource, BigInt(status)), null];
+        }
+        const result = Number(status);
         if (flags & FLAG_RESULT_HANDLES) {
           return [result, Array.from({ length: result },
             (_, index) => Number(core.handle("selector_result_handle", index)))];
         }
         // An operation with the standard output writes it only when its
-        // result is not 0 (DomCore.string).
-        if (result === 0) return [result, flags & (FLAG_OUTPUT_HANDLES | FLAG_OUTPUT_IDENTIFIERS) ? [] : null];
+        // result is not 0 (DomCore.string), and a negative count of handles
+        // (nodes-or-null's null) writes none.
+        if (result < 0 && (flags & FLAG_OUTPUT_HANDLES)) return [result, []];
+        if (result === 0) return [result, flags & (FLAG_OUTPUT_HANDLES | FLAG_OUTPUT_IDENTIFIERS | FLAG_OUTPUT_NUMBERS) ? [] : null];
         // The output's u64 handles: their count is its length over 8 (the
         // result counts them, or is 1 for a list, nodes-or-null).
         if (flags & FLAG_OUTPUT_HANDLES) {
@@ -765,6 +1364,11 @@ export function connectPageOwner(document, deliver) {
           const bytes = core.outputBytes(operation);
           const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
           return [result, Array.from({ length: bytes.byteLength / 4 }, (_, index) => view.getUint32(index * 4, true))];
+        }
+        if (flags & FLAG_OUTPUT_NUMBERS) {
+          const bytes = core.outputBytes(operation);
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          return [result, Array.from({ length: bytes.byteLength / 8 }, (_, index) => view.getFloat64(index * 8, true))];
         }
         return [result, flags & FLAG_OUTPUT ? core.outputString(operation) : null];
       };
@@ -780,6 +1384,11 @@ export function connectPageOwner(document, deliver) {
         const answer = call();
         document._deliverCoreTreeRecords();
         queueRemovalBlur();
+        queueSelectEvents();
+        // A change of the document's Selection (selection_change_take):
+        // the document queues one selectionchange event for the changes
+        // before it runs.
+        document.getSelection()._takeChange();
         // [result, output, reactions waiting].
         return [...answer, reactionsForModule()];
       }, core);

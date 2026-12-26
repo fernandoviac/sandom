@@ -210,16 +210,63 @@ export function documentLogEntries(core, bytes) {
   return entries;
 }
 
+/**
+ * The input records of log `entries` (documentLogEntries), each with its
+ * time on the document's clock: `{ index, time, record }`, `index` the
+ * entry's index in the log. A record with a time of its own, such as a
+ * pointer event's, keeps it; another, such as a key or text, takes the time
+ * of the frame after it in the log, the first that shows it, or without
+ * one the time of the frame or the load before it. A time is never earlier
+ * than the input before it.
+ */
+export function documentLogInputs(entries) {
+  // The time of the next frame after each entry, from the end.
+  const nextFrame = new Array(entries.length);
+  let next = null;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    nextFrame[index] = next;
+    if (entries[index].kind === "frame") next = entries[index].time;
+  }
+  const inputs = [];
+  let before = null;
+  let last = -Infinity;
+  for (const [index, entry] of entries.entries()) {
+    if (entry.kind === "load") before = entry.clock;
+    else if (entry.kind === "frame") before = entry.time;
+    if (entry.kind !== "interact") continue;
+    const own = Number.isFinite(entry.time) ? entry.time : nextFrame[index] ?? before;
+    if (!Number.isFinite(own)) {
+      throw new RangeError(`documentLogInputs: input entry ${index} has no time and no load or frame around it; give the entries of a whole log.`);
+    }
+    last = Math.max(own, last);
+    inputs.push(Object.freeze({ index, time: last, record: entry.record }));
+  }
+  return inputs;
+}
+
 // The history of `document`: the entries of its log after the load but its
 // frame entries, each
 // with its index in the log and, for a mutate entry, `nodes`, the live
 // nodes its node operands name (null for a node that is gone), in operand
 // order.
 export function documentHistory(document) {
+  return historyOfEntries(document, documentLogEntries(document._domCore, documentLogBytes(document)), 0);
+}
+
+// The changes and the input of `document` that no frame has shown yet: the
+// entries of documentHistory() after the last frame entry of its log (or
+// after its load), such as the DOM changes that wait while a time control
+// holds the frames.
+export function documentUnpresentedHistory(document) {
+  const entries = documentLogEntries(document._domCore, documentLogBytes(document));
+  return historyOfEntries(document, entries, entries.findLastIndex((entry) => entry.kind === "frame" || entry.kind === "load") + 1);
+}
+
+// The history entries of log `entries` from index `start`.
+function historyOfEntries(document, entries, start) {
   const core = document._domCore;
-  const entries = documentLogEntries(core, documentLogBytes(document));
   return entries.flatMap((entry, index) => {
-    if (entry.kind === "load" || entry.kind === "frame") return [];
+    if (index < start || entry.kind === "load" || entry.kind === "frame") return [];
     if (entry.kind === "interact") return [Object.freeze({ ...entry, index, nodes: Object.freeze([]) })];
     const opcode = domBatchLayout.opcodes[entry.operation];
     const nodes = opcode.operands.flatMap((kind, operand) => {
@@ -430,39 +477,57 @@ const pointerFields = (options = {}) => {
 export function createLoggedInput(backend, document) {
   const run = (root, record, options) =>
     withDocumentScope(document, "input", () => dispatchInteraction(backend, root, logInteraction(document, record), options));
-  return {
+  const logged = {
     resolveCursor: (...args) => backend.resolveCursor(...args),
     setContextMenu: (...args) => backend.setContextMenu(...args),
     setEyeDropper: (...args) => backend.setEyeDropper(...args),
     setPreferences: (...args) => backend.setPreferences(...args),
-    pointerDown: (root, x, y, options) => run(root, { kind: "pointer-down", x, y, ...pointerFields(options) }),
-    pointerMove: (root, x, y, options) => run(root, { kind: "pointer-move", x, y, ...pointerFields({ button: -1, ...options }) }),
-    pointerUp: (root, x, y, options) => run(root, { kind: "pointer-up", x, y, ...pointerFields(options) }),
-    pointerCancel: (root, pointerId = 1) => run(root, { kind: "pointer-cancel", pointerId }),
-    pointerLeave: (root, pointerId = 1) => run(root, { kind: "pointer-leave", pointerId }),
-    wheel: (root, x, y, deltaX, deltaY, deltaMode = 0, options) =>
-      run(root, { kind: "wheel", x, y, deltaX, deltaY, deltaMode, ...modifierFields(options) }),
-    keydown: (root, key, { code = "", location = 0, repeat = false, ...options } = {}) =>
-      run(root, { kind: "key-down", key, code, location, repeat, ...modifierFields(options) }),
-    keyup: (root, key, { code = "", location = 0, repeat = false, ...options } = {}) =>
-      run(root, { kind: "key-up", key, code, location, repeat, ...modifierFields(options) }),
-    compositionStart: (root, text = "", options) => run(root, { kind: "composition-start", text, ...modifierFields(options) }),
-    compositionUpdate: (root, text, options) => run(root, { kind: "composition-update", text, ...modifierFields(options) }),
-    compositionEnd: (root, text, { cancelled = false, ...options } = {}) =>
-      run(root, { kind: "composition-end", text, cancelled, ...modifierFields(options) }),
-    insertText: (root, text, { inputType = "insertText" } = {}) => run(root, { kind: "text-input", text, inputType }),
-    copy: (root) => run(root, { kind: "clipboard", action: "copy" }),
-    cut: (root) => run(root, { kind: "clipboard", action: "cut" }),
-    paste: (root, text) => run(root, { kind: "clipboard", action: "paste", text }),
-    systemFocus: (root, focused) => run(root, { kind: "system-focus", focused: focused === true }),
     // Records that the binding builds itself (a wheel at a scroll
     // boundary), each logged and run with the caller's options.
-    dispatchInputRecords: (root, records, options) => {
-      const results = [];
-      for (const { ctrlKey, ...record } of records) {
-        results.push(run(root, { ...record, ...(ctrlKey === undefined ? {} : { controlKey: ctrlKey }) }, options));
-      }
-      return results;
-    },
+    dispatchInputRecords: (root, records, options) => inputRecordsOf("dispatchInputRecords", [records]).map((record) => run(root, record, options)),
   };
+  for (const method of Object.keys(INPUT_RECORDS)) {
+    logged[method] = (root, ...args) => run(root, INPUT_RECORDS[method](...args));
+  }
+  return logged;
+}
+
+// The input record of each input method of a backend, from the method's
+// arguments after the root.
+const INPUT_RECORDS = Object.freeze({
+  pointerDown: (x, y, options) => ({ kind: "pointer-down", x, y, ...pointerFields(options) }),
+  pointerMove: (x, y, options) => ({ kind: "pointer-move", x, y, ...pointerFields({ button: -1, ...options }) }),
+  pointerUp: (x, y, options) => ({ kind: "pointer-up", x, y, ...pointerFields(options) }),
+  pointerCancel: (pointerId = 1) => ({ kind: "pointer-cancel", pointerId }),
+  pointerLeave: (pointerId = 1) => ({ kind: "pointer-leave", pointerId }),
+  wheel: (x, y, deltaX, deltaY, deltaMode = 0, options) => ({ kind: "wheel", x, y, deltaX, deltaY, deltaMode, ...modifierFields(options) }),
+  keydown: (key, { code = "", location = 0, repeat = false, ...options } = {}) =>
+    ({ kind: "key-down", key, code, location, repeat, ...modifierFields(options) }),
+  keyup: (key, { code = "", location = 0, repeat = false, ...options } = {}) =>
+    ({ kind: "key-up", key, code, location, repeat, ...modifierFields(options) }),
+  compositionStart: (text = "", options) => ({ kind: "composition-start", text, ...modifierFields(options) }),
+  compositionUpdate: (text, options) => ({ kind: "composition-update", text, ...modifierFields(options) }),
+  compositionEnd: (text, { cancelled = false, ...options } = {}) => ({ kind: "composition-end", text, cancelled, ...modifierFields(options) }),
+  insertText: (text, { inputType = "insertText" } = {}) => ({ kind: "text-input", text, inputType }),
+  copy: () => ({ kind: "clipboard", action: "copy" }),
+  cut: () => ({ kind: "clipboard", action: "cut" }),
+  paste: (text) => ({ kind: "clipboard", action: "paste", text }),
+  systemFocus: (focused) => ({ kind: "system-focus", focused: focused === true }),
+});
+
+/**
+ * The input records of a call of input method `method` of a backend with
+ * `args`, its arguments after the root, as createLoggedInput logs them:
+ * one record, or for dispatchInputRecords each of its records. A method
+ * that is not input, such as resolveCursor or setPreferences, throws.
+ */
+export function inputRecordsOf(method, args) {
+  if (method === "dispatchInputRecords") {
+    return args[0].map(({ ctrlKey, ...record }) => ({ ...record, ...(ctrlKey === undefined ? {} : { controlKey: ctrlKey }) }));
+  }
+  const make = INPUT_RECORDS[method];
+  if (make === undefined) {
+    throw new RangeError(`inputRecordsOf: ${JSON.stringify(method)} is not an input method; the input methods are ${[...Object.keys(INPUT_RECORDS), "dispatchInputRecords"].join(", ")}.`);
+  }
+  return [make(...args)];
 }

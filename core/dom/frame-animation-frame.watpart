@@ -25,6 +25,15 @@
   ;;    events. The frame that presents a scroll paints the timelines'
   ;;    progress at that scroll, as the update of the rendering runs the
   ;;    scroll steps, then the animations, then the paint (HTML 8.1.7.3).
+  ;; 3b. frame_animations_capture, after the emission laid the rows out and
+  ;;    resolved their animated transforms, and before
+  ;;    document_frame_present: the samples of the tracks go to the
+  ;;    surface's computed samples owner (frame_animation_bind_samples),
+  ;;    which the presented geometry and the host's computed style reads
+  ;;    take (computed_view_capture). A frame that sampled a transform
+  ;;    (transform, translate, rotate or scale) presents a geometry that the
+  ;;    host builds anew: a geometry derived from the last presented one
+  ;;    keeps that one's transforms.
   ;; 4. frame_animations_end, after document_frame_present: the surface
   ;;    keeps the laid-out values and boxes for the next style change, the
   ;;    scroll-driven animations take the progress of their timelines in
@@ -144,6 +153,36 @@
     (call $frameOperationEnd (local.get $state))
     (local.get $result))
 
+  ;; Step 3b at time $time: the samples of every held track, from the rows
+  ;; of the frame's publication (@88), into the surface's computed samples
+  ;; owner (@4), when it has one. Returns 2 when a captured track animates
+  ;; a transform, else 1; 0 with the error set.
+  (func (export "frame_animations_capture") (param $handle i64) (param $time f64) (result i32)
+    (local $state i32) (local $owner i32) (local $table i32) (local $published i32) (local $slot i32)
+    (local $property i32) (local $transformed i32)
+    (local.set $state (call $frameOperationBegin (local.get $handle)))
+    (if (i32.eqz (local.get $state)) (then (call $frameOperationEnd (local.get $state)) (return (i32.const 0))))
+    (call $frameOperationEnd (local.get $state))
+    (local.set $owner (i32.load offset=4 (local.get $state)))
+    (local.set $published (i32.load offset=88 (local.get $state)))
+    (if (i32.or (i32.eqz (local.get $owner)) (i32.eqz (local.get $published))) (then (return (i32.const 1))))
+    (if (i32.eqz (call $readbackSamplesRequire (local.get $owner))) (then (return (i32.const 0))))
+    (local.set $table (call $continuationRequire (i64.load offset=8 (local.get $state)) (i32.const 87)))
+    (if (i32.eqz (local.get $table)) (then (return (i32.const 0))))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $slot) (i32.load offset=40 (local.get $table))))
+      (if (call $animationTrackHeld (local.get $table) (local.get $slot))
+        (then
+          (local.set $property (i32.load16_u offset=2 (call $renderer_engine_animationTrackRecord (local.get $slot))))
+          (if (i32.or (i32.or (i32.eq (local.get $property) (i32.const 15)) (i32.eq (local.get $property) (i32.const 26)))
+                (i32.or (i32.eq (local.get $property) (i32.const 32)) (i32.eq (local.get $property) (i32.const 33))))
+            (then (local.set $transformed (i32.const 1))))
+          (call $readbackTrackCapture (local.get $owner) (local.get $table) (local.get $slot) (local.get $published)
+            (i32.const 0) (local.get $time))))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $slots)))
+    (i32.add (i32.const 1) (local.get $transformed)))
+
   ;; Step 4 at time $time with publication $publication and its presented
   ;; geometry $geometry of root $root. Returns 1 when the timeline of a
   ;; scroll-driven animation moved in the presented layout, whose new time
@@ -213,12 +252,13 @@
   ;; animationName of a CSS animation event (CSS Animations 1, 4.1). The
   ;; names follow the rows. A note for a host object or a diagnostic
   ;; (FRAME_NOTE_HOST_ACTIONS, _UNANIMATED, _TRANSITION_LEFT,
-  ;; FRAME_NOTE_ANIMATION_LEFT, _UNANIMATED) is no event; the surface keeps
+  ;; FRAME_NOTE_ANIMATION_LEFT, _UNANIMATED, _REMOVE, whose remove event its
+  ;; host object sends: frame_animations_note_actions) is no event; the surface keeps
   ;; no note. Returns the count of the rows, -1 with the error set for the
   ;; event of a track that is neither a transition nor a CSS animation of
   ;; the surface (a native frame runs no other), or for an event without
   ;; its name.
-  (global $FRAME_EVENT_SIZE i32 (i32.const 32))
+  (global $FRAME_EVENT_SIZE i32 (i32.const 32)) (; host ;)
   (func (export "frame_animations_events") (param $handle i64) (result i32)
     (local $state i32) (local $count i32) (local $index i32) (local $note i32) (local $code i32) (local $out i32)
     (local $events i32) (local $row i32) (local $names i32) (local $name i32) (local $at i32)
@@ -311,7 +351,8 @@
             (i32.eq (local.get $type) (global.get $FRAME_NOTE_HOST_ACTIONS)))
           (i32.or (i32.or (i32.eq (local.get $type) (global.get $FRAME_NOTE_TRANSITION_LEFT))
               (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_LEFT)))
-            (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_UNANIMATED))))
+            (i32.or (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_UNANIMATED))
+              (i32.eq (local.get $type) (global.get $FRAME_NOTE_ANIMATION_REMOVE)))))
       (then (return (i32.const 0))))
     (i32.const -1))
 

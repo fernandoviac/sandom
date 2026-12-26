@@ -1,0 +1,209 @@
+  ;; Cascade inspection: the declarations of the cascade most recently
+  ;; collected and finished, and which of them won, for a debugging reader.
+  ;; The readers only read the candidates and results that cascade_begin,
+  ;; cascade_element_collect and cascade_finish left; the cascade itself is
+  ;; unchanged. A reader selects a candidate with cascade_inspect_select
+  ;; and then reads its fields.
+  ;;
+  ;; A candidate from a style rule names its rule through its plan: the
+  ;; plan of the element's scope entries ($scopePlanForEntries), whose item
+  ;; with the candidate's source order, origin and specificity offered it. The item gives the selector text and the scope entry, and
+  ;; the entry the style sheet.
+
+  (global $cascadeInspected (mut i32) (i32.const 0))
+
+  (global $CASCADE_INSPECT_IMPORTANT i32 (i32.const 0)) (; host ;)
+  (global $CASCADE_INSPECT_ORIGIN i32 (i32.const 1)) (; host ;)
+  (global $CASCADE_INSPECT_SPECIFICITY_A i32 (i32.const 2)) (; host ;)
+  (global $CASCADE_INSPECT_SPECIFICITY_B i32 (i32.const 3)) (; host ;)
+  (global $CASCADE_INSPECT_SPECIFICITY_C i32 (i32.const 4)) (; host ;)
+  (global $CASCADE_INSPECT_CONTEXT i32 (i32.const 5))
+  (global $CASCADE_INSPECT_WON i32 (i32.const 6)) (; host ;)
+  (global $CASCADE_INSPECT_RANK i32 (i32.const 7)) (; host ;)
+
+  ;; The number of candidates of the current cascade.
+  (func (export "cascade_inspect_count") (result i32)
+    (call $beginOperation)
+    (global.get $cascadeCandidateCount))
+
+  ;; Selects candidate $index, in the order of their offers. 0 with error
+  ;; kind 8 for an index outside the candidates.
+  (func (export "cascade_inspect_select") (param $index i32) (result i32)
+    (local $candidate i32)
+    (local $remaining i32)
+    (call $beginOperation)
+    (global.set $cascadeInspected (i32.const 0))
+    (if (i32.ge_u (local.get $index) (global.get $cascadeCandidateCount))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x03600bd0) (i32.const 37)
+          (local.get $index) (global.get $cascadeCandidateCount))
+        (return (i32.const 0))))
+    (local.set $candidate (global.get $cascadeCandidateHead))
+    (local.set $remaining (local.get $index))
+    (block $found (loop $walk
+      (br_if $found (i32.eqz (local.get $remaining)))
+      (local.set $candidate (i32.load (local.get $candidate)))
+      (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+      (br $walk)))
+    (global.set $cascadeInspected (local.get $candidate))
+    (i32.const 1))
+
+  (func $cascadeInspectRequire (result i32)
+    (if (i32.eqz (global.get $cascadeInspected))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x03600bd0) (i32.const 37)
+          (i32.const -1) (global.get $cascadeCandidateCount))
+        (return (i32.const 0))))
+    (global.get $cascadeInspected))
+
+  ;; The selected candidate's property ($which 0), its value ($which 1) or
+  ;; the shorthand it comes from ($which 2) as the standard output. A
+  ;; longhand of a shorthand whose value substitutes var() holds the
+  ;; shorthand's pending-substitution value ($shorthandPendingValue): byte 2,
+  ;; the shorthand name's length, the name, a separator, the declared
+  ;; tokens. Its value is the declared tokens, and its shorthand the name;
+  ;; another candidate's shorthand is empty.
+  (func (export "cascade_inspect_text") (param $which i32) (result i32)
+    (local $candidate i32)
+    (local $pointer i32)
+    (local $length i32)
+    (local $nameLength i32)
+    (call $beginOperation)
+    (local.set $candidate (call $cascadeInspectRequire))
+    (if (i32.eqz (local.get $candidate)) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $which))
+      (then
+        (call $setStringOutput (i32.load offset=4 (local.get $candidate)) (i32.load offset=8 (local.get $candidate)))
+        (return (i32.const 1))))
+    (local.set $pointer (i32.load offset=12 (local.get $candidate)))
+    (local.set $length (i32.load offset=16 (local.get $candidate)))
+    (if (call $shorthandPendingValue (local.get $pointer) (local.get $length))
+      (then
+        (local.set $nameLength (i32.load8_u offset=1 (local.get $pointer)))
+        (if (i32.eq (local.get $which) (i32.const 2))
+          (then
+            (call $setStringOutput (i32.add (local.get $pointer) (i32.const 2)) (local.get $nameLength))
+            (return (i32.const 1))))
+        (call $setStringOutput
+          (i32.add (local.get $pointer) (i32.add (local.get $nameLength) (i32.const 3)))
+          (i32.sub (local.get $length) (i32.add (local.get $nameLength) (i32.const 3))))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $which) (i32.const 2))
+      (then
+        (call $setStringOutput (local.get $pointer) (i32.const 0))
+        (return (i32.const 1))))
+    (call $setStringOutput (local.get $pointer) (local.get $length))
+    (i32.const 1))
+
+  ;; A field of the selected candidate: important, origin, the three
+  ;; components of its specificity, its encapsulation context, whether it
+  ;; won (1) its property, and its rank: the number of candidates of lower
+  ;; precedence ($cascadeCompare, a tie going to the later offer), whatever
+  ;; their property, so that a reader orders declarations as the cascade
+  ;; does.
+  (func (export "cascade_inspect_field") (param $field i32) (result i32)
+    (local $candidate i32)
+    (local $index i32)
+    (local $other i32)
+    (local $order i32)
+    (local $before i32)
+    (call $beginOperation)
+    (local.set $candidate (call $cascadeInspectRequire))
+    (if (i32.eqz (local.get $candidate)) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $field) (global.get $CASCADE_INSPECT_IMPORTANT)) (then (return (i32.load offset=20 (local.get $candidate)))))
+    (if (i32.eq (local.get $field) (global.get $CASCADE_INSPECT_ORIGIN)) (then (return (i32.load offset=24 (local.get $candidate)))))
+    (if (i32.eq (local.get $field) (global.get $CASCADE_INSPECT_SPECIFICITY_A)) (then (return (i32.load offset=28 (local.get $candidate)))))
+    (if (i32.eq (local.get $field) (global.get $CASCADE_INSPECT_SPECIFICITY_B)) (then (return (i32.load offset=32 (local.get $candidate)))))
+    (if (i32.eq (local.get $field) (global.get $CASCADE_INSPECT_SPECIFICITY_C)) (then (return (i32.load offset=36 (local.get $candidate)))))
+    (if (i32.eq (local.get $field) (global.get $CASCADE_INSPECT_CONTEXT)) (then (return (i32.load offset=56 (local.get $candidate)))))
+    (if (i32.eq (local.get $field) (global.get $CASCADE_INSPECT_RANK))
+      (then
+        (local.set $before (i32.const 1))
+        (local.set $other (global.get $cascadeCandidateHead))
+        (block $ranked (loop $others
+          (br_if $ranked (i32.eqz (local.get $other)))
+          (if (i32.eq (local.get $other) (local.get $candidate))
+            (then (local.set $before (i32.const 0)))
+            (else
+              (local.set $order (call $cascadeCompare (local.get $other) (local.get $candidate)))
+              (if (i32.or (i32.lt_s (local.get $order) (i32.const 0))
+                    (i32.and (i32.eqz (local.get $order)) (local.get $before)))
+                (then (local.set $index (i32.add (local.get $index) (i32.const 1)))))))
+          (local.set $other (i32.load (local.get $other)))
+          (br $others)))
+        (return (local.get $index))))
+    (block $done (loop $results
+      (br_if $done (i32.ge_u (local.get $index) (global.get $cascadeResultCount)))
+      (if (i32.eq (i32.load (i32.add (global.get $cascadeResultPointer) (i32.shl (local.get $index) (i32.const 2)))) (local.get $candidate))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $results)))
+    (i32.const 0))
+
+  ;; The plan of the scope entries that the last collection read: the plan
+  ;; the items of cascade_inspect_item name. 0 with an error when the
+  ;; entries have no plan.
+  (func (export "cascade_inspect_plan") (result i32)
+    (local $cache i32)
+    (call $beginOperation)
+    (local.set $cache (call $scopePlanForEntries))
+    (if (i32.eqz (local.get $cache)) (then (return (i32.const 0))))
+    (i32.load offset=12 (local.get $cache)))
+
+  ;; The item of plan $plan that offered the selected candidate, plus 1: the
+  ;; first item, in the plan's order, of the candidate's origin and
+  ;; specificity with a declaration of the candidate's source order. 0 for a candidate of no
+  ;; rule: an inline declaration, a presentational hint or a property the
+  ;; engine sets.
+  (func (export "cascade_inspect_item") (param $plan i32) (result i32)
+    (local $candidate i32)
+    (local $record i32)
+    (local $item i32)
+    (local $index i32)
+    (local $count i32)
+    (local $declaration i32)
+    (local $remaining i32)
+    (local $order f64)
+    (call $beginOperation)
+    (local.set $candidate (call $cascadeInspectRequire))
+    (if (i32.eqz (local.get $candidate)) (then (return (i32.const 0))))
+    (local.set $record (call $cascadePlanRequire (local.get $plan)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (local.set $order (f64.load offset=48 (local.get $candidate)))
+    (local.set $count (call $cascadePlanVirtualCount (local.get $record)))
+    (block $done (loop $items
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $item (call $cascadePlanVirtualItem (local.get $record) (local.get $index)))
+      (block $next
+        (br_if $next (i32.ne (i32.load offset=28 (local.get $item)) (i32.load offset=24 (local.get $candidate))))
+        (br_if $next (i32.ne (i32.load offset=32 (local.get $item)) (i32.load offset=28 (local.get $candidate))))
+        (br_if $next (i32.ne (i32.load offset=36 (local.get $item)) (i32.load offset=32 (local.get $candidate))))
+        (br_if $next (i32.ne (i32.load offset=40 (local.get $item)) (i32.load offset=36 (local.get $candidate))))
+        (local.set $declaration
+          (i32.add (i32.load offset=24 (global.get $cascadeVirtualRecord))
+            (i32.mul (i32.load offset=44 (local.get $item)) (global.get $cascadePlanDeclarationSize))))
+        (local.set $remaining (i32.load offset=48 (local.get $item)))
+        (block $declared (loop $declarations
+          (br_if $declared (i32.eqz (local.get $remaining)))
+          (if (f64.eq (f64.add (f64.load offset=24 (local.get $declaration)) (global.get $cascadePartOrder)) (local.get $order))
+            (then
+              (call $cascadePlanLeavePart)
+              (return (i32.add (local.get $index) (i32.const 1)))))
+          (local.set $declaration (i32.add (local.get $declaration) (global.get $cascadePlanDeclarationSize)))
+          (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+          (br $declarations))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $items)))
+    (call $cascadePlanLeavePart)
+    (i32.const 0))
+
+  ;; The style sheet of scope entry $entry of the last collection: the
+  ;; sheet handle that cascade_plan_add_sheet took for it.
+  (func (export "cascade_inspect_entry_sheet") (param $entry i32) (result i32)
+    (call $beginOperation)
+    (if (i32.ge_u (local.get $entry) (global.get $scopeEntryCount))
+      (then
+        (call $setError (i32.const 8) (i32.const 0x03600bd0) (i32.const 37)
+          (local.get $entry) (global.get $scopeEntryCount))
+        (return (i32.const 0))))
+    (i32.load (call $scopeEntryAt (local.get $entry))))

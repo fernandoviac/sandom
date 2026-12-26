@@ -23,7 +23,7 @@
   ;; table-row, 15 table-cell, 16 inline-table, 17 table-caption, 18
   ;; table-column, 19 table-column-group. Box-only codes: 20 a replaced
   ;; raster image, 21 an svg root, 22 an svg shape (rect, circle, ellipse,
-  ;; line, g, path, polygon, polyline), 23 svg text. Math codes: 24 inline
+  ;; line, g, path, polygon, polyline, image), 23 svg text. Math codes: 24 inline
   ;; math, 25 block math (the display keywords math, inline math and block
   ;; math, at 20 to 22 in the display field's list, map here).
   (global $sceneItems (mut i32) (i32.const 0))
@@ -40,8 +40,9 @@
   ;; The SVG tag of an element in the SVG namespace: 0 svg, 1 rect, 2
   ;; circle, 3 ellipse, 4 line, 5 g, 6 path, 7 polygon, 8 polyline, 9 text,
   ;; 10 style, 11 defs, 12 linearGradient, 13 radialGradient, 14 stop,
-  ;; 15 use, 16 symbol, 17 pattern, 18 mask, 19 foreignObject; -2 for
-  ;; another SVG element; -1 outside the namespace.
+  ;; 15 use, 16 symbol, 17 pattern, 18 mask, 19 foreignObject, 20
+  ;; clipPath, 21 image, 22 tspan; -2 for another SVG element; -1 outside
+  ;; the namespace.
   (func $sceneSvgTag (param $node i32) (result i32)
     (local $cursor i32)
     (local $index i32)
@@ -61,20 +62,65 @@
         (local.set $index (i32.add (local.get $index) (i32.const 1)))
         (br $names)))
     (i32.const -2))
-  (data (i32.const 0x03604100) "\03svg\04rect\06circle\07ellipse\04line\01g\04path\07polygon\08polyline\04text\05style\04defs\0elinearGradient\0eradialGradient\04stop\03use\06symbol\07pattern\04mask\0dforeignObject\00")
+  (data (i32.const 0x03604100) "\03svg\04rect\06circle\07ellipse\04line\01g\04path\07polygon\08polyline\04text\05style\04defs\0elinearGradient\0eradialGradient\04stop\03use\06symbol\07pattern\04mask\0dforeignObject\08clipPath\05image\05tspan\00")
+  ;; The SVG elements that are never rendered and never fail the scene
+  ;; build: script and the descriptive elements (SVG 2 5.4, 5.9), and the
+  ;; animation elements (SVG Animations 2, SVG 1.1 animateColor), which
+  ;; Sandom does not run: the document renders its base values.
+  (data (i32.const 0x03604200) "script title desc metadata animate set animateMotion animateTransform animateColor mpath discard")
   (data (i32.const 0x03604000) "serializeToScene: unsupported SVG tag \22")
-  (data (i32.const 0x03604030) "\22; supported SVG tags: svg, g, rect, circle, ellipse, line, path, polygon, polyline, text, style, defs, linearGradient, radialGradient, stop, use, symbol, pattern, mask, foreignObject")
+  (data (i32.const 0x03604030) "\22; supported SVG tags: svg, g, rect, circle, ellipse, line, path, polygon, polyline, text, style, defs, linearGradient, radialGradient, stop, use, symbol, pattern, mask, foreignObject, clipPath, image, tspan")
 
-  ;; Fails the scene build with the rejected tag name and the supported set.
+  ;; Fails the scene build with the rejected tag name and the supported set:
+  ;; the 39 bytes at 0x03604000, the name, and the 207 bytes of the list
+  ;; at 0x03604030 (246 bytes besides the name), which name each tag of
+  ;; the table at 0x03604100. A tag added there changes both lengths.
   (func $sceneUnsupportedSvgTag (param $node i32)
     (local $length i32)
     (local $output i32)
     (local.set $length (i32.load offset=56 (local.get $node)))
-    (local.set $output (call $allocateTransient (i32.add (local.get $length) (i32.const 222))))
+    (local.set $output (call $allocateTransient (i32.add (local.get $length) (i32.const 246))))
     (memory.copy (local.get $output) (i32.const 0x03604000) (i32.const 39))
     (memory.copy (i32.add (local.get $output) (i32.const 39)) (i32.load offset=52 (local.get $node)) (local.get $length))
-    (memory.copy (i32.add (local.get $output) (i32.add (local.get $length) (i32.const 39))) (i32.const 0x03604030) (i32.const 183))
-    (call $setError (i32.const 18) (local.get $output) (i32.add (local.get $length) (i32.const 222)) (i32.const 0) (i32.const 0)))
+    (memory.copy (i32.add (local.get $output) (i32.add (local.get $length) (i32.const 39))) (i32.const 0x03604030) (i32.const 207))
+    (call $setError (i32.const 18) (local.get $output) (i32.add (local.get $length) (i32.const 246)) (i32.const 0) (i32.const 0)))
+
+  ;; Whether SVG text $node has an element child: such text is a group of
+  ;; its text content (scene display 22, scene-build.watpart
+  ;; $sceneSvgTextContent); text of character data alone is one text box
+  ;; (scene display 23).
+  (func $sceneSvgTextHasElements (param $node i32) (result i32)
+    (local $childIndex i32)
+    (local.set $childIndex (i32.load offset=20 (local.get $node)))
+    (block $done (loop $children
+      (br_if $done (i32.eqz (local.get $childIndex)))
+      (if (i32.eq (i32.load (call $scopeNode (local.get $childIndex))) (i32.const 1)) (then (return (i32.const 1))))
+      (local.set $childIndex (i32.load offset=32 (call $scopeNode (local.get $childIndex))))
+      (br $children)))
+    (i32.const 0))
+
+  ;; Whether SVG text $node shifts its baseline: a computed baseline-shift
+  ;; other than 0. Such text is a group of its text content too, whose
+  ;; layout moves the baselines ($svgTextLayout).
+  (data (i32.const 0x036b0850) "0px")
+  (func $sceneSvgTextShifted (param $node i32) (result i32)
+    (local $store i32) (local $slot i32) (local $text i32) (local $length i32)
+    (local.set $store (call $sceneStore (local.get $node)))
+    (local.set $slot (call $sceneStoreScalar (local.get $store) (i32.const 0x036bc100) (i32.const 13)))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return (i32.const 0))))
+    (local.set $text (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+    (local.set $length (i32.load offset=56 (local.get $slot)))
+    (i32.eqz (i32.or (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x036b0850) (i32.const 1))
+      (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x036b0850) (i32.const 3)))))
+
+  ;; Whether $node is an SVG text content element that holds tspans: a
+  ;; text or a tspan.
+  (func $sceneSvgTextContentElement (param $node i32) (result i32)
+    (local $tag i32)
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (local.set $tag (call $sceneSvgTag (local.get $node)))
+    (i32.or (i32.eq (local.get $tag) (i32.const 9)) (i32.eq (local.get $tag) (i32.const 22))))
 
   ;; Whether a scene display code is an svg root or shape: a container whose
   ;; character data is not rendered and whose members never wrap in runs.
@@ -373,9 +419,11 @@
   ;; stops (SVG 2 5.6, 13.2): the scene host resolves a url() paint to its
   ;; server; another SVG tag is an error. A pattern renders only as the
   ;; template instance that a shape's paint makes of it
-  ;; ($sceneSvgPatternTemplates), and a mask only as the one that an SVG
-  ;; element's mask makes of it ($sceneSvgMaskTemplate), whatever its own
-  ;; display (SVG 2 14.3, CSS Masking 1 §7).
+  ;; ($sceneSvgPatternTemplates), a mask only as the one that an SVG
+  ;; element's mask makes of it ($sceneSvgMaskTemplate), and a clipPath
+  ;; only as the one that an SVG element's clip-path makes of it
+  ;; ($sceneSvgClipTemplate), whatever its own display (SVG 2 14.3, CSS
+  ;; Masking 1 §6.1, §7).
   ;; An element outside the SVG namespace whose parent is an SVG element
   ;; other than foreignObject is never rendered (SVG 2 5.10, "Unknown
   ;; elements"), for example the parsererror element of an SVG document
@@ -386,7 +434,21 @@
   ;; Inside a math box every display takes its block equivalent (Blink's
   ;; EquivalentBlockDisplay): inline math is block math, inline-table is
   ;; table, and inline-level and table-internal displays are block.
-  (data (i32.const 0x036b9f20) "script title desc metadata")
+  ;; Whether SVG element $node is a filter or lies inside one: a filter
+  ;; primitive, or a node of a primitive (feMergeNode, feFuncR).
+  (func $sceneInSvgFilter (param $node i32) (result i32)
+    (local $index i32)
+    (loop $up
+      (if (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+            (i32.const 0x036ffea0) (i32.const 6))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.load offset=16 (local.get $node)))
+      (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
+      (local.set $node (call $scopeNode (local.get $index)))
+      (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+      (if (i32.lt_s (call $sceneSvgTag (local.get $node)) (i32.const -1)) (then (br $up)))
+      (if (i32.eq (call $sceneSvgTag (local.get $node)) (i32.const -1)) (then (return (i32.const 0)))))
+    (i32.const 0))
   (func $sceneBoxDisplay (param $index i32) (param $node i32) (result i32)
     (local $display i32)
     (local $tag i32)
@@ -398,16 +460,25 @@
       (then
         (if (i32.eq (local.get $tag) (i32.const -2))
           (then
-            ;; script and the descriptive elements (title, desc, metadata)
-            ;; are never rendered (SVG 2, 5.4 and 5.9): they generate no box.
-            (if (call $serializeNameInList (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
-                  (i32.const 0x036b9f20) (i32.const 26))
+            ;; script, the descriptive elements (title, desc, metadata) and
+            ;; the animation elements (animate, set, animateMotion,
+            ;; animateTransform, animateColor, mpath, discard) are never
+            ;; rendered (SVG 2, 5.4 and 5.9; SVG Animations 2): they generate
+            ;; no box. Without SMIL animation the base values render.
+            ;; Neither does a filter nor its primitives (Filter Effects 1,
+            ;; 5.2): a filter url() that names it fails the paint
+            ;; ($paintFilterReferences).
+            (if (i32.or
+                  (call $serializeNameInList (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node))
+                    (i32.const 0x03604200) (i32.const 96))
+                  (call $sceneInSvgFilter (local.get $node)))
               (then (return (i32.const 0))))
             (call $sceneUnsupportedSvgTag (local.get $node))
             (return (i32.const 0))))
         (if (i32.and (i32.ge_s (local.get $tag) (i32.const 10)) (i32.le_s (local.get $tag) (i32.const 14)))
           (then (return (i32.const 0))))
-        (if (i32.or (i32.eq (local.get $tag) (i32.const 17)) (i32.eq (local.get $tag) (i32.const 18))) (then
+        (if (i32.or (i32.or (i32.eq (local.get $tag) (i32.const 17)) (i32.eq (local.get $tag) (i32.const 18)))
+              (i32.eq (local.get $tag) (i32.const 20))) (then
           (if (i32.eqz (call $sceneSvgInstanceRecord (local.get $node))) (then (return (i32.const 0))))
           (return (select (i32.const 22) (i32.const 0)
             (i32.load offset=76 (call $sceneBox (i32.sub (global.get $sceneSvgActiveInstance) (i32.const 1))))))))
@@ -419,7 +490,16 @@
           (return (select (i32.const 21) (i32.const 0)
             (i32.load offset=76 (call $sceneBox (i32.sub (global.get $sceneSvgActiveInstance) (i32.const 1))))))))
         (if (i32.eqz (local.get $tag)) (then (return (i32.const 21))))
-        (if (i32.eq (local.get $tag) (i32.const 9)) (then (return (i32.const 23))))
+        (if (i32.eq (local.get $tag) (i32.const 9))
+          (then (return (select (i32.const 22) (i32.const 23)
+            (i32.or (call $sceneSvgTextHasElements (local.get $node)) (call $sceneSvgTextShifted (local.get $node)))))))
+        ;; A tspan renders inside SVG text content only (SVG 2 §11.2).
+        (if (i32.eq (local.get $tag) (i32.const 22))
+          (then
+            (local.set $slot (i32.load offset=16 (local.get $node)))
+            (return (select (i32.const 22) (i32.const 0)
+              (if (result i32) (i32.ne (local.get $slot) (i32.const 0))
+                (then (call $sceneSvgTextContentElement (call $scopeNode (local.get $slot)))) (else (i32.const 0)))))))
         (return (i32.const 22))))
     (if (local.get $index)
       (then
@@ -568,7 +648,8 @@
 
   ;; The attribute that names the image an element loads, when its value is
   ;; not empty: the src of an img, an input type=image or an embed, the
-  ;; poster of a video, the data of an object; else 0.
+  ;; poster of a video, the data of an object, the href of an SVG image,
+  ;; else its xlink:href (SVG 2 §16.2); else 0.
   (func $sceneSourceAttribute (param $node i32) (result i32)
     (local $attribute i32)
     (local.set $attribute (i32.const 0))
@@ -581,6 +662,12 @@
       (then (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8578) (i32.const 6)))))
     (if (call $sceneTagIs (local.get $node) (i32.const 0x036d8524) (i32.const 6))
       (then (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036d8580) (i32.const 4)))))
+    (if (i32.eq (call $sceneSvgTag (local.get $node)) (i32.const 21))
+      (then
+        (local.set $attribute (call $findAttributeByNamespace (local.get $node) (i32.const 0) (i32.const 0) (i32.const 0x036ef000) (i32.const 4)))
+        (if (i32.eqz (local.get $attribute))
+          (then (local.set $attribute (call $findAttributeByNamespace (local.get $node) (i32.const 0x036007a0) (i32.const 28)
+            (i32.const 0x036ef000) (i32.const 4)))))))
     (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
     (select (local.get $attribute) (i32.const 0) (i32.load offset=40 (local.get $attribute))))
   (data (i32.const 0x036d8578) "poster")
@@ -588,8 +675,8 @@
 
   ;; Whether an element loads an image (scene_resource_node): img and
   ;; canvas; an input type=image, which binds no resource without a src;
-  ;; a video, an embed or an object with a source attribute; an element
-  ;; whose content is one image.
+  ;; a video, an embed, an object or an SVG image with a source attribute;
+  ;; an element whose content is one image.
   (func $sceneLoadsImage (param $node i32) (result i32)
     (local $tag i32)
     (if (call $sceneContentReplaced (local.get $node)) (then (return (i32.const 1))))
@@ -658,8 +745,8 @@
   (func $sceneSizeNotAuto (param $store i32) (param $name i32) (param $length i32) (result i32)
     (local $slot i32)
     (local.set $slot (call $sceneStoreScalar (local.get $store) (local.get $name) (local.get $length)))
-    (i32.and (i32.ne (local.get $slot) (i32.const 0))
-      (i32.eqz (call $sceneSlotIsString (local.get $store) (local.get $slot) (i32.const 0x03606ba8) (i32.const 4)))))
+    (if (result i32) (i32.ne (local.get $slot) (i32.const 0))
+      (then (i32.eqz (call $sceneSlotIsString (local.get $store) (local.get $slot) (i32.const 0x03606ba8) (i32.const 4)))) (else (i32.const 0))))
 
   ;; Whether the width or the height of an img or an input type=image is a
   ;; length shorter than 18px, the 16px icon and its 2px border and padding
@@ -1103,11 +1190,6 @@
       (loop $classify
         (br_if $classified (i32.ge_u (local.get $position) (local.get $count)))
         (local.set $child (i32.wrap_i64 (i64.load (i32.add (local.get $children) (i32.mul (local.get $position) (i32.const 8))))))
-        (if (i32.and (i32.eq (local.get $formattingDisplay) (i32.const 23))
-            (i32.eq (i32.load (call $scopeNode (local.get $child))) (i32.const 1)))
-          (then
-            (call $setError (i32.const 9) (i32.const 0x03607668) (i32.const 62) (i32.const 0) (i32.const 0))
-            (return)))
         (local.set $level (call $sceneChildLevel (local.get $child) (local.get $preserves)))
         (i32.store8 (i32.add (local.get $levels) (local.get $position)) (local.get $level))
         (if (i32.eq (local.get $level) (i32.const 3)) (then (local.set $hasBlock (i32.const 1))))

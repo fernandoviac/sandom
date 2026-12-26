@@ -133,12 +133,12 @@ async function main() {
     const baseName = watName.replace(/\.wat$/, "");
     console.log(`Building ${baseName}...`);
     const written = await Deno.readTextFile(watPath);
-    // The module's layout constants, so that a host reads each code and
-    // record constant by name; a load or store may name its offset.
-    const rows = layoutRows([{ component: watName, text: written }]);
+    // The module's layout constants: a load or store may name its offset,
+    // and a host reads each marked constant by name.
+    const { rows, hostRows } = layoutRows([{ component: watName, text: written }]);
     const source = substituteNamedOffsets(watName, written, rows);
     const assembled = await assembleWat(source, watPath);
-    const section = layoutSection(rows);
+    const section = layoutSection(hostRows);
     const bytes = new Uint8Array(assembled.length + section.length);
     bytes.set(assembled);
     bytes.set(section, assembled.length);

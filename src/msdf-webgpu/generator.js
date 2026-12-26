@@ -3,10 +3,11 @@
 // module transports the WGSL sources and input spans.
 import { hostNow } from '../host-clock.js';
 import { createGpuBinding } from '../gpu-binding.js';
-import { instantiateRendererCore } from '../wasm/renderer-core-binary.js';
+import { rendererHelperCore } from '../wasm/renderer-helper-core.js';
 import { MSDF_ATLAS_POPULATION_WGSL, MSDF_COMPUTE_WGSL } from './shader.js';
 import { getDefaultGpu } from '../gpu-thread.js';
 import { layoutConstant } from '../wasm/layout-table.js';
+import { gpuRefusalError } from '../gpu-capabilities.js';
 
 // The request rows of gpu-msdf.watpart, by WAT name.
 const MSDF_REQUEST = Object.freeze(Object.fromEntries(
@@ -61,7 +62,7 @@ export async function createWebGpuMsdfGenerator(options = {}) {
   device.lost.then((info) => {
     broken = new WebGpuMsdfError('device-lost', `WebGPU device lost: ${info.message}`, { reason: info.reason });
   });
-  const core = instantiateRendererCore().exports;
+  const core = rendererHelperCore();
   // Record 27 reads the sources when the create records execute.
   const encoder = new TextEncoder();
   const sources = [MSDF_COMPUTE_WGSL, MSDF_ATLAS_POPULATION_WGSL].map((source) => {
@@ -76,6 +77,12 @@ export async function createWebGpuMsdfGenerator(options = {}) {
   const state = core.gpu_msdf_create(binding.stream, device.limits.maxStorageBufferBindingSize,
     device.limits.maxBufferSize, device.limits.maxComputeWorkgroupsPerDimension,
     sources[0].pointer, sources[0].length, sources[1].pointer, sources[1].length);
+  if (state === 0) {
+    for (const source of sources) core.abi_free(source.pointer);
+    const error = gpuRefusalError(core, binding.stream, 'MSDF generation on the GPU device');
+    binding.close();
+    throw error;
+  }
   await withWebGpuErrors(device, 'creating the MSDF shader modules and pipelines', () => binding.execute());
   for (const source of sources) core.abi_free(source.pointer);
   const pipelineCreationMilliseconds = hostNow() - startedAt;
@@ -186,6 +193,14 @@ export async function createWebGpuMsdfGenerator(options = {}) {
       } finally { core.gpu_msdf_release(state); }
     },
     // Releases the generator once the GPU work of its batches has completed.
+    // After the loss or the destruction of the device: releases the
+    // generator's native state without GPU work on the device.
+    abandon() {
+      if (closed) return;
+      closed = true;
+      core.gpu_msdf_destroy(state);
+      binding.abandon();
+    },
     async shutdown() {
       if (closed) return;
       try {
@@ -218,7 +233,7 @@ export async function deviceMsdfGenerator({ device }) {
     entry.generator.then(
       (generator) => device.lost.then(() => {
         if (deviceGenerators.get(device) === entry) deviceGenerators.delete(device);
-        generator.shutdown();
+        generator.abandon();
       }),
       () => {
         if (deviceGenerators.get(device) === entry) deviceGenerators.delete(device);

@@ -4,13 +4,21 @@
   ;; element fill and lowering paths run with that record selected. A
   ;; pattern template is an instance too: its source is the referenced
   ;; pattern, +76 its role (1 fill, 2 stroke), and its children instances
-  ;; of the pattern content.
+  ;; of the pattern content; a mask template's role is 3, a clip
+  ;; template's 3 with bit 5 (SVG_PATTERN_ROLE_SVG_CLIP).
   (global $sceneSvgInstanceCount (mut i32) (i32.const 0))
   (global $sceneSvgInstanceDepth (mut i32) (i32.const 0))
   (global $sceneSvgActiveInstance (mut i32) (i32.const 0))
   (global $sceneSvgInstanceRows (mut i32) (i32.const 0))
   (global $sceneSvgReferences (mut i32) (i32.const 0))
   (global $sceneSvgReferenceCount (mut i32) (i32.const 0))
+  ;; The scene boxes of each clip template's content, as pairs of the
+  ;; first box index and the end ($sceneSvgClipTemplate), and the depth
+  ;; of clip templates whose content the build is filling.
+  (global $sceneSvgClipRanges (mut i32) (i32.const 0))
+  (global $sceneSvgClipRangeCount (mut i32) (i32.const 0))
+  (global $sceneSvgClipRangeCapacity (mut i32) (i32.const 0))
+  (global $sceneSvgClipDepth (mut i32) (i32.const 0))
   (data (i32.const 0x036ef000) "href")
   (data (i32.const 0x036ef008) "SVG use requires a local fragment reference: ")
   (data (i32.const 0x036ef040) "SVG use reference was not found: ")
@@ -21,6 +29,7 @@
   (data (i32.const 0x036ef170) "SVG pattern paint forms a cycle: its content paints with the pattern")
   (data (i32.const 0x036ef1c0) "SVG mask forms a cycle: its content uses the mask")
   (data (i32.const 0x036ef200) "An SVG mask element must be the only mask layer; the mask list holds more")
+  (data (i32.const 0x036ef250) "SVG clipPath forms a cycle: its content uses the clipPath")
 
   (func $sceneSvgReferenceError (param $message i32) (param $length i32) (param $attribute i32)
     (local $output i32) (local $referenceLength i32)
@@ -61,7 +70,9 @@
     (global.set $sceneSvgInstanceCount (i32.const 0))
     (global.set $sceneSvgInstanceDepth (i32.const 0))
     (global.set $sceneSvgActiveInstance (i32.const 0))
-    (global.set $sceneSvgReferenceCount (i32.const 0)))
+    (global.set $sceneSvgReferenceCount (i32.const 0))
+    (global.set $sceneSvgClipRangeCount (i32.const 0))
+    (global.set $sceneSvgClipDepth (i32.const 0)))
 
   ;; Called only for a native row of the current build. Retain the flatten
   ;; queue only when instances exist; it maps rows back to their build box.
@@ -98,18 +109,28 @@
     (global.set $sceneSvgInstanceCount (i32.add (global.get $sceneSvgInstanceCount) (i32.const 1)))
     (local.get $boxIndex))
 
+  ;; The instances of the element children of $node in instance box
+  ;; $boxIndex. A clipPath holds shapes, text and use elements only: it
+  ;; ignores another child (CSS Masking 1 §6.1, "Content model").
   (func $sceneSvgInstanceChildren (param $boxIndex i32) (param $node i32)
     (local $childIndex i32) (local $child i32) (local $instance i32) (local $record i32) (local $owner i32)
+    (local $clip i32) (local $tag i32) (local $ignored i32)
     (local.set $record (i32.load offset=52 (call $sceneBox (local.get $boxIndex))))
     (local.set $owner (i32.load offset=12 (call $sceneBox (local.get $boxIndex))))
+    (local.set $clip (i32.eq (call $sceneSvgTag (local.get $node)) (i32.const 20)))
     (global.set $sceneMembersInline (i32.const 1))
-    (global.set $sceneMemberElements (i32.const 0))
     (local.set $childIndex (i32.load offset=20 (local.get $node)))
     (block $done (loop $children
       (br_if $done (i32.eqz (local.get $childIndex)))
       (local.set $child (call $scopeNode (local.get $childIndex)))
-      (if (i32.eq (i32.load (local.get $child)) (i32.const 1)) (then
-        (global.set $sceneMemberElements (i32.const 1))
+      (local.set $ignored (i32.const 0))
+      (if (i32.and (local.get $clip) (i32.eq (i32.load (local.get $child)) (i32.const 1))) (then
+        (local.set $tag (call $sceneSvgTag (local.get $child)))
+        (local.set $ignored (i32.eqz (i32.or
+          (i32.and (i32.and (i32.ge_s (local.get $tag) (i32.const 1)) (i32.le_s (local.get $tag) (i32.const 9)))
+            (i32.ne (local.get $tag) (i32.const 5)))
+          (i32.eq (local.get $tag) (i32.const 15)))))))
+      (if (i32.and (i32.eqz (local.get $ignored)) (i32.eq (i32.load (local.get $child)) (i32.const 1))) (then
         (local.set $instance (call $sceneSvgNewInstance (call $handleForIndex (local.get $childIndex))
           (local.get $record) (local.get $owner) (i32.const 0)))
         (if (global.get $errorKind) (then (return)))
@@ -185,11 +206,22 @@
   ;; them once for each tile ($emitSvgPattern). A line has no fill. A
   ;; pattern that the content of its own template references is a cycle.
   (func $sceneSvgPatternTemplates (param $boxIndex i32) (param $node i32) (param $tag i32)
-    (local $which i32) (local $target i32) (local $content i32) (local $parent i32)
-    (local $parentRecord i32) (local $owner i32) (local $root i32) (local $handle i64) (local $index i32)
+    (local $owner i32)
     (local.set $owner (local.get $boxIndex))
     (if (i32.eq (i32.load (call $sceneBox (local.get $boxIndex))) (i32.const 18))
       (then (local.set $owner (i32.load offset=12 (call $sceneBox (local.get $boxIndex))))))
+    (call $sceneSvgPatternTemplatesOwned (local.get $boxIndex) (local.get $node) (local.get $tag) (local.get $owner)))
+
+  ;; The templates of the paints of $node appended to box $boxIndex, their
+  ;; instances owned by the element box $owner: the box itself, the box an
+  ;; instance stands for, or the text or tspan box of a segment of SVG text
+  ;; content (scene-build.watpart $sceneSvgTextContent), whose own box is
+  ;; a text node's.
+  (func $sceneSvgPatternTemplatesOwned (param $boxIndex i32) (param $node i32) (param $tag i32) (param $owner i32)
+    (local $which i32) (local $target i32) (local $content i32) (local $parent i32)
+    (local $parentRecord i32) (local $root i32) (local $handle i64) (local $index i32)
+    ;; Clip content paints its geometry only ($sceneSvgClipTemplate).
+    (if (global.get $sceneSvgClipDepth) (then (return)))
     (block $done (loop $paints
       (br_if $done (i32.ge_u (local.get $which) (i32.const 2)))
       (local.set $target (i32.const 0))
@@ -295,6 +327,98 @@
     (global.set $sceneCacheTaint (i32.const 1))
     (call $sceneFillElement (local.get $root))
     (global.set $sceneSvgReferenceCount (i32.sub (global.get $sceneSvgReferenceCount) (i32.const 1))))
+
+  ;; An SVG element whose clip-path is one url(#id) that names a <clipPath>
+  ;; (CSS Masking 1 §5.1, §6.1) takes a template: an instance of the
+  ;; clipPath, appended to the element's box with role 3 and bit 5,
+  ;; whose children are instances of the clipPath's shapes, text and use
+  ;; elements, inheriting from the clipPath's parent. The engine paints
+  ;; their union as the element's alpha mask ($emitSvgClip). Clip content
+  ;; is geometry only: its records fill opaque black without stroke,
+  ;; paint server or opacity ($sceneSvgClipContent), and it takes no
+  ;; pattern template. A url that names no element or no clipPath clips
+  ;; nothing (§5.1: "no clipping is applied"); a clipPath that its own
+  ;; content references is a cycle.
+  (func $sceneSvgClipTemplate (param $boxIndex i32) (param $node i32)
+    (local $store i32) (local $slot i32) (local $text i32) (local $end i32) (local $target i32)
+    (local $parent i32) (local $parentRecord i32) (local $owner i32) (local $root i32) (local $handle i64)
+    (local $index i32) (local $grown i32)
+    (local.set $store (call $sceneStore (local.get $node)))
+    (local.set $slot (call $sceneStoreScalar (local.get $store) (i32.const 0x03605160) (i32.const 16)))
+    (if (i32.eqz (local.get $slot)) (then (return)))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return)))
+    (local.set $text (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+    (local.set $end (i32.add (local.get $text) (i32.load offset=56 (local.get $slot))))
+    (if (i32.ne (call $fieldPaintServerFallback (local.get $text) (local.get $end)) (local.get $end)) (then (return)))
+    (local.set $target (call $svgPaintTarget (local.get $node) (global.get $cssUrlPointer) (global.get $cssUrlLength)))
+    (if (i32.eqz (local.get $target)) (then (return)))
+    (if (i32.ne (call $sceneSvgTag (local.get $target)) (i32.const 20)) (then (return)))
+    (local.set $owner (local.get $boxIndex))
+    (if (i32.eq (i32.load (call $sceneBox (local.get $boxIndex))) (i32.const 18))
+      (then (local.set $owner (i32.load offset=12 (call $sceneBox (local.get $boxIndex))))))
+    (local.set $handle (call $handleForIndex (call $nodeIndexFromPointer (local.get $target))))
+    (block $checked (loop $references
+      (br_if $checked (i32.ge_u (local.get $index) (global.get $sceneSvgReferenceCount)))
+      (if (i64.eq (local.get $handle)
+          (i64.load (i32.add (global.get $sceneSvgReferences) (i32.mul (local.get $index) (i32.const 8))))) (then
+        (call $setError (i32.const 9) (i32.const 0x036ef250) (i32.const 57) (i32.const 0) (i32.const 0))
+        (return)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $references)))
+    (if (i32.ge_u (global.get $sceneSvgReferenceCount) (i32.const 256)) (then
+      (call $setError (i32.const 9) (i32.const 0x036ef120) (i32.const 67)
+        (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)) (i32.const 256)) (return)))
+    ;; The template's own record: the clipPath cascaded on its parent's
+    ;; record (properties inherit into it from its ancestors, §6.1).
+    (local.set $parent (i32.load offset=16 (local.get $target)))
+    (if (local.get $parent) (then
+      (local.set $parent (call $scopeNode (local.get $parent)))
+      (if (i32.eq (i32.load (local.get $parent)) (i32.const 1)) (then
+        (if (i32.eqz (call $styleElementResolve (local.get $parent))) (then (return)))
+        (local.set $parentRecord (global.get $computedCurrent))))))
+    (local.set $root (call $sceneSvgNewInstance (local.get $handle) (local.get $parentRecord) (local.get $owner)
+      (global.get $ENGINE_SVG_PATTERN_ROLE_SVG_CLIP)))
+    (if (global.get $errorKind) (then (return)))
+    (call $sceneAppendChild (local.get $boxIndex) (local.get $root))
+    (if (i32.eqz (global.get $sceneSvgReferences))
+      (then (global.set $sceneSvgReferences (call $allocate (i32.const 2048)))))
+    (i64.store (i32.add (global.get $sceneSvgReferences) (i32.mul (global.get $sceneSvgReferenceCount) (i32.const 8))) (local.get $handle))
+    (global.set $sceneSvgReferenceCount (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)))
+    (global.set $sceneCacheTaint (i32.const 1))
+    (global.set $sceneSvgClipDepth (i32.add (global.get $sceneSvgClipDepth) (i32.const 1)))
+    (call $sceneFillElement (local.get $root))
+    (global.set $sceneSvgClipDepth (i32.sub (global.get $sceneSvgClipDepth) (i32.const 1)))
+    (global.set $sceneSvgReferenceCount (i32.sub (global.get $sceneSvgReferenceCount) (i32.const 1)))
+    (if (global.get $errorKind) (then (return)))
+    ;; The boxes the fill made after the root are the template's content.
+    (if (i32.ge_u (global.get $sceneSvgClipRangeCount) (global.get $sceneSvgClipRangeCapacity)) (then
+      (local.set $grown (call $allocate (i32.shl (i32.add (global.get $sceneSvgClipRangeCapacity) (i32.const 16)) (i32.const 3))))
+      (if (global.get $sceneSvgClipRanges) (then
+        (memory.copy (local.get $grown) (global.get $sceneSvgClipRanges) (i32.shl (global.get $sceneSvgClipRangeCount) (i32.const 3)))
+        (call $free (global.get $sceneSvgClipRanges))))
+      (global.set $sceneSvgClipRanges (local.get $grown))
+      (global.set $sceneSvgClipRangeCapacity (i32.add (global.get $sceneSvgClipRangeCapacity) (i32.const 16)))))
+    (local.set $slot (i32.add (global.get $sceneSvgClipRanges) (i32.shl (global.get $sceneSvgClipRangeCount) (i32.const 3))))
+    (i32.store (local.get $slot) (i32.add (local.get $root) (i32.const 1)))
+    (i32.store offset=4 (local.get $slot) (global.get $sceneBoxCount))
+    (global.set $sceneSvgClipRangeCount (i32.add (global.get $sceneSvgClipRangeCount) (i32.const 1))))
+
+  ;; Whether scene box $boxIndex is the content of a clip template.
+  (func $sceneSvgClipBox (param $boxIndex i32) (result i32)
+    (local $index i32) (local $slot i32)
+    (block $done (loop $ranges
+      (br_if $done (i32.ge_u (local.get $index) (global.get $sceneSvgClipRangeCount)))
+      (local.set $slot (i32.add (global.get $sceneSvgClipRanges) (i32.shl (local.get $index) (i32.const 3))))
+      (if (i32.and (i32.ge_u (local.get $boxIndex) (i32.load (local.get $slot)))
+            (i32.lt_u (local.get $boxIndex) (i32.load offset=4 (local.get $slot))))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $ranges)))
+    (i32.const 0))
+
+  ;; Whether the row the engine records is the content of a clip template.
+  (func $sceneSvgClipContent (result i32)
+    (if (i32.eqz (global.get $sceneSvgActiveInstance)) (then (return (i32.const 0))))
+    (call $sceneSvgClipBox (i32.sub (global.get $sceneSvgActiveInstance) (i32.const 1))))
 
   ;; The element whose children an instance of $node holds: for a pattern
   ;; template, the pattern of its href chain with the content (SVG 2 14.3);

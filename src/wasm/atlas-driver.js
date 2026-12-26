@@ -19,10 +19,12 @@ let packageMsdfgenModule = null;
 
 // The two modules own separate memories. This binding transports bounded input
 // and output spans; keys, budgets, placements and publication belong to WAT.
-export async function createAtlasDriver({ engine, msdfgenBytes } = {}) {
+// The driver works on `engine`, or on the engine of `core`, which it loads;
+// without both it loads an engine on a DOM core of its own.
+export async function createAtlasDriver({ engine, core, msdfgenBytes } = {}) {
   // The engine's shaping and glyph bindings call native font operations
   // through the DOM core binding of its memory.
-  engine ??= await loadEngine({ core: new DomCore() });
+  engine ??= await loadEngine({ core: core ?? new DomCore() });
   const module = msdfgenBytes
     ? new WebAssembly.Module(msdfgenBytes)
     : await (packageMsdfgenModule ??= readPackageAsset(new URL("../../vendor/msdfgen.wasm", import.meta.url))

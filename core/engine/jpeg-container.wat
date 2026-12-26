@@ -12,8 +12,8 @@
 (module
   (memory (export "memory") 1)
 
-  (global $MESSAGE i32 (i32.const 1024))
-  (global $INPUT i32 (i32.const 4096))
+  (global $MESSAGE i32 (i32.const 1024)) (; host ;)
+  (global $INPUT i32 (i32.const 4096)) (; host ;)
   (global $inputLength (mut i32) (i32.const 0))
   (global $output (mut i32) (i32.const 0))
   (global $outputLength (mut i32) (i32.const 0))
@@ -24,20 +24,20 @@
   ;; quantization table set 3, one trellis loop and no other trellis pass,
   ;; automatic subsampling with chroma subsampling 2, and one quality for
   ;; both planes.
-  (global $MOZJPEG_BASELINE i32 (i32.const 1))
-  (global $MOZJPEG_PROGRESSIVE i32 (i32.const 0))
-  (global $MOZJPEG_ARITHMETIC i32 (i32.const 0))
-  (global $MOZJPEG_OPTIMIZE_CODING i32 (i32.const 1))
-  (global $MOZJPEG_SMOOTHING i32 (i32.const 0))
-  (global $MOZJPEG_COLOR_SPACE i32 (i32.const 3))
-  (global $MOZJPEG_QUANT_TABLE i32 (i32.const 3))
-  (global $MOZJPEG_TRELLIS_MULTIPASS i32 (i32.const 0))
-  (global $MOZJPEG_TRELLIS_OPT_ZERO i32 (i32.const 0))
-  (global $MOZJPEG_TRELLIS_OPT_TABLE i32 (i32.const 0))
-  (global $MOZJPEG_TRELLIS_LOOPS i32 (i32.const 1))
-  (global $MOZJPEG_AUTO_SUBSAMPLE i32 (i32.const 1))
-  (global $MOZJPEG_CHROMA_SUBSAMPLE i32 (i32.const 2))
-  (global $MOZJPEG_SEPARATE_CHROMA_QUALITY i32 (i32.const 0))
+  (global $MOZJPEG_BASELINE i32 (i32.const 1)) (; host ;)
+  (global $MOZJPEG_PROGRESSIVE i32 (i32.const 0)) (; host ;)
+  (global $MOZJPEG_ARITHMETIC i32 (i32.const 0)) (; host ;)
+  (global $MOZJPEG_OPTIMIZE_CODING i32 (i32.const 1)) (; host ;)
+  (global $MOZJPEG_SMOOTHING i32 (i32.const 0)) (; host ;)
+  (global $MOZJPEG_COLOR_SPACE i32 (i32.const 3)) (; host ;)
+  (global $MOZJPEG_QUANT_TABLE i32 (i32.const 3)) (; host ;)
+  (global $MOZJPEG_TRELLIS_MULTIPASS i32 (i32.const 0)) (; host ;)
+  (global $MOZJPEG_TRELLIS_OPT_ZERO i32 (i32.const 0)) (; host ;)
+  (global $MOZJPEG_TRELLIS_OPT_TABLE i32 (i32.const 0)) (; host ;)
+  (global $MOZJPEG_TRELLIS_LOOPS i32 (i32.const 1)) (; host ;)
+  (global $MOZJPEG_AUTO_SUBSAMPLE i32 (i32.const 1)) (; host ;)
+  (global $MOZJPEG_CHROMA_SUBSAMPLE i32 (i32.const 2)) (; host ;)
+  (global $MOZJPEG_SEPARATE_CHROMA_QUALITY i32 (i32.const 0)) (; host ;)
 
   ;; Messages: zero-terminated, by index.
   (data (i32.const 2048)

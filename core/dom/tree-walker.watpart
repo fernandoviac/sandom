@@ -1,305 +1,434 @@
-  ;; TreeWalker kind72 stores opaque language identities, not node handles.
-  ;; Common40; frame40, visited head44/tail48, claimed record52, done56,
-  ;; find cursor60/match64/atRoot68/phase72, action76, unwinding80.
-  ;; A24-byte frame contains parent0, stage4, node8:i64, iterator16:i64.
-  ;; A24-byte visited record contains next0, node8:i64, decision16.
-  ;; The host retains values and actual iterator records; native owns DFS,
-  ;; rejection, accepted entries, iterator unwinding, and cursor selection.
-  ;; The host step of a frame's stage (tree_walk_action): open the iterator
-  ;; of the node's children, step it, filter the item, close the iterator
-  ;; while unwinding, or find the new current node.
-  (global $TREE_WALK_ACTION_CHILDREN i32 (i32.const 1))
-  (global $TREE_WALK_ACTION_STEP i32 (i32.const 2))
-  (global $TREE_WALK_ACTION_FILTER i32 (i32.const 3))
-  (global $TREE_WALK_ACTION_CLOSE i32 (i32.const 4))
-  (global $TREE_WALK_ACTION_FIND i32 (i32.const 5))
-  (func $treeWalkPush (param $entry i32) (param $node i64)
-    (local $frame i32)
-    (local.set $frame (call $allocate (i32.const 24)))
-    (memory.fill (local.get $frame) (i32.const 0) (i32.const 24))
-    (i32.store (local.get $frame) (i32.load offset=40 (local.get $entry)))
-    (i32.store offset=4 (local.get $frame) (global.get $TREE_WALK_ACTION_CHILDREN))
-    (i64.store offset=8 (local.get $frame) (local.get $node))
-    (i32.store offset=40 (local.get $entry) (local.get $frame)))
+  ;; TreeWalker (DOM 6.2): a record of kind 72 that holds the walker's root,
+  ;; its current node and its whatToShow, and runs the traversal
+  ;; algorithms over the tree. The host holds the filter: an algorithm that
+  ;; must filter a node whose type whatToShow selects stops, the host calls
+  ;; the filter, and tree_walker_decide goes on with its answer.
+  ;;
+  ;; Record (40 + 32 bytes): root40 (i64, retained), current48 (i64,
+  ;; retained), whatToShow56, frame60 (the newest traversal frame, 0 for
+  ;; none), answer64 (i64, the result of the last traversal that ended).
+  ;;
+  ;; A frame (56 bytes) is one traversal call: previous0 (the frame of the
+  ;; traversal whose filter made this call), operation4 (TREE_WALKER_*),
+  ;; state8 (the next step of the operation's algorithm), result12 (the
+  ;; last filter decision), waiting16 (1 while the host filters the
+  ;; candidate), node24, sibling32, temporary40 and candidate48 (i64).
+  ;; A traversal that must filter while an older frame waits for its filter
+  ;; is an InvalidStateError: the filter's active flag.
+  (global $TREE_WALKER_PARENT_NODE i32 (i32.const 1)) (; host ;)
+  (global $TREE_WALKER_FIRST_CHILD i32 (i32.const 2)) (; host ;)
+  (global $TREE_WALKER_LAST_CHILD i32 (i32.const 3)) (; host ;)
+  (global $TREE_WALKER_PREVIOUS_SIBLING i32 (i32.const 4)) (; host ;)
+  (global $TREE_WALKER_NEXT_SIBLING i32 (i32.const 5)) (; host ;)
+  (global $TREE_WALKER_PREVIOUS_NODE i32 (i32.const 6)) (; host ;)
+  (global $TREE_WALKER_NEXT_NODE i32 (i32.const 7)) (; host ;)
+  ;; The answers of tree_walker_begin and tree_walker_decide.
+  (global $TREE_WALKER_DONE i32 (i32.const 1)) (; host ;)
+  (global $TREE_WALKER_FILTER i32 (i32.const 2)) (; host ;)
+  ;; The filter's decisions. Each algorithm compares the decision as the
+  ;; DOM does, so another value acts as one of them only where a step tests
+  ;; for that one's absence.
+  (global $TREE_WALKER_ACCEPT i32 (i32.const 1))
+  (global $TREE_WALKER_REJECT i32 (i32.const 2))
+  (global $TREE_WALKER_SKIP i32 (i32.const 3))
 
-  (func $treeWalkPop (param $entry i32)
-    (local $frame i32)
-    (local.set $frame (i32.load offset=40 (local.get $entry)))
-    (i32.store offset=40 (local.get $entry) (i32.load (local.get $frame)))
-    (call $free (local.get $frame)))
+  (data (i32.const 0x036e3a20) "the tree walker's filter is active, so it cannot filter for another traversalthe tree walker has no traversal that waits for its filterthe tree walker operation is none of 1 to 7")
 
-  (func $treeWalkClaim (param $handle i64) (param $token i64) (result i32)
-    (local $entry i32)
-    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 72)))
-    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (if (i32.or (i64.eqz (local.get $token))
-      (i64.ne (local.get $token) (i64.load offset=24 (local.get $entry))))
-      (then (call $continuationError) (return (i32.const 0))))
-    (local.get $entry))
+  ;; The node at link $offset (nodes.watpart $node*Offset) of node $handle,
+  ;; 0 for none.
+  (func $walkerLink (param $handle i64) (param $offset i32) (result i64)
+    (local $node i32)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i64.const 0))))
+    (call $handleForIndex (i32.load (i32.add (local.get $node) (local.get $offset)))))
 
-  (func $treeWalkActionClaim (param $handle i64) (param $token i64) (param $action i32) (result i32)
-    (local $entry i32)
-    (local.set $entry (call $treeWalkClaim (local.get $handle) (local.get $token)))
-    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (if (i32.or (i32.load offset=72 (local.get $entry))
-      (i32.ne (i32.load offset=76 (local.get $entry)) (local.get $action)))
-      (then (call $continuationError) (return (i32.const 0))))
-    (local.get $entry))
+  (func $walkerRetain (param $handle i64)
+    (local $node i32)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (local.get $node)
+      (then (i32.store offset=8 (local.get $node) (i32.add (i32.load offset=8 (local.get $node)) (i32.const 1))))))
 
-  (func (export "tree_walk_begin") (param $root i64) (result i64)
+  (func $walkerRequire (param $handle i64) (result i32)
+    (call $continuationRequire (local.get $handle) (i32.const 72)))
+
+  ;; DocumentTraversal.createTreeWalker (DOM 6): a walker of root $root
+  ;; whose current node is the root.
+  (func (export "tree_walker_create") (param $root i64) (param $whatToShow i32) (result i64)
     (local $handle i64) (local $entry i32)
     (call $beginOperation)
-    (if (i64.eqz (local.get $root))
-      (then (call $continuationError) (return (i64.const 0))))
-    (local.set $handle (call $continuationCreate (i32.const 72) (i64.const 0) (i32.const 48)))
+    (if (i32.eqz (call $requireNode (local.get $root))) (then (return (i64.const 0))))
+    (local.set $handle (call $continuationCreate (i32.const 72) (i64.const 0) (i32.const 32)))
     (if (i64.eqz (local.get $handle)) (then (return (i64.const 0))))
-    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 72)))
-    (call $treeWalkPush (local.get $entry) (local.get $root))
+    (local.set $entry (call $walkerRequire (local.get $handle)))
+    (call $walkerRetain (local.get $root))
+    (call $walkerRetain (local.get $root))
+    (i64.store offset=40 (local.get $entry) (local.get $root))
+    (i64.store offset=48 (local.get $entry) (local.get $root))
+    (i32.store offset=56 (local.get $entry) (local.get $whatToShow))
+    (i32.store offset=60 (local.get $entry) (i32.const 0))
+    (i64.store offset=64 (local.get $entry) (i64.const 0))
     (local.get $handle))
 
-  (func (export "tree_walk_next") (param $handle i64) (result i64)
-    (local $entry i32) (local $frame i32)
-    (call $beginOperation)
-    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 72)))
-    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
-    (if (i64.ne (i64.load offset=24 (local.get $entry)) (i64.const 0))
-      (then (call $continuationError) (return (i64.const 0))))
-    (loop $frames
-      (local.set $frame (i32.load offset=40 (local.get $entry)))
-      (if (i32.eqz (local.get $frame))
-        (then
-          (i32.store offset=56 (local.get $entry)
-            (select (i32.const 2) (i32.const 1) (i32.load offset=80 (local.get $entry))))
-          (return (i64.const 0))))
-      (if (i32.load offset=80 (local.get $entry))
-        (then
-          (if (i64.eqz (i64.load offset=16 (local.get $frame)))
-            (then (call $treeWalkPop (local.get $entry)) (br $frames)))
-          (i32.store offset=76 (local.get $entry) (global.get $TREE_WALK_ACTION_CLOSE)))
-        (else
-          (i32.store offset=76 (local.get $entry) (i32.load offset=4 (local.get $frame))))))
-    (call $continuationClaim (local.get $entry)))
-
-  (func (export "tree_walk_action") (param $handle i64) (param $token i64) (result i32)
+  (func (export "tree_walker_root") (param $walker i64) (result i64)
     (local $entry i32)
     (call $beginOperation)
-    (local.set $entry (call $treeWalkClaim (local.get $handle) (local.get $token)))
-    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (select (global.get $TREE_WALK_ACTION_FIND) (i32.load offset=76 (local.get $entry))
-      (i32.eq (i32.load offset=72 (local.get $entry)) (i32.const 1))))
-
-  (func (export "tree_walk_target") (param $handle i64) (param $token i64) (result i64)
-    (local $entry i32) (local $action i32) (local $frame i32)
-    (call $beginOperation)
-    (local.set $entry (call $treeWalkClaim (local.get $handle) (local.get $token)))
+    (local.set $entry (call $walkerRequire (local.get $walker)))
     (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
-    (local.set $action (i32.load offset=76 (local.get $entry)))
-    (if (i32.or (i32.eq (i32.load offset=72 (local.get $entry)) (i32.const 1))
-      (i32.eq (local.get $action) (i32.const 3)))
-      (then (return (i64.load offset=8 (i32.load offset=52 (local.get $entry))))))
-    (local.set $frame (i32.load offset=40 (local.get $entry)))
-    (if (result i64) (i32.eq (local.get $action) (i32.const 1))
-      (then (i64.load offset=8 (local.get $frame)))
-      (else (i64.load offset=16 (local.get $frame)))))
+    (i64.load offset=40 (local.get $entry)))
 
-  (func (export "tree_walk_iterator") (param $handle i64) (param $token i64)
-    (param $iterator i64) (result i32)
-    (local $entry i32) (local $frame i32)
+  (func (export "tree_walker_what_to_show") (param $walker i64) (result f64)
+    (local $entry i32)
     (call $beginOperation)
-    (local.set $entry (call $treeWalkActionClaim (local.get $handle) (local.get $token) (global.get $TREE_WALK_ACTION_CHILDREN)))
+    (local.set $entry (call $walkerRequire (local.get $walker)))
+    (if (i32.eqz (local.get $entry)) (then (return (f64.const 0))))
+    (f64.convert_i32_u (i32.load offset=56 (local.get $entry))))
+
+  (func (export "tree_walker_current") (param $walker i64) (result i64)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $walkerRequire (local.get $walker)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (i64.load offset=48 (local.get $entry)))
+
+  ;; The currentNode setter: any node, inside the root's tree or not.
+  (func (export "tree_walker_current_set") (param $walker i64) (param $node i64) (result i32)
+    (local $entry i32)
+    (call $beginOperation)
+    (local.set $entry (call $walkerRequire (local.get $walker)))
     (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (if (i64.eqz (local.get $iterator))
-      (then (call $continuationError) (return (i32.const 0))))
-    (if (i32.eqz (call $continuationComplete (local.get $entry) (local.get $token)))
-      (then (return (i32.const 0))))
-    (local.set $frame (i32.load offset=40 (local.get $entry)))
-    (i64.store offset=16 (local.get $frame) (local.get $iterator))
-    (i32.store offset=4 (local.get $frame) (global.get $TREE_WALK_ACTION_STEP))
+    (if (i32.eqz (call $requireNode (local.get $node))) (then (return (i32.const 0))))
+    (call $walkerCurrent (local.get $entry) (local.get $node))
     (i32.const 1))
 
-  (func (export "tree_walk_item") (param $handle i64) (param $token i64)
-    (param $done i32) (param $node i64) (result i32)
-    (local $entry i32) (local $record i32)
+  (func $walkerCurrent (param $entry i32) (param $node i64)
+    (local $previous i64)
+    (local.set $previous (i64.load offset=48 (local.get $entry)))
+    (call $walkerRetain (local.get $node))
+    (i64.store offset=48 (local.get $entry) (local.get $node))
+    (drop (call $nodeReleaseReference (local.get $previous))))
+
+  ;; Starts traversal $operation (TREE_WALKER_*) in a frame of its own: the
+  ;; answer of $walkerRun.
+  (func (export "tree_walker_begin") (param $walker i64) (param $operation i32) (result i32)
+    (local $entry i32) (local $frame i32)
     (call $beginOperation)
-    (local.set $entry (call $treeWalkActionClaim (local.get $handle) (local.get $token) (global.get $TREE_WALK_ACTION_STEP)))
+    (local.set $entry (call $walkerRequire (local.get $walker)))
     (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (if (i32.or (i32.gt_u (local.get $done) (i32.const 1))
-      (i32.and (i32.eqz (local.get $done)) (i64.eqz (local.get $node))))
-      (then (call $continuationError) (return (i32.const 0))))
-    (if (i32.eqz (local.get $done))
+    (if (i32.or (i32.lt_s (local.get $operation) (global.get $TREE_WALKER_PARENT_NODE))
+          (i32.gt_s (local.get $operation) (global.get $TREE_WALKER_NEXT_NODE)))
       (then
-        (local.set $record (call $allocate (i32.const 24)))
-        (memory.fill (local.get $record) (i32.const 0) (i32.const 24))
-        (i64.store offset=8 (local.get $record) (local.get $node))))
-    (if (i32.eqz (call $continuationComplete (local.get $entry) (local.get $token)))
-      (then (return (i32.const 0))))
-    (if (local.get $done)
-      (then (call $treeWalkPop (local.get $entry)))
-      (else
-        (if (i32.load offset=48 (local.get $entry))
-          (then (i32.store (i32.load offset=48 (local.get $entry)) (local.get $record)))
-          (else (i32.store offset=44 (local.get $entry) (local.get $record))))
-        (i32.store offset=48 (local.get $entry) (local.get $record))
-        (i32.store offset=52 (local.get $entry) (local.get $record))
-        (i32.store offset=4 (i32.load offset=40 (local.get $entry)) (global.get $TREE_WALK_ACTION_FILTER))))
-    (i32.const 1))
+        (call $setError (global.get $ERROR_KIND_INVALID_ARGUMENT) (i32.const 0x036e3aa7) (i32.const 43)
+          (local.get $operation) (global.get $TREE_WALKER_NEXT_NODE))
+        (return (i32.const 0))))
+    (local.set $frame (call $allocate (i32.const 56)))
+    (memory.fill (local.get $frame) (i32.const 0) (i32.const 56))
+    (i32.store (local.get $frame) (i32.load offset=60 (local.get $entry)))
+    (i32.store offset=4 (local.get $frame) (local.get $operation))
+    (i32.store offset=60 (local.get $entry) (local.get $frame))
+    (call $walkerRun (local.get $entry)))
 
-  (func (export "tree_walk_filter") (param $handle i64) (param $token i64)
-    (param $mask i32) (param $typeShift i32) (result i32)
+  ;; The filter's decision (an unsigned short) for the newest frame's
+  ;; candidate: the answer of $walkerRun.
+  (func (export "tree_walker_decide") (param $walker i64) (param $decision i32) (result i32)
+    (local $entry i32) (local $frame i32)
     (call $beginOperation)
-    (if (i32.eqz (call $treeWalkActionClaim (local.get $handle) (local.get $token) (global.get $TREE_WALK_ACTION_FILTER)))
-      (then (return (i32.const 0))))
-    (i32.ne (i32.and (local.get $mask)
-      (i32.shl (i32.const 1) (local.get $typeShift))) (i32.const 0)))
-
-  (func (export "tree_walk_complete") (param $handle i64) (param $token i64)
-    (param $decision i32) (result i32)
-    (local $entry i32) (local $record i32)
-    (call $beginOperation)
-    (local.set $entry (call $treeWalkActionClaim (local.get $handle) (local.get $token) (global.get $TREE_WALK_ACTION_FILTER)))
+    (local.set $entry (call $walkerRequire (local.get $walker)))
     (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (if (i32.or (i32.lt_u (local.get $decision) (i32.const 1))
-      (i32.gt_u (local.get $decision) (i32.const 3)))
-      (then (call $continuationError) (return (i32.const 0))))
-    (local.set $record (i32.load offset=52 (local.get $entry)))
-    (i32.store offset=4 (i32.load offset=40 (local.get $entry)) (global.get $TREE_WALK_ACTION_STEP))
-    (if (i32.ne (local.get $decision) (i32.const 2))
-      (then (call $treeWalkPush (local.get $entry) (i64.load offset=8 (local.get $record)))))
-    (if (i32.eqz (call $continuationComplete (local.get $entry) (local.get $token)))
-      (then (return (i32.const 0))))
-    (i32.store offset=16 (local.get $record) (local.get $decision))
-    (i32.store offset=52 (local.get $entry) (i32.const 0))
-    (i32.const 1))
+    (local.set $frame (i32.load offset=60 (local.get $entry)))
+    (if (i32.or (i32.eqz (local.get $frame)) (i32.eqz (i32.load offset=16 (local.get $frame))))
+      (then
+        (call $setErrorRaw (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036e3a6d) (i32.const 58))
+        (return (i32.const 0))))
+    (i32.store offset=16 (local.get $frame) (i32.const 0))
+    (i32.store offset=12 (local.get $frame) (local.get $decision))
+    (call $walkerRun (local.get $entry)))
 
-  ;; A thrown IteratorStep must not close that iterator; an error in its body
-  ;; must. Native emits outstanding outer IteratorClose requests in reverse
-  ;; nesting order. The host retains and ultimately rethrows the original value.
-  (func (export "tree_walk_throw") (param $handle i64) (param $token i64) (result i32)
-    (local $entry i32) (local $action i32)
+  ;; The node that the newest frame waits to filter.
+  (func (export "tree_walker_candidate") (param $walker i64) (result i64)
+    (local $entry i32) (local $frame i32)
     (call $beginOperation)
-    (local.set $entry (call $treeWalkClaim (local.get $handle) (local.get $token)))
-    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (local.set $action (i32.load offset=76 (local.get $entry)))
-    (if (i32.or (i32.load offset=72 (local.get $entry))
-      (i32.or (i32.lt_u (local.get $action) (i32.const 1)) (i32.gt_u (local.get $action) (i32.const 3))))
-      (then (call $continuationError) (return (i32.const 0))))
-    (if (i32.eqz (call $continuationComplete (local.get $entry) (local.get $token)))
-      (then (return (i32.const 0))))
-    (if (i32.ne (local.get $action) (i32.const 3))
-      (then (call $treeWalkPop (local.get $entry))))
-    (i32.store offset=52 (local.get $entry) (i32.const 0))
-    (i32.store offset=80 (local.get $entry) (i32.const 1))
-    (i32.const 1))
+    (local.set $entry (call $walkerRequire (local.get $walker)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (local.set $frame (i32.load offset=60 (local.get $entry)))
+    (if (i32.or (i32.eqz (local.get $frame)) (i32.eqz (i32.load offset=16 (local.get $frame))))
+      (then
+        (call $setErrorRaw (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036e3a6d) (i32.const 58))
+        (return (i64.const 0))))
+    (i64.load offset=48 (local.get $frame)))
 
-  (func (export "tree_walk_close") (param $handle i64) (param $token i64) (result i32)
+  ;; The result of the traversal that ended last, 0 for null.
+  (func (export "tree_walker_answer") (param $walker i64) (result i64)
     (local $entry i32)
     (call $beginOperation)
-    (local.set $entry (call $treeWalkActionClaim (local.get $handle) (local.get $token) (i32.const 4)))
-    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (if (i32.eqz (call $continuationComplete (local.get $entry) (local.get $token)))
-      (then (return (i32.const 0))))
-    (call $treeWalkPop (local.get $entry))
-    (i32.const 1))
+    (local.set $entry (call $walkerRequire (local.get $walker)))
+    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
+    (i64.load offset=64 (local.get $entry)))
 
-  ;; The public currentNode getter is observable once per comparison. Native
-  ;; owns findIndex state and yields each strict-identity comparison to the host.
-  (func (export "tree_walk_find_begin") (param $handle i64) (param $atRoot i32) (result i32)
-    (local $entry i32) (local $cursor i32)
-    (call $beginOperation)
-    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 72)))
-    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (if (i32.or (i32.ne (i32.load offset=56 (local.get $entry)) (i32.const 1))
-      (i32.or (i32.load offset=72 (local.get $entry))
-        (i64.ne (i64.load offset=24 (local.get $entry)) (i64.const 0))))
-      (then (call $continuationError) (return (i32.const 0))))
-    (i32.store offset=68 (local.get $entry) (local.get $atRoot))
-    (local.set $cursor (select (i32.const 0) (i32.load offset=44 (local.get $entry)) (local.get $atRoot)))
-    (i32.store offset=60 (local.get $entry) (local.get $cursor))
-    (i32.store offset=72 (local.get $entry) (select (i32.const 1) (i32.const 2) (local.get $cursor)))
-    (i32.const 1))
-
-  (func (export "tree_walk_find_next") (param $handle i64) (result i64)
+  ;; The filter threw: the newest frame ends without a result.
+  (func (export "tree_walker_abort") (param $walker i64) (result i32)
     (local $entry i32)
     (call $beginOperation)
-    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 72)))
-    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
-    (if (i32.eq (i32.load offset=72 (local.get $entry)) (i32.const 2))
-      (then (return (i64.const 0))))
-    (if (i32.ne (i32.load offset=72 (local.get $entry)) (i32.const 1))
-      (then (call $continuationError) (return (i64.const 0))))
-    (if (i64.ne (i64.load offset=24 (local.get $entry)) (i64.const 0))
-      (then (call $continuationError) (return (i64.const 0))))
-    (i32.store offset=52 (local.get $entry) (i32.load offset=60 (local.get $entry)))
-    (call $continuationClaim (local.get $entry)))
-
-  (func (export "tree_walk_find_complete") (param $handle i64) (param $token i64)
-    (param $matched i32) (result i32)
-    (local $entry i32) (local $cursor i32)
-    (call $beginOperation)
-    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 72)))
+    (local.set $entry (call $walkerRequire (local.get $walker)))
     (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (if (i32.ne (i32.load offset=72 (local.get $entry)) (i32.const 1))
-      (then (call $continuationError) (return (i32.const 0))))
-    (if (i32.eqz (call $continuationComplete (local.get $entry) (local.get $token)))
-      (then (return (i32.const 0))))
-    (local.set $cursor (i32.load offset=52 (local.get $entry)))
-    (if (local.get $matched)
-      (then (i32.store offset=64 (local.get $entry) (local.get $cursor)) (local.set $cursor (i32.const 0)))
-      (else (local.set $cursor (i32.load (local.get $cursor)))))
-    (i32.store offset=52 (local.get $entry) (i32.const 0))
-    (i32.store offset=60 (local.get $entry) (local.get $cursor))
-    (if (i32.eqz (local.get $cursor)) (then (i32.store offset=72 (local.get $entry) (i32.const 2))))
+    (if (i32.eqz (i32.load offset=60 (local.get $entry)))
+      (then
+        (call $setErrorRaw (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036e3a6d) (i32.const 58))
+        (return (i32.const 0))))
+    (call $walkerPop (local.get $entry))
     (i32.const 1))
 
-  (func (export "tree_walk_result") (param $handle i64) (param $backwards i32) (result i64)
-    (local $entry i32) (local $record i32) (local $candidate i64) (local $found i32)
-    (local $atRoot i32) (local $current i32)
-    (call $beginOperation)
-    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 72)))
-    (if (i32.eqz (local.get $entry)) (then (return (i64.const 0))))
-    (if (i32.ne (i32.load offset=72 (local.get $entry)) (i32.const 2))
-      (then (call $continuationError) (return (i64.const 0))))
-    (local.set $atRoot (i32.load offset=68 (local.get $entry)))
-    (local.set $current (i32.load offset=64 (local.get $entry)))
-    (local.set $record (i32.load offset=44 (local.get $entry)))
-    ;; A missing current node has index -1 for next and previous, whereas root
-    ;; has index -1 for next and entries.length for previous.
-    (if (i32.and (local.get $atRoot) (i32.eqz (local.get $backwards)))
-      (then (local.set $found (i32.const 1))))
-    (block $done (loop $entries
-      (br_if $done (i32.eqz (local.get $record)))
-      (if (i32.and (i32.and (i32.eqz (local.get $atRoot)) (i32.eqz (local.get $found)))
-        (i32.eq (local.get $record) (local.get $current)))
-        (then
-          (if (local.get $backwards) (then (return (local.get $candidate))))
-          (local.set $found (i32.const 1)))
-        (else
-          (if (i32.eq (i32.load offset=16 (local.get $record)) (i32.const 1))
-            (then
-              (if (i32.and (i32.eqz (local.get $backwards)) (local.get $found))
-                (then (return (i64.load offset=8 (local.get $record)))))
-              (if (i32.or (local.get $backwards) (i64.eqz (local.get $candidate)))
-                (then (local.set $candidate (i64.load offset=8 (local.get $record)))))))))
-      (local.set $record (i32.load (local.get $record)))
-      (br $entries)))
-    (if (result i64) (local.get $backwards)
-      (then (select (local.get $candidate) (i64.const 0) (local.get $atRoot)))
-      (else (select (i64.const 0) (local.get $candidate) (local.get $found)))))
-
-  (func (export "tree_walk_release") (param $handle i64) (result i32)
-    (local $entry i32) (local $record i32) (local $next i32)
-    (call $beginOperation)
-    (local.set $entry (call $continuationRequire (local.get $handle) (i32.const 72)))
+  (func (export "tree_walker_release") (param $walker i64) (result i32)
+    (local $entry i32)
+    (call $beginOperationDeferringCollection)
+    (local.set $entry (call $walkerRequire (local.get $walker)))
     (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
-    (block $done (loop $pending
-      (br_if $done (i32.eqz (i32.load offset=40 (local.get $entry))))
-      (call $treeWalkPop (local.get $entry))
-      (br $pending)))
-    (local.set $record (i32.load offset=44 (local.get $entry)))
-    (block $done (loop $visited
-      (br_if $done (i32.eqz (local.get $record)))
-      (local.set $next (i32.load (local.get $record)))
-      (call $free (local.get $record))
-      (local.set $record (local.get $next)) (br $visited)))
+    (block $done (loop $frames
+      (br_if $done (i32.eqz (i32.load offset=60 (local.get $entry))))
+      (call $walkerPop (local.get $entry))
+      (br $frames)))
+    (drop (call $nodeReleaseReference (i64.load offset=40 (local.get $entry))))
+    (drop (call $nodeReleaseReference (i64.load offset=48 (local.get $entry))))
     (call $continuationRelease (local.get $entry))
     (i32.const 1))
+
+  (func $walkerPop (param $entry i32)
+    (local $frame i32)
+    (local.set $frame (i32.load offset=60 (local.get $entry)))
+    (i32.store offset=60 (local.get $entry) (i32.load (local.get $frame)))
+    (call $free (local.get $frame)))
+
+  ;; The traversal of the newest frame ended with $result (0 for null): a
+  ;; result becomes the current node.
+  (func $walkerDone (param $entry i32) (param $result i64) (result i32)
+    (if (i64.ne (local.get $result) (i64.const 0)) (then (call $walkerCurrent (local.get $entry) (local.get $result))))
+    (i64.store offset=64 (local.get $entry) (local.get $result))
+    (call $walkerPop (local.get $entry))
+    (global.get $TREE_WALKER_DONE))
+
+  ;; Filters $node for the newest frame (DOM "filter"): a node whose type
+  ;; whatToShow leaves out is skipped at once (1, the decision in result12);
+  ;; else the frame waits for the host (0). An older frame that waits makes
+  ;; the filter active: an InvalidStateError (-1).
+  (func $walkerFilter (param $entry i32) (param $frame i32) (param $node i64) (result i32)
+    (local $older i32) (local $type i32)
+    (local.set $older (i32.load (local.get $frame)))
+    (block $none (loop $frames
+      (br_if $none (i32.eqz (local.get $older)))
+      (if (i32.load offset=16 (local.get $older))
+        (then
+          (call $walkerPop (local.get $entry))
+          (call $setErrorRaw (global.get $ERROR_KIND_INVALID_STATE) (i32.const 0x036e3a20) (i32.const 77))
+          (return (i32.const -1))))
+      (local.set $older (i32.load (local.get $older)))
+      (br $frames)))
+    (local.set $type (i32.load (call $requireNode (local.get $node))))
+    (if (i32.eqz (i32.and (i32.load offset=56 (local.get $entry))
+          (i32.shl (i32.const 1) (i32.sub (local.get $type) (i32.const 1)))))
+      (then
+        (i32.store offset=12 (local.get $frame) (global.get $TREE_WALKER_SKIP))
+        (return (i32.const 1))))
+    (i64.store offset=48 (local.get $frame) (local.get $node))
+    (i32.store offset=16 (local.get $frame) (i32.const 1))
+    (i32.const 0))
+
+  ;; Runs the newest frame's algorithm (DOM 6.2) from its state until it
+  ;; ends (TREE_WALKER_DONE, its result in answer64), waits for the host's
+  ;; filter (TREE_WALKER_FILTER) or fails (0 with the error). Each step is a
+  ;; state; a step that filters names the state that its decision resumes.
+  ;; The variables live in the frame: N node24, S sibling32, T temporary40,
+  ;; R result12.
+  (func $walkerRun (param $entry i32) (result i32)
+    (local $frame i32) (local $operation i32) (local $state i32) (local $next i32) (local $filtered i32)
+    (local $node i64) (local $sibling i64) (local $temporary i64) (local $root i64) (local $current i64)
+    (local $forward i32) (local $result i32)
+    (local.set $frame (i32.load offset=60 (local.get $entry)))
+    (local.set $operation (i32.load offset=4 (local.get $frame)))
+    (local.set $root (i64.load offset=40 (local.get $entry)))
+    (local.set $current (i64.load offset=48 (local.get $entry)))
+    ;; Forward: firstChild, nextSibling and nextNode.
+    (local.set $forward (i32.or (i32.eq (local.get $operation) (global.get $TREE_WALKER_FIRST_CHILD))
+      (i32.or (i32.eq (local.get $operation) (global.get $TREE_WALKER_NEXT_SIBLING))
+        (i32.eq (local.get $operation) (global.get $TREE_WALKER_NEXT_NODE)))))
+    (local.set $state (i32.load offset=8 (local.get $frame)))
+    (local.set $node (i64.load offset=24 (local.get $frame)))
+    (local.set $sibling (i64.load offset=32 (local.get $frame)))
+    (local.set $temporary (i64.load offset=40 (local.get $frame)))
+    (local.set $result (i32.load offset=12 (local.get $frame)))
+    (loop $steps
+      ;; $next >= 100 filters $node, then resumes at $next - 100.
+      (local.set $next (i32.const -1))
+      (block $step
+        ;; parentNode: 0 start; 1 climb; 2 decided.
+        (if (i32.eq (local.get $operation) (global.get $TREE_WALKER_PARENT_NODE))
+          (then
+            (if (i32.eqz (local.get $state))
+              (then (local.set $node (local.get $current)) (local.set $next (i32.const 1)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 1))
+              (then
+                (if (i32.or (i64.eqz (local.get $node)) (i64.eq (local.get $node) (local.get $root)))
+                  (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+                (local.set $node (call $walkerLink (local.get $node) (global.get $nodeParentOffset)))
+                (if (i64.eqz (local.get $node)) (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+                (local.set $next (i32.const 102)) (br $step)))
+            (if (i32.eq (local.get $result) (global.get $TREE_WALKER_ACCEPT))
+              (then (return (call $walkerDone (local.get $entry) (local.get $node)))))
+            (local.set $next (i32.const 1)) (br $step)))
+        ;; firstChild and lastChild ("traverse children"): 0 start; 1 the
+        ;; main loop filters N; 2 decided; 3 climb to a sibling.
+        (if (i32.or (i32.eq (local.get $operation) (global.get $TREE_WALKER_FIRST_CHILD))
+              (i32.eq (local.get $operation) (global.get $TREE_WALKER_LAST_CHILD)))
+          (then
+            (if (i32.eqz (local.get $state))
+              (then
+                (local.set $node (call $walkerLink (local.get $current)
+                  (select (global.get $nodeFirstChildOffset) (global.get $nodeLastChildOffset) (local.get $forward))))
+                (if (i64.eqz (local.get $node)) (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+                (local.set $next (i32.const 1)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 1)) (then (local.set $next (i32.const 102)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 2))
+              (then
+                (if (i32.eq (local.get $result) (global.get $TREE_WALKER_ACCEPT))
+                  (then (return (call $walkerDone (local.get $entry) (local.get $node)))))
+                (if (i32.eq (local.get $result) (global.get $TREE_WALKER_SKIP))
+                  (then
+                    (local.set $sibling (call $walkerLink (local.get $node)
+                      (select (global.get $nodeFirstChildOffset) (global.get $nodeLastChildOffset) (local.get $forward))))
+                    (if (i64.ne (local.get $sibling) (i64.const 0))
+                      (then (local.set $node (local.get $sibling)) (local.set $next (i32.const 1)) (br $step)))))
+                (local.set $next (i32.const 3)) (br $step)))
+            (local.set $sibling (call $walkerLink (local.get $node)
+              (select (global.get $nodeNextSiblingOffset) (global.get $nodePreviousSiblingOffset) (local.get $forward))))
+            (if (i64.ne (local.get $sibling) (i64.const 0))
+              (then (local.set $node (local.get $sibling)) (local.set $next (i32.const 1)) (br $step)))
+            (local.set $temporary (call $walkerLink (local.get $node) (global.get $nodeParentOffset)))
+            (if (i32.or (i64.eqz (local.get $temporary))
+                  (i32.or (i64.eq (local.get $temporary) (local.get $root)) (i64.eq (local.get $temporary) (local.get $current))))
+              (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+            (local.set $node (local.get $temporary))
+            (local.set $next (i32.const 3)) (br $step)))
+        ;; previousSibling and nextSibling ("traverse siblings"): 0 start; 1
+        ;; the outer loop; 2 the sibling loop filters S; 3 decided; 4 climb;
+        ;; 5 the parent decided.
+        (if (i32.or (i32.eq (local.get $operation) (global.get $TREE_WALKER_PREVIOUS_SIBLING))
+              (i32.eq (local.get $operation) (global.get $TREE_WALKER_NEXT_SIBLING)))
+          (then
+            (if (i32.eqz (local.get $state))
+              (then
+                (local.set $node (local.get $current))
+                (if (i64.eq (local.get $node) (local.get $root)) (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+                (local.set $next (i32.const 1)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 1))
+              (then
+                (local.set $sibling (call $walkerLink (local.get $node)
+                  (select (global.get $nodeNextSiblingOffset) (global.get $nodePreviousSiblingOffset) (local.get $forward))))
+                (local.set $next (i32.const 2)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 2))
+              (then
+                (if (i64.eqz (local.get $sibling)) (then (local.set $next (i32.const 4)) (br $step)))
+                (local.set $node (local.get $sibling))
+                (local.set $next (i32.const 103)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 3))
+              (then
+                (if (i32.eq (local.get $result) (global.get $TREE_WALKER_ACCEPT))
+                  (then (return (call $walkerDone (local.get $entry) (local.get $node)))))
+                (local.set $sibling (call $walkerLink (local.get $node)
+                  (select (global.get $nodeFirstChildOffset) (global.get $nodeLastChildOffset) (local.get $forward))))
+                (if (i32.or (i32.eq (local.get $result) (global.get $TREE_WALKER_REJECT)) (i64.eqz (local.get $sibling)))
+                  (then
+                    (local.set $sibling (call $walkerLink (local.get $node)
+                      (select (global.get $nodeNextSiblingOffset) (global.get $nodePreviousSiblingOffset) (local.get $forward))))))
+                (local.set $next (i32.const 2)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 4))
+              (then
+                (local.set $node (call $walkerLink (local.get $node) (global.get $nodeParentOffset)))
+                (if (i32.or (i64.eqz (local.get $node)) (i64.eq (local.get $node) (local.get $root)))
+                  (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+                (local.set $next (i32.const 105)) (br $step)))
+            (if (i32.eq (local.get $result) (global.get $TREE_WALKER_ACCEPT))
+              (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+            (local.set $next (i32.const 1)) (br $step)))
+        ;; previousNode: 0 start; 1 the outer loop; 2 the sibling loop
+        ;; filters S; 3 descend to the last child while not rejected; 4 the
+        ;; deepest node decided; 5 climb; 6 the parent decided.
+        (if (i32.eq (local.get $operation) (global.get $TREE_WALKER_PREVIOUS_NODE))
+          (then
+            (if (i32.eqz (local.get $state)) (then (local.set $node (local.get $current)) (local.set $next (i32.const 1)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 1))
+              (then
+                (if (i64.eq (local.get $node) (local.get $root)) (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+                (local.set $sibling (call $walkerLink (local.get $node) (global.get $nodePreviousSiblingOffset)))
+                (local.set $next (i32.const 2)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 2))
+              (then
+                (if (i64.eqz (local.get $sibling)) (then (local.set $next (i32.const 5)) (br $step)))
+                (local.set $node (local.get $sibling))
+                (local.set $next (i32.const 103)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 3))
+              (then
+                (local.set $temporary (call $walkerLink (local.get $node) (global.get $nodeLastChildOffset)))
+                (if (i32.and (i32.ne (local.get $result) (global.get $TREE_WALKER_REJECT)) (i64.ne (local.get $temporary) (i64.const 0)))
+                  (then (local.set $node (local.get $temporary)) (local.set $next (i32.const 103)) (br $step)))
+                (if (i32.eq (local.get $result) (global.get $TREE_WALKER_ACCEPT))
+                  (then (return (call $walkerDone (local.get $entry) (local.get $node)))))
+                (local.set $sibling (call $walkerLink (local.get $node) (global.get $nodePreviousSiblingOffset)))
+                (local.set $next (i32.const 2)) (br $step)))
+            (if (i32.eq (local.get $state) (i32.const 5))
+              (then
+                (local.set $temporary (call $walkerLink (local.get $node) (global.get $nodeParentOffset)))
+                (if (i32.or (i64.eq (local.get $node) (local.get $root)) (i64.eqz (local.get $temporary)))
+                  (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+                (local.set $node (local.get $temporary))
+                (local.set $next (i32.const 106)) (br $step)))
+            (if (i32.eq (local.get $result) (global.get $TREE_WALKER_ACCEPT))
+              (then (return (call $walkerDone (local.get $entry) (local.get $node)))))
+            (local.set $next (i32.const 1)) (br $step)))
+        ;; nextNode: 0 start; 1 descend to the first child while not
+        ;; rejected; 2 the child decided; 3 find the next sibling of N or of
+        ;; an ancestor; 4 the sibling decided. A climb past the tree's top
+        ;; ends with null, as Blink's does.
+        (if (i32.eqz (local.get $state))
+          (then
+            (local.set $node (local.get $current))
+            (local.set $result (global.get $TREE_WALKER_ACCEPT))
+            (local.set $next (i32.const 1)) (br $step)))
+        (if (i32.eq (local.get $state) (i32.const 1))
+          (then
+            (local.set $temporary (call $walkerLink (local.get $node) (global.get $nodeFirstChildOffset)))
+            (if (i32.and (i32.ne (local.get $result) (global.get $TREE_WALKER_REJECT)) (i64.ne (local.get $temporary) (i64.const 0)))
+              (then (local.set $node (local.get $temporary)) (local.set $next (i32.const 102)) (br $step)))
+            (local.set $next (i32.const 3)) (br $step)))
+        (if (i32.eq (local.get $state) (i32.const 2))
+          (then
+            (if (i32.eq (local.get $result) (global.get $TREE_WALKER_ACCEPT))
+              (then (return (call $walkerDone (local.get $entry) (local.get $node)))))
+            (local.set $next (i32.const 1)) (br $step)))
+        (if (i32.eq (local.get $state) (i32.const 3))
+          (then
+            (local.set $temporary (local.get $node))
+            (block $found (loop $climb
+              (if (i32.or (i64.eqz (local.get $temporary)) (i64.eq (local.get $temporary) (local.get $root)))
+                (then (return (call $walkerDone (local.get $entry) (i64.const 0)))))
+              (local.set $sibling (call $walkerLink (local.get $temporary) (global.get $nodeNextSiblingOffset)))
+              (if (i64.ne (local.get $sibling) (i64.const 0))
+                (then (local.set $node (local.get $sibling)) (br $found)))
+              (local.set $temporary (call $walkerLink (local.get $temporary) (global.get $nodeParentOffset)))
+              (br $climb)))
+            (local.set $next (i32.const 104)) (br $step)))
+        (if (i32.eq (local.get $result) (global.get $TREE_WALKER_ACCEPT))
+          (then (return (call $walkerDone (local.get $entry) (local.get $node)))))
+        (local.set $next (i32.const 1)))
+      (if (global.get $errorKind) (then (call $walkerPop (local.get $entry)) (return (i32.const 0))))
+      (if (i32.lt_s (local.get $next) (i32.const 100))
+        (then (local.set $state (local.get $next)) (br $steps)))
+      (local.set $state (i32.sub (local.get $next) (i32.const 100)))
+      (local.set $filtered (call $walkerFilter (local.get $entry) (local.get $frame) (local.get $node)))
+      (if (i32.lt_s (local.get $filtered) (i32.const 0)) (then (return (i32.const 0))))
+      (if (local.get $filtered)
+        (then (local.set $result (i32.load offset=12 (local.get $frame))) (br $steps)))
+      ;; The frame waits for the host's filter: it keeps its variables.
+      (i32.store offset=8 (local.get $frame) (local.get $state))
+      (i64.store offset=24 (local.get $frame) (local.get $node))
+      (i64.store offset=32 (local.get $frame) (local.get $sibling))
+      (i64.store offset=40 (local.get $frame) (local.get $temporary))
+      (return (global.get $TREE_WALKER_FILTER)))
+    (unreachable))

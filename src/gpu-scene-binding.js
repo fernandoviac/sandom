@@ -10,6 +10,10 @@ const GPU_IMAGE_FLAG = layoutConstants('GPU_IMAGE_FLAG_', ['GPU_TEXTURE', 'GLYPH
   'UNAVAILABLE']);
 const GPU_FRAME_ENTRY = layoutConstants('GPU_FRAME_ENTRY_', ['SIZE', 'RESOURCE', 'REQUEST', 'REQUESTED']);
 const GPU_FRAME_REQUEST = layoutConstants('GPU_FRAME_REQUEST_', ['ATLAS', 'IMAGE']);
+const GPU_FRAME_INPUT = layoutConstants('GPU_FRAME_INPUT_', ['SIZE', 'TARGET', 'QUAD', 'TILE_CLEAR', 'PATH_MASK', 'FLAGS',
+  'READBACK_FORMAT', 'COMPARISON', 'COMPARISON_SEQUENCE', 'CANDIDATE', 'COMPARISON_TOKEN', 'CLEAR']);
+const GPU_FRAME_FLAG = layoutConstants('GPU_FRAME_FLAG_', ['READBACK', 'WORKING_CLEAR']);
+const GPU_FRAME_RECORD = layoutConstants('GPU_FRAME_RECORD_', ['UNSUPPORTED', 'ABSENT_IMAGE', 'READBACK_FULL']);
 const emptyBytes = new Uint8Array(0);
 const emptyConversion = new Float32Array(20);
 
@@ -28,13 +32,27 @@ export function createGpuSceneResources(gpu, width, height, colorFormat) {
     }
     return handle;
   }
-  function transport(prefix, arrays) {
+  // The image records and the input of one frame: each lives until
+  // gpu_frame_record has recorded the frame.
+  const frameAllocations = [];
+  function frameAllocation(length) {
+    const pointer = core.abi_malloc(Math.max(1, length));
+    if (pointer === 0) throw new Error(`renderer-core could not allocate ${length} bytes of a frame record`);
+    frameAllocations.push(pointer);
+    return new DataView(core.memory.buffer, pointer, Math.max(1, length));
+  }
+  function releaseFrameAllocations() {
+    for (const pointer of frameAllocations.splice(0)) core.abi_free(pointer);
+  }
+  // Copies `arrays` after a zeroed prefix into the stream input, or with
+  // `allocate` into memory of its own.
+  function transport(prefix, arrays, allocate = gpu.input) {
     const spans = arrays.map(array => ({
       buffer: array.buffer, offset: array.byteOffset, length: array.byteLength,
       native: array.buffer === core.memory.buffer,
     }));
     const length = spans.reduce((sum, span) => sum + span.length, prefix);
-    const view = gpu.input(length);
+    const view = allocate(length);
     const bytes = new Uint8Array(core.memory.buffer, view.byteOffset, length);
     bytes.fill(0, 0, prefix);
     let offset = prefix;
@@ -75,7 +93,7 @@ export function createGpuSceneResources(gpu, width, height, colorFormat) {
   }
   // Writes the image record of one image entry (gpu-frame.watpart).
   function flagRecord(flag) {
-    const view = gpu.input(GPU_IMAGE.SIZE);
+    const view = frameAllocation(GPU_IMAGE.SIZE);
     new Uint8Array(core.memory.buffer, view.byteOffset, GPU_IMAGE.SIZE).fill(0);
     view.setUint32(GPU_IMAGE.FLAGS, flag, true);
     return view.byteOffset;
@@ -89,7 +107,7 @@ export function createGpuSceneResources(gpu, width, height, colorFormat) {
       ? { uniformData: emptyConversion, upload: null }
       : resources.imageConversionFor(image);
     const upload = conversion.upload;
-    const { view, pointers } = transport(GPU_IMAGE.SIZE, [conversion.uniformData, upload?.data ?? emptyBytes]);
+    const { view, pointers } = transport(GPU_IMAGE.SIZE, [conversion.uniformData, upload?.data ?? emptyBytes], frameAllocation);
     view.setUint32(GPU_IMAGE.FLAGS, (image.kind === 'gpu-texture' ? GPU_IMAGE_FLAG.GPU_TEXTURE : 0) |
       (image.kind === 'color-glyph-cache-page' ? GPU_IMAGE_FLAG.GLYPH_PAGE : 0) |
       (image.contentsOpaque === true ? GPU_IMAGE_FLAG.OPAQUE : 0) |
@@ -106,15 +124,13 @@ export function createGpuSceneResources(gpu, width, height, colorFormat) {
     return view.byteOffset;
   }
   return {
-    begin() { core.gpu_scene_begin(stream); },
     end(submitted) { core.gpu_scene_end(stream, submitted ? 1 : 0); gpu.execute(); },
-    resourceEncoder() { return core.gpu_scene_resource_encoder(stream); },
-    detachedEncoder() { return core.gpu_groups_detached_encoder(stream); },
     planPointer,
-    // Forms the draw sequence and uploads its instances. Returns the entry
-    // count and whether a clip of the frame carries an SVG path mask.
-    sequence(plan, textThickening) {
-      const count = core.gpu_frame_sequence(stream, plan, textThickening.lightInk, textThickening.darkInk);
+    // Begins the scene and forms the draw sequence (gpu_frame_prepare).
+    // Returns the entry count and whether the frame reads the path-mask
+    // atlas.
+    prepare(plan, textThickening) {
+      const count = core.gpu_frame_prepare(stream, plan, textThickening.lightInk, textThickening.darkInk);
       if (count < 0) {
         throw new RangeError(`raster plan payload of record ${core.gpu_frame_failure_record(stream)} ends at ` +
           `${core.gpu_frame_failure_value(stream)}, outside its region or word alignment`);
@@ -122,13 +138,8 @@ export function createGpuSceneResources(gpu, width, height, colorFormat) {
       gpu.execute();
       return { count, pathMaskInUse: core.gpu_frame_path_mask(stream) !== 0 };
     },
-    beginGroups(plan, encoder, target, pass, quad, atlas, maxExtent, damagePointer, damageCount) {
-      core.gpu_groups_begin(stream, plan, encoder, gpu.importResource(target), pass,
-        gpu.importResource(quad), gpu.importResource(atlas), maxExtent, damagePointer, damageCount);
-    },
-    // Supplies each entry's atlas texture or image record, then records
-    // its group step and draw.
-    drawEntries(count, resources) {
+    // Fetches the object of each entry: its atlas texture or image record.
+    fetchEntries(count, resources) {
       for (let entry = 0; entry < count; entry++) {
         const at = core.gpu_frame_entries(stream) + entry * GPU_FRAME_ENTRY.SIZE;
         const fields = new DataView(core.memory.buffer, at, GPU_FRAME_ENTRY.SIZE);
@@ -144,18 +155,51 @@ export function createGpuSceneResources(gpu, width, height, colorFormat) {
           handle = imageRecord(resources.resolvedImages?.get(resource), resource, resources);
         }
         new DataView(core.memory.buffer, at, GPU_FRAME_ENTRY.SIZE).setUint32(GPU_FRAME_ENTRY.RESOURCE, handle, true);
-        const status = core.gpu_frame_draw_entry(stream, entry);
-        gpu.execute();
-        if (status === 0) continue;
-        const record = core.gpu_frame_failure_record(stream);
-        const value = core.gpu_frame_failure_value(stream);
-        if (status === 1) {
-          throw new Error(`render: unknown raster-plan record kind 0x${(value & 65535).toString(16)} at index ${record}`);
-        }
-        throw new Error(`native CMD_IMAGE resource ${value} is absent from the host image map`);
       }
     },
-    finishGroups() { core.gpu_groups_finish(stream); gpu.execute(); },
+    // Records the frame (gpu_frame_record) of raster frame `frame` with the
+    // imported objects, the clear color and the readback request. Returns
+    // the readback slot (0 without a readback), the candidate result and
+    // the comparison token.
+    record(frame, objects) {
+      try {
+        // The pointer outlives memory growth; a view of it does not.
+        const pointer = frameAllocation(GPU_FRAME_INPUT.SIZE).byteOffset;
+        const target = gpu.importResource(objects.target);
+        const quad = gpu.importResource(objects.quad);
+        const tileClear = gpu.importResource(objects.tileClear);
+        const pathMask = gpu.importResource(objects.pathMask);
+        const input = new DataView(core.memory.buffer, pointer, GPU_FRAME_INPUT.SIZE);
+        new Uint8Array(core.memory.buffer, pointer, GPU_FRAME_INPUT.SIZE).fill(0);
+        input.setUint32(GPU_FRAME_INPUT.TARGET, target, true);
+        input.setUint32(GPU_FRAME_INPUT.QUAD, quad, true);
+        input.setUint32(GPU_FRAME_INPUT.TILE_CLEAR, tileClear, true);
+        input.setUint32(GPU_FRAME_INPUT.PATH_MASK, pathMask, true);
+        input.setUint32(GPU_FRAME_INPUT.FLAGS, (objects.readbackFormat === null ? 0 : GPU_FRAME_FLAG.READBACK) |
+          (objects.workingClear ? GPU_FRAME_FLAG.WORKING_CLEAR : 0), true);
+        input.setUint32(GPU_FRAME_INPUT.READBACK_FORMAT, objects.readbackFormat ?? 0, true);
+        input.setUint32(GPU_FRAME_INPUT.COMPARISON, objects.comparison?.state ?? 0, true);
+        input.setUint32(GPU_FRAME_INPUT.COMPARISON_SEQUENCE, objects.frameSequence ?? 0, true);
+        objects.clear.forEach((channel, index) => input.setFloat64(GPU_FRAME_INPUT.CLEAR + index * 8, channel, true));
+        const slot = core.gpu_frame_record(stream, frame.pointer, pointer);
+        const output = new DataView(core.memory.buffer, pointer, GPU_FRAME_INPUT.SIZE);
+        const candidate = output.getUint32(GPU_FRAME_INPUT.CANDIDATE, true);
+        const comparisonToken = output.getUint32(GPU_FRAME_INPUT.COMPARISON_TOKEN, true);
+        if (slot < 0) {
+          const record = core.gpu_frame_failure_record(stream);
+          const value = core.gpu_frame_failure_value(stream);
+          if (slot === GPU_FRAME_RECORD.UNSUPPORTED) {
+            throw new Error(`render: unknown raster-plan record kind 0x${(value & 65535).toString(16)} at index ${record}`);
+          }
+          if (slot === GPU_FRAME_RECORD.ABSENT_IMAGE) throw new Error(`native CMD_IMAGE resource ${value} is absent from the host image map`);
+          throw new Error("GPU readback ring has 4 outstanding frames; finish a readback before submitting another");
+        }
+        gpu.execute();
+        return { slot, candidate, comparisonToken };
+      } finally {
+        releaseFrameAllocations();
+      }
+    },
     takeFrameUniformBuffer: uniform,
     writeUniform,
     takeScratchTexture(usage, textureWidth = width, textureHeight = height) {

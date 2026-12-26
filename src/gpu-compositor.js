@@ -10,7 +10,7 @@ import { createGpuBinding } from "./gpu-binding.js";
 import { createGpuPipelineLibrary } from "./gpu-pipeline-library.js";
 import { shapeFontText } from "./shaping.js";
 import { decodeWebFont } from "./web-font.js";
-import { instantiateRendererCore } from "./wasm/renderer-core-binary.js";
+import { rendererHelperCore } from "./wasm/renderer-helper-core.js";
 import { layoutConstant } from "./wasm/layout-table.js";
 
 const COMPOSITOR_LAYER_TEXTURE = layoutConstant("COMPOSITOR_LAYER_TEXTURE");
@@ -31,7 +31,6 @@ const FIELD = Object.freeze(Object.fromEntries([
   "COMPOSE_CLEAR_COLOR", "COMPOSE_LAYERS", "COMPOSE_LAYER_SIZE", "COMPOSE_LAYER_HANDLE", "COMPOSE_LAYER_SOURCE",
 ].map((name) => [name, layoutConstant(`COMPOSITOR_${name}`)])));
 
-let compositorCore;
 
 const IDENTITY_TRANSFORM = Object.freeze({
   a: 1,
@@ -266,7 +265,7 @@ export async function createGpuCompositor(options) {
   }
 
   const library = await createGpuPipelineLibrary(device, "rgba16float");
-  const core = compositorCore ??= instantiateRendererCore().exports;
+  const core = rendererHelperCore();
   const gpu = createGpuBinding(core, device, { label: "compositor", pipeline: library.pipeline });
   const compositorState = core.gpu_compositor_create(gpu.stream);
   gpu.execute();

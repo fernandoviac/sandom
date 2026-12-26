@@ -6,6 +6,7 @@
 // record to the result callback.
 import { composeShaderBytes } from "./shaders/compose.js";
 import { layoutConstant } from "./wasm/layout-table.js";
+import { gpuRefusalError } from "./gpu-capabilities.js";
 
 const constant = (name) => layoutConstant(`GPU_COMPARISON_${name}`);
 const ERROR = Object.freeze(Object.fromEntries(["CODE", "OBSERVED", "LIMIT"].map((name) => [name, constant(`ERROR_${name}`)])));
@@ -68,6 +69,7 @@ export function createGpuFrameComparison(binding, {
   const state = core.gpu_comparison_create(binding.stream, shader.pointer, shader.length, width, height, FORMATS[format],
     tileSize, historySlots, ringDepth, POLICIES[policy], budget, device.limits.maxStorageBufferBindingSize,
     device.limits.maxBufferSize, device.limits.maxComputeWorkgroupsPerDimension, firstEpoch, skipped);
+  if (state === 0) throw gpuRefusalError(core, binding.stream, 'frame comparison');
   const refusal = errorOf(core, state);
   if (refusal !== null) {
     core.gpu_comparison_destroy(state);
@@ -182,7 +184,17 @@ export function createGpuFrameComparison(binding, {
     // Requests the record map; call it after the candidate's encoder
     // submission is recorded and before the next candidate.
     submit() {
-      const token = core.gpu_comparison_submit(state);
+      this.track(core.gpu_comparison_submit(state));
+    },
+    // The owner state, for renderer-core's frame recording
+    // (gpu_frame_record), which records the candidate and the submission.
+    state,
+    // The result of a candidate code that gpu_frame_record wrote.
+    candidateStatus(code) {
+      return CANDIDATE.get(code);
+    },
+    // Follows the record map of comparison token `token` (0 for none).
+    track(token) {
       if (token === 0) return;
       outstanding.add(token);
       binding.completion(token, {

@@ -1,111 +1,80 @@
-import {
-  addImplicitKeyframes,
-  animationKeyframeContext,
-  canonicalizeAnimationKeyframes,
-  recordUnanimatedProperty,
-} from "./style.js";
 import { parseCSSEasing, serializeAnimationEasing } from "../dom-wasm/easing.js";
+import { concealHostState } from "./host-slots.js";
 import {
-  ANIMATION_DEPENDENCY_CUSTOM,
   animationComputedTiming,
   animationProperty,
   animationPropertyName,
-  AnimationValue,
   animationValueFromText,
-  recordKeyframesFollowElement,
   deferAnimationBinding,
   arrangeKeyframes,
   keyframePropertyNames,
   isAnimationDependency,
   normalizeAnimationOffsets,
-  setAnimationDependency,
 } from "../dom-wasm/animation.js";
 import { addEventListener, dispatchEventFromScript, removeEventListener } from "./events.js";
+import { getEventHandler, setEventHandler } from "./event-handlers.js";
 import {
   installAnimationBindings,
   installCSSAnimationBindings,
   installCSSTransitionBindings,
-  createAnimationEffectBindings,
+  createAnimationEffectClass,
+  createKeyframeEffectClass,
 } from "./dom-bindings.generated.js";
 import { layoutConstant } from "../wasm/layout-table.js";
+import { defaultFontRegistry } from "../font-registry.js";
 import { documentTimeline, isDocumentTimeline } from "./document-clock.js";
-import { isPseudoElementTarget, PSEUDO_ELEMENT_NAMES } from "./pseudo-element-target.js";
+import { progressTimeline, ScrollTimeline } from "./scroll-timeline.js";
+import { animationTargetOf, isPseudoElementTarget, PSEUDO_ELEMENT_NAMES } from "./pseudo-element-target.js";
 
 // The codes that this file passes to or reads from WAT, by the names of
 // their WAT globals.
-const ANIMATION_ENUMERATION_PLAY_STATE = layoutConstant("ANIMATION_ENUMERATION_PLAY_STATE");
 const ANIMATION_TIMELINE_KIND_DOCUMENT = layoutConstant("ANIMATION_TIMELINE_KIND_DOCUMENT");
 const ANIMATION_TIMELINE_KIND_NONE = layoutConstant("ANIMATION_TIMELINE_KIND_NONE");
 const ACTION = Object.freeze(Object.fromEntries(["CANCEL_SILENTLY", "DECLARE", "PAUSE", "RESUME", "REJOIN_HOST", "LEAVE_HOST",
   "REJECT_FINISHED", "RESOLVE_FINISHED", "FRAME", "RESET_FINISHED", "CANCEL_THROUGH_ENGINE", "SEEK", "RESOLVE_READY",
   "RESET_READY", "REJECT_READY", "NOTIFY_FINISHED", "PEND_PAUSE"].map((name) => [name, layoutConstant(`ANIMATION_ACTION_${name}`)])));
-const PROMISE_SETTLING_ACTIONS = ACTION.RESOLVE_READY | ACTION.REJECT_READY | ACTION.RESOLVE_FINISHED |
-  ACTION.REJECT_FINISHED | ACTION.NOTIFY_FINISHED;
+const SETTLE = Object.freeze(Object.fromEntries(["RESET_READY", "RESET_FINISHED", "PEND_PAUSE", "REJOIN_HOST", "LEAVE_HOST",
+  "REJECT_FINISHED", "REJECT_READY", "RESOLVE_FINISHED", "NOTIFY_FINISHED", "FRAME", "RESOLVE_READY"]
+  .map((name) => [name, layoutConstant(`ANIMATION_SETTLE_${name}`)])));
+const SETTLEMENT = Object.freeze(Object.fromEntries(["SIZE", "KIND", "VALUE"]
+  .map((name) => [name, layoutConstant(`ANIMATION_SETTLEMENT_${name}`)])));
+const ANIMATION_SETTLEMENTS_EARLY = layoutConstant("ANIMATION_SETTLEMENTS_EARLY");
+const ANIMATION_SETTLEMENTS_LATE = layoutConstant("ANIMATION_SETTLEMENTS_LATE");
+// The settlements that settle a promise.
+const PROMISE_SETTLEMENTS = new Set([SETTLE.RESOLVE_READY, SETTLE.REJECT_READY, SETTLE.RESOLVE_FINISHED,
+  SETTLE.REJECT_FINISHED, SETTLE.NOTIFY_FINISHED]);
 const TIMING_DEFAULTS = Object.freeze(Object.fromEntries(["SIZE", "DURATION", "FILL"]
   .map((name) => [name, layoutConstant(`ANIMATION_TIMING_DEFAULTS_${name}`)])));
 const ORDER = Object.freeze(Object.fromEntries([
   "SIZE", "ELEMENT", "CLASS", "NAME_POSITION", "SEQUENCE", "GENERATION", "PROPERTY_POINTER", "PROPERTY_LENGTH", "PSEUDO",
   "TRANSITION", "CSS_ANIMATION", "SCRIPT",
 ].map((name) => [name, layoutConstant(`ANIMATION_ORDER_${name}`)])));
-const REPLACED = Object.freeze(Object.fromEntries(["SIZE", "HANDLE", "PROPERTIES", "END_DELAY", "FILL"]
-  .map((name) => [name, layoutConstant(`ANIMATION_REPLACED_${name}`)])));
 const U32 = Uint32Array.BYTES_PER_ELEMENT;
 const ANIMATION_ENUMERATION_FILL = layoutConstant("ANIMATION_ENUMERATION_FILL");
 const ANIMATION_ENUMERATION_REPLACE_STATE = layoutConstant("ANIMATION_ENUMERATION_REPLACE_STATE");
 const ANIMATION_CONTROL_CANCEL = layoutConstant("ANIMATION_CONTROL_CANCEL");
-const ANIMATION_CONTROL_SCROLL_PROGRESS = layoutConstant("ANIMATION_CONTROL_SCROLL_PROGRESS");
 const ANIMATION_CONTROL_CANCEL_GENERATION = layoutConstant("ANIMATION_CONTROL_CANCEL_GENERATION");
 const ANIMATION_CONTROL_ITERATION_DURATION = layoutConstant("ANIMATION_CONTROL_ITERATION_DURATION");
 const ANIMATION_CONTROL_PERSIST = layoutConstant("ANIMATION_CONTROL_PERSIST");
-const ANIMATION_CONTROL_RESOLVE_TIMELINE = layoutConstant("ANIMATION_CONTROL_RESOLVE_TIMELINE");
 const ANIMATION_CONTROL_PEND_TIMELINE = layoutConstant("ANIMATION_CONTROL_PEND_TIMELINE");
-const ANIMATION_CONTROL_COMMIT_PAUSE = layoutConstant("ANIMATION_CONTROL_COMMIT_PAUSE");
-const ANIMATION_VALUE_PLAYBACK_RATE = layoutConstant("ANIMATION_VALUE_PLAYBACK_RATE");
+const FRAME_TIMELINE_NONE = layoutConstant("FRAME_TIMELINE_NONE");
+const FRAME_TIMELINE_DOCUMENT = layoutConstant("FRAME_TIMELINE_DOCUMENT");
+const ANIMATION_VALUE_CURRENT_TIME = layoutConstant("ANIMATION_VALUE_CURRENT_TIME");
 const ANIMATION_VALUE_PLAY_STATE = layoutConstant("ANIMATION_VALUE_PLAY_STATE");
 const ANIMATION_VALUE_PROMISE_GENERATION = layoutConstant("ANIMATION_VALUE_PROMISE_GENERATION");
-const ANIMATION_VALUE_TRACK_GENERATION = layoutConstant("ANIMATION_VALUE_TRACK_GENERATION");
-const ANIMATION_VALUE_ENGINE_START_TIME = layoutConstant("ANIMATION_VALUE_ENGINE_START_TIME");
-const ANIMATION_VALUE_DURATION = layoutConstant("ANIMATION_VALUE_DURATION");
-const ANIMATION_VALUE_DELAY = layoutConstant("ANIMATION_VALUE_DELAY");
-const ANIMATION_VALUE_REVERSED = layoutConstant("ANIMATION_VALUE_REVERSED");
-const ANIMATION_VALUE_NEEDS_FRAME = layoutConstant("ANIMATION_VALUE_NEEDS_FRAME");
 const ANIMATION_VALUE_SCROLL_TIME = layoutConstant("ANIMATION_VALUE_SCROLL_TIME");
 const ANIMATION_VALUE_CONTROL_GENERATION = layoutConstant("ANIMATION_VALUE_CONTROL_GENERATION");
 const ANIMATION_VALUE_REPLACE_STATE = layoutConstant("ANIMATION_VALUE_REPLACE_STATE");
 const ANIMATION_VALUE_TIMELINE_PENDING = layoutConstant("ANIMATION_VALUE_TIMELINE_PENDING");
-const ANIMATION_VALUE_PENDING = layoutConstant("ANIMATION_VALUE_PENDING");
-const ANIMATION_VALUE_EFFECT_WITHHELD = layoutConstant("ANIMATION_VALUE_EFFECT_WITHHELD");
-const ANIMATION_VALUE_TRACK_ITERATIONS = layoutConstant("ANIMATION_VALUE_TRACK_ITERATIONS");
+const ANIMATION_CONTROL_COMMIT_PAUSE = layoutConstant("ANIMATION_CONTROL_COMMIT_PAUSE");
 const ANIMATION_PLAY_STATE_RUNNING = layoutConstant("ANIMATION_PLAY_STATE_RUNNING");
-const ANIMATION_PLAY_STATE_PAUSED = layoutConstant("ANIMATION_PLAY_STATE_PAUSED");
-const ANIMATION_PLAY_STATE_IDLE = layoutConstant("ANIMATION_PLAY_STATE_IDLE");
 const ANIMATION_PLAY_STATE_FINISHED = layoutConstant("ANIMATION_PLAY_STATE_FINISHED");
-const ANIMATION_REPLACE_STATE_REMOVED = layoutConstant("ANIMATION_REPLACE_STATE_REMOVED");
 
 const MEASUREMENT = Symbol.for("sandom.domCore.measurement");
-const animationFinalizer = new FinalizationRegistry(({ core, handle, keyframes }) => {
+const animationFinalizer = new FinalizationRegistry(({ core, handle }) => {
   core.status("animation_release", handle);
-  core.status("animation_keyframes_release", keyframes);
 });
 
-// A single NUL prefix tags a non-JSON number; doubling authored NUL prefixes
-// makes the transport reversible without reserving any authored object keys.
-// A canonical animation value travels whole under the key NUL, which no
-// keyframe member has.
-function encodeCanonicalNumber(_key, value) {
-  if (value instanceof AnimationValue) {
-    return { "\0": [value.propertyId, value.kind, value.tag, value.values, value.components, value.text] };
-  }
-  if (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0))) {
-    return `\0${Object.is(value, -0) ? "-0" : String(value)}`;
-  }
-  return typeof value === "string" && value.startsWith("\0") ? `\0${value}` : value;
-}
-function decodeCanonicalNumber(_key, value) {
-  if (value !== null && typeof value === "object" && Object.hasOwn(value, "\0")) return new AnimationValue(...value["\0"]);
-  if (typeof value !== "string" || !value.startsWith("\0")) return value;
-  return value.startsWith("\0\0") ? value.slice(1) : Number(value.slice(1));
-}
 // Animations created by script sort by creation in composite order.
 let nextAnimationSequence = 0;
 
@@ -140,15 +109,52 @@ function processKeyframes(keyframes) {
   }
   return result;
 }
-// A processed keyframe in the shape canonicalizeAnimationKeyframes reads:
-// absent members stay absent.
-function engineKeyframe({ offset, easing, composite, values }) {
-  return {
-    ...(offset === null ? {} : { offset }),
-    ...(easing === "linear" ? {} : { easing }),
-    ...(composite === "auto" ? {} : { composite }),
-    ...values,
-  };
+
+// The keyframes of a script animation encoded in the list form of
+// frame-script-animations.watpart: u32 0 and the keyframe count, then for
+// each keyframe its offset (NaN for null), easing and composite texts and
+// its property names and values as texts.
+const keyframeTextEncoder = new TextEncoder();
+function encodeScriptKeyframes(keyframes) {
+  // An offset converts as a Web IDL double: one that is no finite number
+  // throws, named as given (NaN is null in the encoding).
+  if (keyframes.some(({ offset }) => offset !== null && !Number.isFinite(Number(offset)))) {
+    throw new TypeError(`The keyframe offsets [${keyframes.map(({ offset }) => String(offset ?? null)).join(", ")}]: ` +
+      "A keyframe offset is not a finite number");
+  }
+  const parts = [];
+  let length = 0;
+  const u32 = (value) => { const bytes = new Uint8Array(4); new DataView(bytes.buffer).setUint32(0, value, true); parts.push(bytes); length += 4; };
+  const text = (value) => { const bytes = keyframeTextEncoder.encode(value); u32(bytes.length); parts.push(bytes); length += bytes.length; };
+  u32(0);
+  u32(keyframes.length);
+  for (const { offset, easing, composite, values } of keyframes) {
+    const bytes = new Uint8Array(8);
+    new DataView(bytes.buffer).setFloat64(0, offset === null ? NaN : Number(offset), true);
+    parts.push(bytes);
+    length += 8;
+    text(easing === "linear" ? "" : String(easing));
+    text(composite === "auto" ? "" : String(composite));
+    const names = Object.keys(values);
+    u32(names.length);
+    for (const name of names) {
+      text(name);
+      text(String(values[name]));
+    }
+  }
+  const encoded = new Uint8Array(length);
+  let at = 0;
+  for (const part of parts) {
+    encoded.set(part, at);
+    at += part.length;
+  }
+  return encoded;
+}
+// The keyframes argument `keyframes` of Element.animate encoded as
+// frame_script_animation_create reads it (processKeyframes,
+// encodeScriptKeyframes).
+export function encodeKeyframesArgument(keyframes) {
+  return encodeScriptKeyframes(processKeyframes(keyframes));
 }
 
 // Whether the animation-timeline value or timeline option `timeline` names
@@ -157,10 +163,55 @@ function isScrollTimeline(core, timeline) {
   return core.exports.animation_timeline_scroll_driven(...core.input(String(timeline))) !== 0;
 }
 
+// The Animation of each KeyframeEffect object (animationOfEffect).
+const effectAnimations = new WeakMap();
+// The Animation whose effect is `effect`, or undefined.
+export function animationOfEffect(effect) { return effectAnimations.get(effect); }
+
+// The readers of each KeyframeEffect: its animation's keyframes, timing,
+// target, pseudo-element and composite operation.
+const effectReaders = new WeakMap();
+function readersOf(effect) {
+  const readers = effectReaders.get(effect);
+  if (readers === undefined) throw new TypeError("Illegal invocation");
+  return readers;
+}
+
+// The AnimationEffect and KeyframeEffect interface objects of a document's
+// window (Web Animations 1, 6.5 and 6.6): the effect of each animation of
+// the document is a KeyframeEffect of the same window. The core refuses a
+// page's new KeyframeEffect() (frame_keyframe_effect_construct); an
+// AnimationEffect has no constructor (Web IDL).
+const documentEffectInterfaces = new WeakMap();
+export function effectInterfaces(document) {
+  let interfaces = documentEffectInterfaces.get(document);
+  if (interfaces === undefined) {
+    const AnimationEffect = createAnimationEffectClass({
+      Base: class {},
+      constructAnimationEffect() {
+        throw new TypeError("Failed to construct 'AnimationEffect': Illegal constructor");
+      },
+      reportTiming: (effect) => readersOf(effect).reportTiming(),
+      computeTiming: (effect) => readersOf(effect).computeTiming(),
+    });
+    const KeyframeEffect = createKeyframeEffectClass({
+      AnimationEffect,
+      constructKeyframeEffect: () => document._domCore.status("frame_keyframe_effect_construct"),
+      readTarget: (effect) => readersOf(effect).readTarget(),
+      readPseudoElement: (effect) => readersOf(effect).readPseudoElement(),
+      readComposite: (effect) => readersOf(effect).readComposite(),
+      reportKeyframes: (effect) => readersOf(effect).reportKeyframes(),
+    });
+    interfaces = Object.freeze({ AnimationEffect, KeyframeEffect });
+    documentEffectInterfaces.set(document, interfaces);
+  }
+  return interfaces;
+}
+
 // The script-visible Animation interface (Web Animations 1, section 6.4).
 export class Animation {
-  // `target` is an element, or for a CSS transition of a ::before or
-  // ::after its pseudo-element-target.js identity: the surface finds the
+  // `target` is an element, or for an animation of a ::before, ::after or
+  // ::marker its pseudo-element-target.js identity: the surface finds the
   // target's scene node by it, and the element owns the animation.
   constructor(surface, target, keyframes, timing, engineDeclarationOptions = {}) {
     const pseudo = isPseudoElementTarget(target);
@@ -179,62 +230,108 @@ export class Animation {
     // PendingAnimationTimeline is not a timeline). The core keeps the
     // pending state; `ready` settles when it leaves it.
     this._resetReadyPromise();
-    this._assignKeyframes(keyframes, engineDeclarationOptions.implicitKeyframe);
-    const canonicalKeyframes = this._computeCanonicalKeyframes();
+    this._assignKeyframes(keyframes);
     const scroll = this._assignTiming(timing);
+    // A script animation on a render surface is an entry of its frame
+    // surface (frame-script-animations.watpart), which runs its tracks;
+    // without a surface it has a record alone until a surface adopts it
+    // (PendingAnimationTimeline).
+    const scriptAnimation = engineDeclarationOptions.coreRecord === undefined;
+    this._scriptEntry = scriptAnimation && surface._frameTransitions !== undefined;
+    // Without a surface the core computes the keyframes once, so that a
+    // rejected argument throws here (frame_script_keyframes_check).
+    if (scriptAnimation && !this._scriptEntry) {
+      // ownerDocument is a core operation: it comes before the staged input,
+      // whose transient memory a second operation start would release.
+      const fontCatalog = BigInt((element.ownerDocument?._sandomFontRegistry ?? defaultFontRegistry).fontCatalogHandle);
+      const [pointer, length] = this._core.byteInput(encodeScriptKeyframes(this._processedKeyframes));
+      this._core.statusRaw("frame_script_keyframes_check", element._coreHandle, pointer, length, surface.currentTime,
+        fontCatalog);
+    }
     this._engineDeclarationOptions = engineDeclarationOptions;
     const startTime = Number(this._timing.startTime ?? engineDeclarationOptions.startTime ?? surface.currentTime);
     try {
       // A CSS transition's record is its frame surface's
-      // (frame-transitions.watpart); its object is a view of it.
-      this._animationId = engineDeclarationOptions.coreRecord ?? this._core.statusRaw("animation_create", element._coreHandle,
-        this._timing.duration, this._timing.delay, Number(this._timing.iterations), this._timing.endDelay, startTime,
-        scroll ? 1 : 0, engineDeclarationOptions.timelinePending === true ? 1 : 0, surface.currentTime);
+      // (frame-transitions.watpart); its object is a view of it. A script
+      // animation that a page made without an object
+      // (FrameTransitions._scriptView) has its entry's record.
+      this._animationId = engineDeclarationOptions.coreRecord ?? engineDeclarationOptions.scriptRecord ?? (this._scriptEntry
+        ? surface._frameTransitions.createScriptAnimation(this, 0n, engineDeclarationOptions.timelinePending === true,
+          this._scriptEntryOptions())
+        : this._core.statusRaw("animation_create", element._coreHandle,
+          this._timing.duration, this._timing.delay, Number(this._timing.iterations), this._timing.endDelay, startTime,
+          scroll ? 1 : 0, engineDeclarationOptions.timelinePending === true ? 1 : 0, surface.currentTime));
     } catch (error) {
-      if (!(error instanceof TypeError || error instanceof RangeError)) throw error;
+      if (!(error instanceof TypeError || error instanceof RangeError) || this._scriptEntry) throw error;
       throw new error.constructor(`The animation timing (duration ${this._timing.duration}, delay ${this._timing.delay}, ` +
         `end delay ${this._timing.endDelay}, iterations ${this._timing.iterations}, start time ${startTime}): ${error.message}`,
         { cause: error });
     }
+    // The entry of an animation whose timeline option is null keeps it
+    // cleared (frame_script_animation_timeline).
+    if (this._timelineCleared && this._scriptEntry && engineDeclarationOptions.scriptRecord === undefined) {
+      surface._frameTransitions.setScriptTimeline(this, true);
+    }
     try {
-      this._recordKeyframesFollowElement();
-      this._keyframesText = JSON.stringify(canonicalKeyframes, encodeCanonicalNumber);
-      this._keyframesHandle = this._core.handle("animation_keyframes_create", ...this._core.input(this._keyframesText));
       this._resetFinishedPromise();
-      this.effect = Object.freeze(createAnimationEffectBindings({
-        reportKeyframes: () => this._reportedKeyframes(),
-        reportTiming: () => this._effectTiming(),
-        readTarget: () => this._element,
-        readPseudoElement: () => this._pseudoElement || null,
-        readComposite: () => this._effectComposite(),
-        computeTiming: () => this._computedTiming(),
-      }));
+      // An entry of a frame surface has its effect in the core; an
+      // animation of a pending timeline (no surface) has its own.
+      const frames = () => this._effectEntry ? this._surface._frameTransitions : null;
+      const effect = Object.create(effectInterfaces(this._element.ownerDocument).KeyframeEffect.prototype);
+      effectReaders.set(effect, {
+        reportKeyframes: () => frames()?.effectKeyframes(this) ?? this._reportedKeyframes(),
+        reportTiming: () => frames()?.effectTiming(this, false) ?? this._effectTiming(),
+        readTarget: () => frames()?.effectTarget(this) ?? this._element,
+        readPseudoElement: () => {
+          const surface = frames();
+          return surface === null ? this._pseudoElement || null : surface.effectPseudoElement(this);
+        },
+        readComposite: () => frames()?.effectComposite(this) ?? this._effectComposite(),
+        computeTiming: () => frames()?.effectTiming(this, true) ?? this._computedTiming(),
+      });
+      this._effect = Object.freeze(effect);
+      effectAnimations.set(this._effect, this);
       this._replaceEngineHandle();
       this._engineHandle.captureSamples(this._surface.currentTime);
     } catch (error) {
-      if (this._keyframesHandle) this._core.status("animation_keyframes_release", this._keyframesHandle);
+      // The frame surface lets the entry and its view go first.
+      if (this._scriptEntry) surface._frameTransitions.detachScriptAnimation(this);
       this._core.status("animation_release", this._animationId);
       throw error;
     }
-    // The finalizer reads the keyframes handle of this record when it runs:
-    // a refresh replaces it in place.
-    this._finalized = { core: this._core, handle: this._animationId, keyframes: this._keyframesHandle };
-    animationFinalizer.register(this, this._finalized);
+    animationFinalizer.register(this, { core: this._core, handle: this._animationId });
+    // The timeline option's scroll or view timeline object.
+    if (this._optionTimeline) {
+      const timeline = this._optionTimeline;
+      this._optionTimeline = null;
+      this._setProgressTimeline(timeline);
+    }
+    concealHostState(this);
   }
 
-  // The processed keyframes of `keyframes`, and the implicit keyframe of a
-  // CSS animation.
-  _assignKeyframes(keyframes, implicitKeyframe = {}) {
+  // The processed keyframes of `keyframes` (getKeyframes() reports them).
+  _assignKeyframes(keyframes) {
     this._processedKeyframes = processKeyframes(keyframes);
-    this._implicitKeyframe = implicitKeyframe;
   }
-  // Records in the core whether the keyframes follow the element
-  // (animation_keyframes_follow_element_set): their values, and their
-  // property names, of which a logical longhand follows the element's
-  // writing mode and direction.
-  _recordKeyframesFollowElement() {
-    recordKeyframesFollowElement(this._core, this._animationId,
-      this._processedKeyframes.flatMap(({ values }) => [...Object.values(values), ...Object.keys(values)]));
+  // The arguments of the animation's frame surface entry
+  // (FrameTransitions.createScriptAnimation): the keyframes encoded in the
+  // list form of frame-script-animations.watpart, and the effect timing
+  // and timeline of the options.
+  _scriptEntryOptions() {
+    const timing = this._timing;
+    return {
+      // The core applies the defaults of an auto duration and fill (empty),
+      // and getTiming reports them as auto.
+      keyframes: encodeScriptKeyframes(this._processedKeyframes),
+      duration: this._authoredDuration === "auto" ? 0 : Number(this._authoredDuration),
+      durationAuto: this._authoredDuration === "auto", delay: timing.delay,
+      iterations: Number(timing.iterations), iterationStart: Number(timing.iterationStart ?? 0), endDelay: timing.endDelay,
+      direction: String(timing.direction ?? ""), fill: this._authoredFill === "auto" ? "" : String(this._authoredFill),
+      composite: String(timing.composite ?? ""),
+      easing: timing.easing === undefined ? "" : easingText(timing.easing),
+      timeline: String(this._timelineValue()), rangeStart: String(this._timelineRangeStart()),
+      rangeEnd: String(this._timelineRangeEnd()),
+    };
   }
 
   // The effect timing of `timing`, a duration or the options of animate()
@@ -243,7 +340,15 @@ export class Animation {
   // duration and fill; "auto" stands for an absent member.
   _assignTiming(timing) {
     this._timing = typeof timing === "number" ? { duration: timing } : { ...timing };
-    this._timelineOption = this._timing.timeline;
+    // The document timeline object names the timeline that "auto" names;
+    // a null timeline option clears it (Web Animations 1, 6.4.4 animate()).
+    const timeline = this._timing.timeline;
+    // A scroll or view timeline object applies once the animation has its
+    // entry (_setProgressTimeline).
+    const progress = timeline instanceof ScrollTimeline;
+    this._timelineOption = isDocumentTimeline(timeline) || timeline === null || progress ? "auto" : timeline;
+    if (timeline === null) this._timelineCleared = true;
+    if (progress) this._optionTimeline = timeline;
     this._rangeStartOption = this._timing.rangeStart;
     this._rangeEndOption = this._timing.rangeEnd;
     delete this._timing.timeline;
@@ -271,57 +376,22 @@ export class Animation {
     return scroll;
   }
 
-  // The engine's keyframes: computed values of the element, with the
-  // implicit keyframes of the underlying values. A CSS animation's implicit
-  // keyframe takes its timing function and replaces the underlying value;
-  // a script animation's is linear.
-  _computeCanonicalKeyframes() {
-    const element = this._element;
-    const context = animationKeyframeContext(element);
-    try {
-      return addImplicitKeyframes(
-        canonicalizeAnimationKeyframes(this._processedKeyframes.map(engineKeyframe),
-          (property) => recordUnanimatedProperty(element, property, "keyframes"), context),
-        context,
-        this._implicitKeyframe,
-      );
-    } finally {
-      context.release();
-    }
-  }
-  // A keyframe value with a substitution function computes from the
-  // element's current computed values (CSS Values 5 §7.1), and one with a
-  // tree-counting function from its current siblings (§8.1): after a
-  // style change the core decides whether the keyframes compute again
-  // (animation_keyframes_follow_element), and a track whose values changed
-  // is declared again at the animation's state.
-  _refreshElementDependentKeyframes() {
-    if (this._core.status("animation_keyframes_follow_element", this._animationId,
-      this._element.isConnected ? 1 : 0) === 0) return;
-    if (this._replaceKeyframes(this._computeCanonicalKeyframes())) this._redeclareTrack();
-  }
-  // The engine's keyframes become `keyframes`; false when they are the
-  // ones it has.
-  _replaceKeyframes(keyframes) {
-    const text = JSON.stringify(keyframes, encodeCanonicalNumber);
-    if (text === this._keyframesText) return false;
-    const handle = this._core.handle("animation_keyframes_create", ...this._core.input(text));
-    this._core.status("animation_keyframes_release", this._keyframesHandle);
-    this._keyframesHandle = handle;
-    this._finalized.keyframes = handle;
-    this._keyframesText = text;
-    this._targetPropertyBits = undefined;
-    return true;
-  }
-  // The animation's track is declared again, at its state, with its
-  // keyframes and timing.
-  _redeclareTrack() {
-    this._applyActions(ACTION.CANCEL_SILENTLY | ACTION.DECLARE |
-      (this._value(ANIMATION_VALUE_PLAY_STATE) === ANIMATION_PLAY_STATE_PAUSED ? ACTION.PAUSE : 0));
-  }
-
+  // The keyframes with the canonical values of the frame surface's entry
+  // (a script or CSS animation); a CSS transition's track has its own.
   get _canonicalKeyframes() {
-    return JSON.parse(this._core.string("animation_keyframes_export", this._keyframesHandle), decodeCanonicalNumber);
+    if (!this._scriptEntry && !(this instanceof CSSAnimation)) return [];
+    return this._coreKeyframes().map(({ offset, easing, composite, values }) => {
+      const frame = { offset, easing: parseCSSEasing(easing) };
+      if (composite !== 0) frame.composite = KEYFRAME_COMPOSITES[composite - 1];
+      for (const { property, text } of values) {
+        const name = animationPropertyName(property);
+        frame[name] = animationValueFromText({ id: property, name }, text, this._element);
+      }
+      return frame;
+    });
+  }
+  _coreKeyframes() {
+    return this._surface._frameTransitions?.animationKeyframes(this._animationId) ?? [];
   }
   // getKeyframes() of a script animation: the processed keyframes with
   // their specified values and computed offsets (Web Animations 1, 6.6.3).
@@ -380,57 +450,20 @@ export class Animation {
     // an unobserved rejection must not become a host-level failure.
     this._finishedPromise.catch(() => {});
   }
+  // The core of the animation's record, whose event target its listeners
+  // use (events.js targetBinding).
+  get _domCore() { return this._core; }
+  get _eventDocument() { return this._element?.ownerDocument ?? null; }
+  _acquireEventTarget() { return this._core.handle("animation_event_target", this._animationId); }
   // Web Animations 1, section 5.5: the replace state, which the frame
   // that removes a replaced animation sets (removeReplacedAnimations).
   get replaceState() {
     return this._core.string("animation_enumeration_name", ANIMATION_ENUMERATION_REPLACE_STATE, this._value(ANIMATION_VALUE_REPLACE_STATE));
   }
   persist() { this._control(ANIMATION_CONTROL_PERSIST); }
-  // An animation is the event target of its playback events (finish,
-  // cancel, remove), with an event handler attribute for each.
-  get onfinish() { return this._eventHandler("finish"); }
-  set onfinish(callback) { this._setEventHandler("finish", callback); }
-  get oncancel() { return this._eventHandler("cancel"); }
-  set oncancel(callback) { this._setEventHandler("cancel", callback); }
-  get onremove() { return this._eventHandler("remove"); }
-  set onremove(callback) { this._setEventHandler("remove", callback); }
-  _eventHandler(type) { return this._eventHandlers?.get(type) ?? null; }
-  _setEventHandler(type, callback) {
-    this._eventHandlers ??= new Map();
-    const previous = this._eventHandlers.get(type);
-    if (previous) this.removeEventListener(type, previous);
-    if (typeof callback === "function") {
-      this._eventHandlers.set(type, callback);
-      this.addEventListener(type, callback);
-    } else this._eventHandlers.delete(type);
-  }
   addEventListener(type, callback, options) { addEventListener(this, type, callback, options); }
   removeEventListener(type, callback, options) { removeEventListener(this, type, callback, options); }
   dispatchEvent(event) { return dispatchEventFromScript(this, event); }
-  // The bits of the animation property ids that the effect targets.
-  get _targetProperties() {
-    if (this._targetPropertyBits === undefined) {
-      let bits = 0n;
-      for (const keyframe of this._canonicalKeyframes) {
-        for (const name of keyframePropertyNames(keyframe)) {
-          const property = animationProperty(name);
-          if (property === null) {
-            throw new TypeError(`A keyframe of the animation targets ${name}, which the core does not animate`);
-          }
-          bits |= 1n << BigInt(property.id);
-        }
-      }
-      this._targetPropertyBits = bits;
-    }
-    return this._targetPropertyBits;
-  }
-  // A replaced animation that the frame removed: its effect leaves the
-  // effect stack, and its engine track with it. commitStyles() then writes
-  // the values that it had as the frame removed it.
-  _removeFromEffectStack() {
-    this._engineHandle.cancelSilently();
-    this._engineHandle = deferAnimationBinding(declareWithoutRenderer).handle;
-  }
   // For each target property, its canonical name and the value of the
   // effect stack composed through this animation at `now`: the engine's
   // tracks, and the core's effects on the dependency properties
@@ -455,8 +488,12 @@ export class Animation {
     if (this._pseudoElement) {
       throw new DOMException(`commitStyles() cannot write the style of ${this._pseudoElement}`, "NoModificationAllowedError");
     }
-    const values = this._value(ANIMATION_VALUE_REPLACE_STATE) === ANIMATION_REPLACE_STATE_REMOVED ?
-      this._removedValues : this._committedValues(this._surface.currentTime);
+    // A script or CSS animation's entry gives the values
+    // (frame_script_animation_committed), a removed one's those of its
+    // removal; a transition's track its own.
+    const values = this._scriptEntry || this instanceof CSSAnimation
+      ? this._surface._frameTransitions.committedStyles(this._animationId)
+      : this._committedValues(this._surface.currentTime);
     if (values === null) {
       throw new DOMException("commitStyles() needs a rendered target element", "InvalidStateError");
     }
@@ -464,106 +501,39 @@ export class Animation {
       this._element.style.setProperty(propertyName, String(value));
     }
   }
+  // The engine handle: the frame surface's tracks of the entry, whose first
+  // declaration is the entry's (declaration due); without an entry, a
+  // deferred binding until a surface adopts the animation.
   _replaceEngineHandle() {
-    const keyframes = this._canonicalKeyframes;
-    this._setDependencyEffects(keyframes);
-    if (this._value(ANIMATION_VALUE_EFFECT_WITHHELD) !== 0) {
+    if (!this._scriptEntry) {
       this._engineHandle = deferAnimationBinding(declareWithoutRenderer).handle;
       return;
     }
-    this._engineHandle = this._surface._declareAnimation(this._target, keyframes, this._engineTiming(), {
-      ...this._engineDeclarationOptions,
-      animationId: this._animationId,
-      trackGeneration: this._value(ANIMATION_VALUE_TRACK_GENERATION),
-    });
+    if (this._entryHandle) {
+      this._engineHandle.declare(this._surface.currentTime);
+      return;
+    }
+    this._entryHandle = true;
+    this._engineHandle = this._surface._frameTransitions.animationTrackHandle(this._animationId);
   }
   // The properties of the keyframes whose values other values of the
-  // element depend on (font-size): the core's computed resolution applies
-  // their effects (animation_dependency_set). Their engine tracks hold the
-  // timing and send the lifecycle events, and write no value.
+  // element depend on (font-size), whose effects computed resolution
+  // applies (a transition's, animation_dependency_commit).
   _dependencyProperties(keyframes) {
     const names = new Set(keyframes.flatMap(keyframePropertyNames));
     return [...names].map((name) => ({ name, id: animationProperty(name)?.id }))
       .filter(({ id }) => id !== undefined && isAnimationDependency(id));
   }
-  _setDependencyEffects(keyframes) {
-    const order = compositeClass(this) * 2 ** 32 + this._sequence;
-    for (const property of this._dependencyProperties(keyframes)) {
-      const frames = keyframes.filter((keyframe) => keyframe[property.name] !== undefined).map((keyframe) => ({
-        offset: keyframe.offset, easing: keyframe.easing, composite: keyframe.composite,
-        value: keyframe[property.name].values[0],
-      }));
-      setAnimationDependency({
-        animationId: this._animationId, element: this._element, property, order, now: this._surface.currentTime,
-        timing: this._timing, frames,
-      });
-    }
-    // A custom property animates discretely from its specified values; a
-    // missing keyframe at offset 0 or 1 takes the underlying value.
-    const offsets = [];
-    for (const { offset, index } of normalizeAnimationOffsets(
-      this._processedKeyframes.map(({ offset }, index) => ({ offset, index })),
-    )) offsets[index] = offset;
-    const customNames = new Set(this._processedKeyframes.flatMap(({ values }) =>
-      Object.keys(values).filter((name) => name.startsWith("--"))));
-    for (const name of customNames) {
-      const frames = this._processedKeyframes.flatMap(({ easing, composite, values }, index) =>
-        values[name] === undefined ? [] : [{ offset: offsets[index], easing, composite, value: String(values[name]) }]);
-      if (frames[0].offset !== 0) frames.unshift({ offset: 0, easing: "linear", composite: "auto", value: null });
-      if (frames.at(-1).offset !== 1) frames.push({ offset: 1, easing: "linear", composite: "auto", value: null });
-      setAnimationDependency({
-        animationId: this._animationId, element: this._element, property: { id: ANIMATION_DEPENDENCY_CUSTOM, name },
-        order, now: this._surface.currentTime, timing: this._timing, frames,
-      });
-    }
-  }
-  // The timing of the engine track at the animation's state.
-  _engineTiming() {
-    const reversed = this._value(ANIMATION_VALUE_REVERSED) ? 1 : 0;
-    const direction = this._core.string("animation_track_direction",
-      ...this._core.input(String(this._timing.direction ?? "normal")), reversed) || undefined;
-    const fill = this._core.string("animation_track_fill",
-      ...this._core.input(String(this._timing.fill ?? "none")), reversed);
-    return {
-      ...this._timing,
-      direction,
-      fill,
-      easing: typeof this._timing.easing === "string" ? parseCSSEasing(this._timing.easing) : this._timing.easing,
-      duration: this._value(ANIMATION_VALUE_DURATION), delay: this._value(ANIMATION_VALUE_DELAY),
-      iterations: this._value(ANIMATION_VALUE_TRACK_ITERATIONS),
-      startTime: this._value(ANIMATION_VALUE_ENGINE_START_TIME),
-    };
-  }
-  // A provisional track (DOMRenderSurface._declareUnrenderedEffects) at
-  // the animation's state on node `nodeIndex` of `renderer`, over the
-  // element's other tracks; null when the animation applies no effect.
-  _declareProvisionalTrack(renderer, nodeIndex) {
-    const state = this._value(ANIMATION_VALUE_PLAY_STATE);
-    if (state === 0 || this._value(ANIMATION_VALUE_EFFECT_WITHHELD) !== 0) return null;
-    const track = renderer.animate(nodeIndex, this._canonicalKeyframes, this._engineTiming(),
-      { animationId: this._animationId, preserveReplacedTracks: true });
-    if (state === ANIMATION_PLAY_STATE_PAUSED) track.pause(this._surface.currentTime);
-    return track;
-  }
   // The finish notification steps (Web Animations 1, section 4.4.15): the
   // finished promise resolves and the `finish` event, with the animation's
-  // current time, waits for the next frame's update.
-  _notifyFinished(resolve) {
+  // current time `currentTime` (NaN for null), waits for the next frame's
+  // update.
+  _notifyFinished(resolve, currentTime) {
     resolve(this);
-    this._surface._queuePlaybackEvent(this, "finish", this.currentTime);
+    this._surface._queuePlaybackEvent(this, "finish", Number.isNaN(currentTime) ? null : currentTime);
   }
-  _applyActions(actions) {
-    // A settled promise gives the frame's animation update a microtask
-    // checkpoint to run its reactions in (RenderSurface._render).
-    if (actions & PROMISE_SETTLING_ACTIONS) this._surface._animationPromisesSettled = true;
-    if (actions & ACTION.RESET_READY) this._resetReadyPromise();
-    if (actions & ACTION.RESET_FINISHED) this._resetFinishedPromise();
-    if (actions & ACTION.PEND_PAUSE) this._surface._animationsPausePending.add(this);
-    // The animation's own track replaces or ends the provisional track that
-    // applied its effect before a frame declared it.
-    if (actions & (ACTION.DECLARE | ACTION.CANCEL_THROUGH_ENGINE | ACTION.CANCEL_SILENTLY)) {
-      this._surface._dropProvisionalTrack(this._animationId);
-    }
+  // The track operations of `actions` on the animation's engine handle.
+  _runTrackActions(actions) {
     if (actions & ACTION.CANCEL_THROUGH_ENGINE) {
       const generation = this._value(ANIMATION_VALUE_CONTROL_GENERATION);
       this._surface._animationCancelingThroughEngine = this;
@@ -584,28 +554,74 @@ export class Animation {
     if (actions & (ACTION.DECLARE | ACTION.PAUSE | ACTION.RESUME | ACTION.SEEK)) {
       this._engineHandle.captureSamples(this._surface.currentTime);
     }
-    if (actions & ACTION.LEAVE_HOST) this._leaveHost();
-    if (actions & ACTION.REJECT_FINISHED) {
-      this._rejectFinished(new DOMException("Animation canceled", "AbortError"));
-      this._surface._queuePlaybackEvent(this, "cancel", null);
-    }
-    if (actions & ACTION.REJECT_READY) {
-      this._rejectReady(new DOMException("Animation canceled", "AbortError"));
-      this._ready = Promise.resolve(this);
-    }
-    if (actions & ACTION.RESOLVE_FINISHED) this._notifyFinished(this._resolveFinished);
-    if (actions & ACTION.NOTIFY_FINISHED) {
-      // The core decides in a microtask whether the promise of this
-      // generation still resolves (animation_finish_notify).
-      const generation = this._value(ANIMATION_VALUE_PROMISE_GENERATION);
-      const resolve = this._resolveFinished;
-      queueMicrotask(() => {
-        if (this._core.status("animation_finish_notify", this._animationId, generation) !== 0) this._notifyFinished(resolve);
-      });
-    }
-    if (actions & ACTION.FRAME) this._surface._scheduleAnimationFrame(this._element);
-    if (actions & ACTION.RESOLVE_READY) this._resolveReady(this);
+  }
+  // Applies the actions of the animation's record. `tracksRan`, when given,
+  // takes the place of the track operations: the core ran them on the
+  // animation's entry (FrameTransitions.settleControl).
+  _applyActions(actions, tracksRan = null) {
+    this._settle(actions, ANIMATION_SETTLEMENTS_EARLY);
+    if (tracksRan !== null) tracksRan();
+    else this._runTrackActions(actions);
+    this._settle(actions, ANIMATION_SETTLEMENTS_LATE);
     return actions !== 0;
+  }
+  // The settlements of `actions` in `phase` (animation_settlements): the
+  // core orders the promises and playback events of the actions.
+  _settle(actions, phase) {
+    if (actions === 0) return;
+    const count = this._core.status("animation_settlements", this._animationId, actions, this._surface.currentTime, phase);
+    if (count === 0) return;
+    const view = this._core.output("animation_settlements");
+    const rows = Array.from({ length: count }, (_, index) => ({
+      kind: view.getUint32(index * SETTLEMENT.SIZE + SETTLEMENT.KIND, true),
+      value: view.getFloat64(index * SETTLEMENT.SIZE + SETTLEMENT.VALUE, true),
+    }));
+    for (const { kind, value } of rows) this._applySettlement(kind, value);
+  }
+  _applySettlement(kind, value) {
+    // A settled promise gives the frame's animation update a microtask
+    // checkpoint to run its reactions in (RenderSurface._render).
+    if (PROMISE_SETTLEMENTS.has(kind)) this._surface._animationPromisesSettled = true;
+    switch (kind) {
+      case SETTLE.RESET_READY: this._resetReadyPromise(); return;
+      case SETTLE.RESET_FINISHED: this._resetFinishedPromise(); return;
+      case SETTLE.PEND_PAUSE: this._surface._animationsPausePending.add(this); return;
+      case SETTLE.REJOIN_HOST: this._rejoinHost(); return;
+      case SETTLE.LEAVE_HOST: this._leaveHost(); return;
+      case SETTLE.REJECT_FINISHED:
+        this._rejectFinished(new DOMException("Animation canceled", "AbortError"));
+        this._surface._queuePlaybackEvent(this, "cancel", null);
+        return;
+      case SETTLE.REJECT_READY:
+        this._rejectReady(new DOMException("Animation canceled", "AbortError"));
+        this._ready = Promise.resolve(this);
+        return;
+      case SETTLE.RESOLVE_FINISHED: this._notifyFinished(this._resolveFinished, value); return;
+      case SETTLE.NOTIFY_FINISHED: {
+        // The core decides in a microtask whether the promise of this
+        // generation still resolves (animation_finish_notify).
+        const resolve = this._resolveFinished;
+        queueMicrotask(() => {
+          if (this._core.status("animation_finish_notify", this._animationId, value) !== 0) {
+            this._notifyFinished(resolve, this._core.status("animation_current_time", this._animationId, this._surface.currentTime));
+          }
+        });
+        return;
+      }
+      case SETTLE.FRAME: this._surface._scheduleAnimationFrame(this._element); return;
+      case SETTLE.RESOLVE_READY:
+        // A frame resolves the ready promise of a pending animation after
+        // its microtask checkpoint, while its rendering continues: the
+        // reactions run when the frame ends (RenderSurface._settleReadyAfterFrame),
+        // so that a read in them updates the style as a read between frames does.
+        if (this._surface._rendering === true && this._surface._animationCheckpoint === false) {
+          this._surface._readyAfterFrame.push({ resolve: this._resolveReady, animation: this });
+          return;
+        }
+        this._resolveReady(this);
+        return;
+      default: throw new Error(`animation_settlements gave settlement kind ${kind}, which the JavaScript DOM does not know`);
+    }
   }
   // Runs control operation `operation` with `value` through the core
   // export `exportName` (animation_control, or animation_script_control
@@ -622,11 +638,23 @@ export class Animation {
   }
   // An operation of the programming interface: play(), pause(), cancel(),
   // finish(), reverse() and the currentTime, startTime and playbackRate
-  // setters. Its result takes the pending style changes into account.
+  // setters. Its result takes the pending style changes into account. On
+  // a render surface the core runs it on the record and on the tracks of
+  // its entry (frame_animation_control); a record alone takes it from
+  // animation_control.
   _scriptControl(operation, value = 0) {
     this._applyPendingStyleChanges();
-    return this._control(operation, value);
+    const frames = this._surface._frameTransitions;
+    if (frames === undefined) return this._control(operation, value);
+    const actions = frames.controlAnimation(this, operation, value);
+    return this._applyActions(actions, this._hasEntry ? () => frames.settleControl(this, actions) : null);
   }
+  // Whether the animation is an entry of its frame surface, whose tracks
+  // the core runs.
+  get _hasEntry() { return this._scriptEntry; }
+  // Whether the animation's effect is in its frame surface: a script
+  // animation's entry, a CSS animation's, or a transition's.
+  get _effectEntry() { return this._scriptEntry; }
   // The style changes since the last style update that this animation's
   // state depends on. A script animation's state does not follow style; a
   // CSS animation's does (CSSAnimation._applyPendingStyleChanges).
@@ -636,16 +664,17 @@ export class Animation {
   // goes away. It is part of a style update, so no pending style change
   // applies first, as it does for script's cancel().
   _cancelByUserAgent() { this._control(ANIMATION_CONTROL_CANCEL); }
-  _leaveHost() { this._surface._removeAnimation(this); }
-  _rejoinHost() { this._surface._restoreAnimation(this); }
+  // An entry stays in its frame surface while the page holds its record;
+  // a record without a surface stays on its pending timeline.
+  _leaveHost() { if (!this._scriptEntry) this._surface._removeAnimation(this); }
+  _rejoinHost() { if (!this._scriptEntry) this._surface._restoreAnimation(this); }
   // Whether an engine event with this animation id is one of this
   // animation's tracks.
   _ownsEngineAnimationId(animationId) { return animationId === this._animationId; }
+  _commitPendingPause() { this._control(ANIMATION_CONTROL_COMMIT_PAUSE); }
   get _timelinePending() { return this._value(ANIMATION_VALUE_TIMELINE_PENDING) !== 0; }
   // The surface that adopted this animation has reached a frame, so its
   // timeline finally has a time.
-  _resolveTimeline() { this._control(ANIMATION_CONTROL_RESOLVE_TIMELINE); }
-  _commitPendingPause() { this._control(ANIMATION_CONTROL_COMMIT_PAUSE); }
   // Detachment drops rendering resources, not the document timeline. The
   // weakly held per-element host keeps the clock without retaining removed
   // targets from the live surface.
@@ -654,9 +683,22 @@ export class Animation {
   // and no frame starts it; the document timeline again lets the next
   // frame of its surface start it.
   _setTimeline(timeline) {
+    // From a constructed or another animation's progress timeline: the
+    // core switches the entry and the record back (frame_animation_set_timeline).
+    if (this._timelineObject) {
+      const frames = this._surface._frameTransitions;
+      const actions = this._core.statusRaw("frame_animation_set_timeline", frames._handle, this._animationId,
+        timeline === null ? FRAME_TIMELINE_NONE : FRAME_TIMELINE_DOCUMENT, this._surface.currentTime, frames._rowsOwned());
+      this._timelineObject = null;
+      this._timelineOption = "auto";
+      this._timelineCleared = timeline === null;
+      this._applyActions(actions, () => frames.settleControl(this, actions));
+      return;
+    }
     const cleared = timeline === null;
     if (cleared === this._timelineCleared) return;
     this._timelineCleared = cleared;
+    if (this._scriptEntry) this._surface._frameTransitions.setScriptTimeline(this, cleared);
     if (!cleared) {
       this._surface._resumeTimeline(this);
       return;
@@ -667,8 +709,33 @@ export class Animation {
       this._control(ANIMATION_CONTROL_PEND_TIMELINE, this._surface.currentTime);
     }
   }
+  // Setting the timeline to a scroll or view progress timeline object
+  // (Web Animations 2, 2.3.1): the entry samples its timeline value of its
+  // element, and the record's times follow
+  // (frame_animation_set_progress_timeline). An animation that no surface
+  // renders takes it when a surface adopts it.
+  _setProgressTimeline(timeline) {
+    if (timeline === this._timelineObject) return;
+    const target = timeline._timelineFor(this);
+    if (target === null) {
+      throw new DOMException("Animation.timeline: Sandom animates on a timeline without a source or subject only as null",
+        "NotSupportedError");
+    }
+    timeline._bind(target.element);
+    this._timelineObject = timeline;
+    this._timelineOption = target.value;
+    this._timelineCleared = false;
+    const frames = this._surface._frameTransitions;
+    if (frames === undefined || !this._effectEntry) return;
+    const actions = this._core.statusRaw("frame_animation_set_progress_timeline", frames._handle, this._animationId,
+      target.element._coreHandle, ...this._core.input(target.value), this._surface.currentTime, frames._rowsOwned());
+    this._applyActions(actions, () => frames.settleControl(this, actions));
+  }
   _detachFromSurface() {
-    this._engineHandle.cancelSilently();
+    if (this._scriptEntry) this._surface._frameTransitions.detachScriptAnimation(this);
+    else this._engineHandle.cancelSilently();
+    this._scriptEntry = false;
+    this._entryHandle = false;
     let timeline = detachedAnimationTimelines.get(this._element);
     if (timeline === undefined) {
       timeline = new PendingAnimationTimeline(this._surface);
@@ -678,16 +745,30 @@ export class Animation {
     timeline._adoptAnimation(this);
     this._engineHandle = deferAnimationBinding(declareWithoutRenderer).handle;
   }
-  _restoreEngineBinding() {
-    const state = this._value(ANIMATION_VALUE_PLAY_STATE);
-    if (state === ANIMATION_PLAY_STATE_IDLE) return;
-    this._applyActions(ACTION.DECLARE | (state === ANIMATION_PLAY_STATE_PAUSED ? ACTION.PAUSE : 0));
+  // A surface adopts the animation: it becomes an entry of the surface's
+  // frame surface with its record, which declares its tracks at its state.
+  _adoptIntoSurface(surface) {
+    this._surface = surface;
+    this._scriptEntry = true;
+    surface._frameTransitions.createScriptAnimation(this, this._animationId, false, this._scriptEntryOptions());
+    if (this._timelineCleared) surface._frameTransitions.setScriptTimeline(this, true);
+    this._replaceEngineHandle();
+    // A timeline object that script set before a surface rendered the
+    // element.
+    if (this._timelineObject) {
+      const timeline = this._timelineObject;
+      this._timelineObject = null;
+      this._setProgressTimeline(timeline);
+    }
   }
   // The surface shut down. The animation moves to its document's pending
   // timeline, where the next surface that claims its element adopts it.
   _moveToPendingTimeline() {
     const previousTime = this._surface.currentTime;
-    this._engineHandle.cancelSilently();
+    // The entry leaves the surface's frame surface; the record stays.
+    if (this._scriptEntry) this._surface._frameTransitions.detachScriptAnimation(this);
+    this._scriptEntry = false;
+    this._entryHandle = false;
     const timeline = elementAnimationHost(this._element, null);
     this._surface = timeline;
     timeline._adoptAnimation(this);
@@ -716,22 +797,6 @@ export class Animation {
     return this._rangeEndOption ?? "normal";
   }
   _isScrollDriven() { return isScrollTimeline(this._core, this._timelineValue()); }
-  _sampleScrollTimeline(progress) {
-    return this._control(ANIMATION_CONTROL_SCROLL_PROGRESS, progress === null ? NaN : progress);
-  }
-  _needsFrame() { return this._value(ANIMATION_VALUE_NEEDS_FRAME) !== 0; }
-  // The frame's update of the finished state (animation_update_finished):
-  // the animation finishes when its time reaches its effect end.
-  _updateFinishedState() {
-    this._applyActions(this._core.status("animation_update_finished", this._animationId, this._surface.currentTime));
-  }
-  *_iterationEventsAtCurrentTime() {
-    for (;;) {
-      const elapsed = this._core.status("animation_iteration_next", this._animationId, this._surface.currentTime);
-      if (Number.isNaN(elapsed)) return;
-      yield elapsed;
-    }
-  }
   _beginEngineLifecycle(record) {
     const handle = this._core.handle("animation_feedback_begin", this._animationId,
       record.trackGeneration, this._lifecycleKind(record.type), this._surface.currentTime);
@@ -743,9 +808,6 @@ export class Animation {
       this._applyActions(this._core.status("animation_feedback_complete", feedback.handle, feedback.token, this._surface.currentTime));
     } finally { this._core.status("animation_feedback_release", feedback.handle); }
   }
-  _elapsedTimeForEvent(type) {
-    return this._core.status("animation_elapsed", this._animationId, this._lifecycleKind(type), this._surface.currentTime);
-  }
   _lifecycleKind(type) {
     return this._core.exports.animation_lifecycle_kind(...this._core.input(String(type)));
   }
@@ -754,19 +816,28 @@ export class Animation {
 // promises answer after the pending style changes apply (CSS Animations 2
 // §6.2).
 installAnimationBindings({
+  // An animation is the event target of its playback events (finish,
+  // cancel, remove), with an event handler attribute for each.
+  getEventHandler,
+  setEventHandler,
+  // currentTime (animation_current_time) or startTime
+  // (animation_start_time): null for NaN.
   readTime(animation, field) {
     animation._applyPendingStyleChanges();
-    const value = animation._value(field);
+    const value = field === ANIMATION_VALUE_CURRENT_TIME
+      ? animation._core.status("animation_current_time", animation._animationId, animation._surface.currentTime)
+      : animation._core.status("animation_start_time", animation._animationId);
     return Number.isNaN(value) ? null : value;
   },
+  readRate(animation) { return animation._core.status("animation_playback_rate", animation._animationId); },
   readState(animation) {
     animation._applyPendingStyleChanges();
-    return animation._core.string("animation_enumeration_name", ANIMATION_ENUMERATION_PLAY_STATE, animation._value(ANIMATION_VALUE_PLAY_STATE));
+    return animation._core.string("animation_play_state", animation._animationId, animation._surface.currentTime);
   },
   // An animation is pending until the frame that resolves its start time.
   readPending(animation) {
     animation._applyPendingStyleChanges();
-    return animation._value(ANIMATION_VALUE_PENDING) !== 0;
+    return animation._core.status("animation_pending", animation._animationId, animation._surface.currentTime) !== 0;
   },
   // A style change that plays or pauses a CSS animation replaces its ready
   // promise.
@@ -779,19 +850,33 @@ installAnimationBindings({
     return animation._finishedPromise;
   },
   // The animation's timeline (animation_timeline_kind): the document
-  // timeline, none, or a scroll timeline, which has no script object.
+  // timeline, none, or a ScrollTimeline or ViewTimeline object.
+  readEffect(animation) { return animation._effect; },
+  // Sandom keeps each animation's own effect (Web Animations 1, "Setting
+  // the associated effect of an animation" is not supported).
+  writeEffect(animation, value) {
+    if (value === animation._effect) return;
+    throw new DOMException(`Animation.effect cannot change to ${value === null ? "null" : Object.prototype.toString.call(value)}: ` +
+      "Sandom keeps each animation's own KeyframeEffect", "NotSupportedError");
+  },
   readTimeline(animation) {
     animation._applyPendingStyleChanges();
+    if (animation._timelineObject) return animation._timelineObject;
     if (animation._timelineCleared) return null;
     const value = String(animation._timelineValue());
     const kind = animation._core.exports.animation_timeline_kind(...animation._core.input(value));
     if (kind === ANIMATION_TIMELINE_KIND_DOCUMENT) return documentTimeline(animation._element.ownerDocument);
     if (kind === ANIMATION_TIMELINE_KIND_NONE) return null;
-    throw new DOMException(`Animation.timeline: the scroll timeline ${value} has no script object in Sandom`, "NotSupportedError");
+    return progressTimeline(animation, value);
   },
   // Setting the timeline (Web Animations 1, "Setting the timeline of an
   // animation"): a document timeline or null.
   writeTimeline(animation, value) {
+    if (value instanceof ScrollTimeline) {
+      animation._applyPendingStyleChanges();
+      animation._setProgressTimeline(value);
+      return;
+    }
     if (value !== null && !isDocumentTimeline(value)) {
       throw new TypeError(`Animation.timeline: ${Object.prototype.toString.call(value)} is not an AnimationTimeline`);
     }
@@ -854,19 +939,13 @@ export class CSSAnimation extends Animation {
   // Animations 2 §6.2): it starts, updates and cancels the element's CSS
   // animations, this one among them.
   _applyPendingStyleChanges() { this._surface._applyStyleChange(); }
-  // A script operation, which may override animation-play-state
-  // (animation_script_control).
-  _scriptControl(operation, value = 0) {
-    this._applyPendingStyleChanges();
-    return this._control(operation, value, "animation_script_control");
-  }
+  get _hasEntry() { return true; }
+  get _effectEntry() { return true; }
   // The frame surface applies the effects of the properties that computed
   // resolution owns, records whether the keyframes follow the element,
   // keeps the animation while it runs, and runs its tracks: the first
   // handle is its; a change of time, rate or direction declares the
   // tracks again there.
-  _setDependencyEffects() {}
-  _recordKeyframesFollowElement() {}
   _leaveHost() {}
   _rejoinHost() {}
   _replaceEngineHandle() {
@@ -878,54 +957,8 @@ export class CSSAnimation extends Animation {
     }
     this._engineHandle.declare(this._surface.currentTime);
   }
-  _coreKeyframes() {
-    return this._surface._frameTransitions?.animationKeyframes(this._animationId) ?? [];
-  }
-  // The timing follows the animation-* properties of the element (CSS
-  // Animations 2 §2), which the frame surface keeps; an animation that
-  // left keeps the timing it had.
-  _effectTiming() {
-    const definition = this._surface._frameTransitions?.animationDefinition(this._animationId) ?? null;
-    if (definition !== null) {
-      const { duration, delay, iterations, direction, fill, composite } = definition.timing;
-      Object.assign(this._timing, { duration, delay, iterations, direction, fill, composite });
-      this._authoredDuration = duration;
-      this._authoredFill = fill;
-    }
-    return super._effectTiming();
-  }
-  _effectComposite() {
-    this._effectTiming();
-    return super._effectComposite();
-  }
-  // The keyframes with the canonical values of the frame surface.
-  get _canonicalKeyframes() {
-    return this._coreKeyframes().map(({ offset, easing, composite, values }) => {
-      const frame = { offset, easing: parseCSSEasing(easing) };
-      if (composite !== 0) frame.composite = KEYFRAME_COMPOSITES[composite - 1];
-      for (const { property, text } of values) {
-        const name = animationPropertyName(property);
-        frame[name] = animationValueFromText({ id: property, name }, text, this._element);
-      }
-      return frame;
-    });
-  }
-  // A CSS animation reports its keyframes with computed values
-  // (css-animations-2 section 4.1): the frame surface's canonical values.
-  _reportedKeyframes() {
-    return this._coreKeyframes().map(({ offset, easing, composite, values }) => {
-      const frame = { offset, easing: easingText(easing), composite: composite === 0 ? "auto" : KEYFRAME_COMPOSITES[composite - 1] };
-      for (const { property, text } of values) frame[idlName(animationPropertyName(property))] = text;
-      frame.computedOffset = offset;
-      return frame;
-    });
-  }
 }
 installCSSAnimationBindings({}, CSSAnimation.prototype);
-
-function idlName(propertyName) {
-  return propertyName.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
-}
 
 // A CSS transition (css-transitions-2 §6.1): the Web Animations object of a
 // transition of the render surface's frame surface
@@ -938,7 +971,6 @@ export class CSSTransition extends Animation {
     super(surface, row.target, [], timing, { coreRecord: row.animation, transitionRow: row });
     this._transitionProperty = row.propertyName;
     this._transitionGeneration = row.generation;
-    this._transitionValues = [row.startValue, row.endValue];
     // A declared transition has started; a pending one starts at the
     // frame that declares it.
     if (!this._timelinePending) this._resolveReady(this);
@@ -947,15 +979,8 @@ export class CSSTransition extends Animation {
   // The frame surface applies a transition of a property that computed
   // resolution owns (font-size) itself.
   _setDependencyEffects() {}
-  // A transition's keyframes are its start and end values; its timing
-  // function is the effect's easing.
-  _reportedKeyframes() {
-    return this._transitionValues.map((value, index) => ({
-      offset: index, easing: "linear", composite: "auto",
-      [idlName(this._transitionProperty)]: String(value),
-      computedOffset: index,
-    }));
-  }
+  // Its effect is the frame surface's transition entry.
+  get _effectEntry() { return true; }
   _timelineValue() { return "auto"; }
   // The frame surface runs the track: the first handle is its; a change of
   // time, rate or direction declares the track again there.
@@ -978,8 +1003,9 @@ for (const [name, Interface] of Object.entries({ Animation, CSSAnimation, CSSTra
   Object.defineProperty(Interface.prototype, Symbol.toStringTag, { value: name, configurable: true });
 }
 
-export function createDOMAnimation(surface, element, keyframes, timing, engineDeclarationOptions = {}) {
-  return new Animation(surface, element, keyframes, timing, engineDeclarationOptions);
+// `target` is an element or a pseudo-element-target.js identity.
+export function createDOMAnimation(surface, target, keyframes, timing, engineDeclarationOptions = {}) {
+  return new Animation(surface, target, keyframes, timing, engineDeclarationOptions);
 }
 
 function compositeClass(animation) {
@@ -1019,49 +1045,9 @@ function reportedAnimation(animation) {
     ...animation._core.input(String(animation._timing.fill))) !== 0;
 }
 
-// Removing replaced animations (Web Animations 1, section 5.5) at `now`:
-// the script animations among `animations` that later script animations
-// of the same target replace. The core decides which, one target at a
-// time (animation_remove_replaced); their effects leave the effect stack.
-// CSS animations and transitions are neither replaced nor replace others.
-// Returns the removed animations in composite order.
-export function removeReplacedAnimations(animations, now) {
-  const byTarget = new Map();
-  for (const animation of animations) {
-    if (animation instanceof CSSAnimation || animation instanceof CSSTransition) continue;
-    let list = byTarget.get(animation._target);
-    if (list === undefined) byTarget.set(animation._target, list = []);
-    list.push(animation);
-  }
-  const removed = [];
-  for (const list of byTarget.values()) {
-    list.sort((first, second) => first._sequence - second._sequence);
-    const input = new DataView(new ArrayBuffer(list.length * REPLACED.SIZE));
-    for (let index = 0; index < list.length; index++) {
-      const animation = list[index];
-      const entry = index * REPLACED.SIZE;
-      input.setBigUint64(entry + REPLACED.HANDLE, animation._animationId, true);
-      input.setBigUint64(entry + REPLACED.PROPERTIES, animation._targetProperties, true);
-      input.setFloat64(entry + REPLACED.END_DELAY, animation._timing.endDelay, true);
-      input.setUint32(entry + REPLACED.FILL,
-        animation._core.exports.animation_fill_mode(...animation._core.input(String(animation._timing.fill))), true);
-    }
-    const core = list[0]._core;
-    const [pointer] = core.byteInput(new Uint8Array(input.buffer));
-    const count = core.status("animation_remove_replaced", pointer, list.length, now);
-    const view = count === 0 ? null : core.output("animation_remove_replaced");
-    for (let index = 0; index < count; index++) removed.push(list[view.getUint32(index * U32, true)]);
-  }
-  // commitStyles() of a removed animation writes the values it had here;
-  // each is sampled before any removed track leaves its stack.
-  for (const animation of removed) animation._removedValues = animation._committedValues(now);
-  for (const animation of removed) animation._removeFromEffectStack();
-  return removed.sort((first, second) => first._sequence - second._sequence);
-}
-
 // The animations of `element`; with `subtree` also those of its ::before
 // and ::after and of its descendants and theirs (Web Animations 1 §6.6).
-export function animationsForElement(animations, element, subtree) {
+function animationsForElement(animations, element, subtree) {
   return sortInCompositeOrder(animations.filter((animation) => {
     if (!reportedAnimation(animation)) return false;
     if (animation._element === element) return subtree || !animation._pseudoElement;
@@ -1082,18 +1068,21 @@ export function animationsForElement(animations, element, subtree) {
 // of its root) or the document's pending timeline. Each surface updates
 // its style first, as the element form does.
 export function documentAnimations(document) {
-  const candidates = [];
+  const lists = [];
   for (const surface of document._liveRenderSurfaces ?? []) {
     if (surface._shutdown || surface._root._renderSurface !== surface) continue;
     surface._applyStyleChange();
-    candidates.push(...surface._animationCandidates());
+    lists.push(surface._frameTransitions.reportAnimations(null, false));
   }
   const pending = pendingAnimationTimelines.get(document);
-  if (pending !== undefined) candidates.push(...pending._animations);
-  return sortInCompositeOrder(candidates.filter((animation) =>
-    reportedAnimation(animation) && animation._element.isConnected &&
-    animation._element.ownerDocument === document
-  ));
+  if (pending !== undefined) {
+    lists.push(pending._animations.filter((animation) =>
+      reportedAnimation(animation) && animation._element.isConnected && animation._element.ownerDocument === document));
+  }
+  // Each surface lists its animations in composite order; the lists of
+  // several sources take that order together.
+  const sources = lists.filter((list) => list.length > 0);
+  return sources.length <= 1 ? sources[0] ?? [] : sortInCompositeOrder(sources.flat());
 }
 
 
@@ -1104,7 +1093,7 @@ export function documentAnimations(document) {
 // timeline, which has no clock: each one holds at its current time the way a
 // play-pending animation does in Chrome, and the surface that adopts the
 // element resolves their start times on its next frame
-// (DOMRenderSurface._adoptPendingAnimations and Animation._resolveTimeline).
+// (DOMRenderSurface._adoptPendingAnimations and frame_css_animations_finished).
 const pendingAnimationTimelines = new WeakMap();
 const detachedAnimationTimelines = new WeakMap();
 
@@ -1129,7 +1118,8 @@ class PendingAnimationTimeline {
     return this._clock?.currentTime ?? 0;
   }
   _createAnimation(element, keyframes, options) {
-    const animation = createDOMAnimation(this, element, keyframes, options, { timelinePending: true });
+    const target = animationTargetOf(element, options !== null && typeof options === "object" ? options.pseudoElement : undefined);
+    const animation = createDOMAnimation(this, target, keyframes, options, { timelinePending: true });
     this._adoptAnimation(animation);
     return animation;
   }
@@ -1169,8 +1159,6 @@ class PendingAnimationTimeline {
   }
   // Nothing renders yet; the adopting surface schedules the first frame.
   _scheduleAnimationFrame() {}
-  // Without a renderer there is no provisional track.
-  _dropProvisionalTrack() {}
   // An animation on this timeline waits for the surface that adopts its
   // element, with a timeline or without one.
   _suspendTimeline() {}
@@ -1178,7 +1166,6 @@ class PendingAnimationTimeline {
   // Without a renderer, an animation's effect has no track to declare yet,
   // nor a provisional one.
   _declareAnimation() { return deferAnimationBinding(declareWithoutRenderer).handle; }
-  _dropProvisionalTrack() {}
   _takeAnimationsFor(element) {
     const taken = this._animationsByElement.get(element);
     if (taken === undefined) return null;

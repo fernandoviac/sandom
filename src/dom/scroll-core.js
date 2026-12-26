@@ -1,4 +1,5 @@
 import { sharedDomCore } from "../dom-wasm/core.js";
+import { defineHostSlots } from "./host-slots.js";
 import { buildGeometry } from "./geometry.js";
 import { withLiveGeometry } from "./live-geometry.js";
 import { layoutConstant } from "../wasm/layout-table.js";
@@ -39,7 +40,7 @@ function knownScrollState(target) {
   const surface = target._surface ?? target._renderSurface;
   const handle = surface?._scrollOwner ? core.status("scroll_find", surface._scrollOwner, target._coreHandle ?? 0n) : 0n;
   if (handle) {
-    target._scrollState = core.status("scroll_state_retain", handle);
+    defineHostSlots(target, { _scrollState: core.status("scroll_state_retain", handle) });
     states.register(target, { core, handle });
   }
   return handle;
@@ -49,7 +50,7 @@ export function scrollState(target) {
   const core = scrollCore(target);
   const surface = target._surface ?? target._renderSurface;
   if (!knownScrollState(target)) {
-    target._scrollState = core.status("scroll_state_create", target._coreHandle ?? 0n);
+    defineHostSlots(target, { _scrollState: core.status("scroll_state_create", target._coreHandle ?? 0n) });
     states.register(target, { core, handle: target._scrollState });
   }
   if (surface?._scrollOwner) core.status("scroll_attach", surface._scrollOwner, target._scrollState);

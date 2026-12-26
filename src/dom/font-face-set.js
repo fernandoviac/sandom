@@ -8,11 +8,18 @@
 // and settles each face's promise when the core reports its state.
 import { sharedDomCore } from "../dom-wasm/core.js";
 import { layoutConstant } from "../wasm/layout-table.js";
+import { createEvent, dispatchEvent, SDEventTarget } from "./events.js";
 
 const FONT_FACE_UNLOADED = layoutConstant("FONT_FACE_UNLOADED");
 const FONT_FACE_PENDING = layoutConstant("FONT_FACE_PENDING");
 const FONT_FACE_LOADED = layoutConstant("FONT_FACE_LOADED");
 const FONT_FACE_FAILED = layoutConstant("FONT_FACE_FAILED");
+const FONT_FACE_SET_LOADING = layoutConstant("FONT_FACE_SET_LOADING");
+const FONT_FACE_SET_RENEW = layoutConstant("FONT_FACE_SET_RENEW");
+const FONT_FACE_SET_LOADED = layoutConstant("FONT_FACE_SET_LOADED");
+const FONT_FACE_SET_READY = layoutConstant("FONT_FACE_SET_READY");
+const FONT_FACE_SET_WAIT = layoutConstant("FONT_FACE_SET_WAIT");
+const FONT_FACE_SET_LAYOUT = layoutConstant("FONT_FACE_SET_LAYOUT");
 
 // FontFaceDescriptors (CSS Font Loading 3, 2.1), in the order of the
 // core's rule text, with their defaults.
@@ -155,8 +162,17 @@ export class FontFace {
 
 Object.defineProperty(FontFace.prototype, Symbol.toStringTag, { value: "FontFace", configurable: true });
 
+// The FontFaceSet interface: an EventTarget, whose members the set of a
+// document defines (createFontFaceSet).
+class FontFaceSet extends SDEventTarget {}
+Object.defineProperty(FontFaceSet.prototype, Symbol.toStringTag, { value: "FontFaceSet", configurable: true });
+
+// The event types of the set's event handler attributes.
+const SET_EVENT_TYPES = ["loading", "loadingdone", "loadingerror"];
+
 // The FontFaceSet of a document's style system. `system` gives the
-// reconciliation of the font rules and each rule's resource.
+// reconciliation of the font rules, each rule's resource and the layout of
+// the document.
 export function createFontFaceSet({ document, core, fontPending, system, CSSStyleSheet }) {
   // Added FontFace → { sheet, rule } in insertion order.
   const faces = new Map();
@@ -193,18 +209,151 @@ export function createFontFaceSet({ document, core, fontPending, system, CSSStyl
     set._settleFaces();
     return [...current.values(), ...faces.keys()];
   };
-  const set = {
+  // [[ReadyPromise]]: pending until the set switches to loaded, and again
+  // from the next switch to loading (font_face_set_update).
+  let ready = null;
+  let resolveReady = null;
+  const renewReady = () => {
+    ready = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
+  };
+  renewReady();
+  // The FontFace of rule `rule`: an added face, or the face of an
+  // @font-face rule.
+  const faceOfRule = (rule) => {
+    for (const [face, entry] of faces) {
+      if (entry.rule === rule) return face;
+    }
+    if (!ruleFaces.has(rule)) ruleFaces.set(rule, ruleFace(set, rule, core.ruleDeclarations(rule)));
+    return ruleFaces.get(rule);
+  };
+  const settledFaces = (state) =>
+    core.outputRuleHandles("font_face_set_settled", core.status("font_face_set_settled", document._coreHandle, state))
+      .map(faceOfRule);
+  // Fires a font load event (CSS Font Loading 3, 3.1) in a task: its
+  // fontfaces are `fontFaces`.
+  const fire = (type, fontFaces) => dispatchEvent(set, createEvent(type, {}, { fontfaces: Object.freeze(fontFaces) }));
+  // Brings the set up to the loads of its faces (font_face_set_update):
+  // `laidOut`, a layout of the document ran since the last change;
+  // `requested`, a script takes the ready promise. A set that waits on the
+  // environment lays the document out (check) and updates again.
+  const update = (laidOut, requested = false) => {
+    // The registry still tells a disposed document of its font changes.
+    if (system.fontsReleased || core.documentDisposed(document)) return;
+    const actions = core.status("font_face_set_update", document._coreHandle, laidOut ? 1 : 0, requested ? 1 : 0);
+    if (actions & FONT_FACE_SET_RENEW) renewReady();
+    if (actions & FONT_FACE_SET_LOADING) queueMicrotask(() => fire("loading", []));
+    if (actions & FONT_FACE_SET_LOADED) {
+      const loaded = settledFaces(FONT_FACE_LOADED);
+      const failed = settledFaces(FONT_FACE_FAILED);
+      queueMicrotask(() => {
+        fire("loadingdone", loaded);
+        if (failed.length > 0) fire("loadingerror", failed);
+      });
+    }
+    if (actions & FONT_FACE_SET_READY) resolveReady(set);
+    if ((actions & FONT_FACE_SET_WAIT) !== 0 && !laidOut) scheduleCheck();
+    if (actions & FONT_FACE_SET_LAYOUT) {
+      layOut();
+      update(true);
+    }
+  };
+  // Lays the document out. A document that does not lay out (a family
+  // that no source supplies) starts the loads that its text requested
+  // (layOutDocument); its next frame or geometry read reports the failure.
+  const layOut = () => {
+    try {
+      system.layOutDocument();
+    } catch {
+      // The failure is the next frame's or geometry read's to report.
+    }
+  };
+  // A layout of the document after the loads in flight end, as the next
+  // rendering update lays it out: it starts the loads of the faces that
+  // its text needs, and it lays out with the faces that just loaded. The
+  // set then updates with the layout done.
+  let checkQueued = false;
+  const check = () => {
+    if (system.fontsReleased || core.documentDisposed(document)) {
+      checkQueued = false;
+      return;
+    }
+    // The style update of the layout: the rules of a change start their
+    // loads, which the layout waits for.
+    system.reconcile();
+    if (fontPending.size > 0) {
+      Promise.allSettled([...fontPending]).then(check);
+      return;
+    }
+    // The font changes of the layout itself owe no other check.
+    try {
+      layOut();
+      update(true);
+    } finally {
+      checkQueued = false;
+    }
+  };
+  const scheduleCheck = () => {
+    if (checkQueued) return;
+    checkQueued = true;
+    queueMicrotask(check);
+  };
+  const set = new FontFaceSet();
+  // The event handler attributes (HTML, 8.1.8.1): one listener for each
+  // type, added when a handler is first set, runs the current handler.
+  const handlers = new Map();
+  for (const type of SET_EVENT_TYPES) {
+    Object.defineProperty(set, `on${type}`, {
+      configurable: true,
+      enumerable: true,
+      get: () => handlers.get(type)?.handler ?? null,
+      set: (value) => {
+        const handler = typeof value === "function" ? value : null;
+        if (!handlers.has(type)) {
+          const entry = { handler: null };
+          handlers.set(type, entry);
+          SDEventTarget.prototype.addEventListener.call(set, type, (event) => {
+            if (entry.handler !== null) return Reflect.apply(entry.handler, set, [event]);
+          });
+        }
+        handlers.get(type).handler = handler;
+      },
+    });
+  }
+  Object.defineProperties(set, Object.getOwnPropertyDescriptors({
     get status() {
-      return core.status("font_faces_in_state", document._coreHandle, FONT_FACE_PENDING) > 0 ? "loading" : "loaded";
+      return core.status("font_face_set_loading", document._coreHandle) === 1 ? "loading" : "loaded";
     },
     get ready() {
-      return Promise.all([...fontPending]).then(() => this);
+      // The style update: the @font-face rules of a change join the set.
+      system.reconcile();
+      update(false, true);
+      return ready;
     },
     check() {
       return core.status("font_faces_in_state", document._coreHandle, FONT_FACE_PENDING) === 0;
     },
-    load() {
-      return this.ready.then(() => []);
+    // CSS Font Loading 3, 3.2: loads the faces of the set that match `font`
+    // for `text` (font_face_set_matching_faces) and settles with them once
+    // each loaded, or rejects with the first failure. A value that is no
+    // font rejects with a SyntaxError.
+    async load(font, text = " ") {
+      if (arguments.length < 1) {
+        throw new TypeError("Failed to execute 'load' on 'FontFaceSet': 1 argument required, but only 0 present.");
+      }
+      // The faces of a change enter the catalog first.
+      system.reconcileFonts();
+      const count = core.status("font_face_set_matching_faces", system.fontRegistry.fontCatalogHandle, document._coreHandle,
+        ...core.input(String(font)), ...core.input(String(text)));
+      if (count < 0) {
+        throw new DOMException(`Failed to execute 'load' on 'FontFaceSet': Could not resolve '${font}' as a font.`, "SyntaxError");
+      }
+      const faceIDs = count === 0
+        ? []
+        : [...new Uint32Array(core.outputBytes("font_face_set_matching_faces", 0, count * 4).slice().buffer)];
+      const matched = faceIDs.map((faceID) => system.fontRuleOfFace(faceID)).filter((rule) => rule !== null).map(faceOfRule);
+      return await Promise.all(matched.map((face) => face.load()));
     },
     get size() {
       return listed().length;
@@ -274,6 +423,17 @@ export function createFontFaceSet({ document, core, fontPending, system, CSSStyl
       system.fontResource(rule)?.load?.().catch(() => {});
       this._settleFaces();
     },
+    // The document released its fonts: no load of the set ends any more,
+    // and a pending ready promise fulfils.
+    _release() {
+      resolveReady(set);
+    },
+    // The style system calls it when a face starts or ends to load, and
+    // when the document's environment changes (a linked sheet settles, the
+    // document stops loading).
+    _update() {
+      update(false);
+    },
     // Reads the core state of each face and settles its loaded promise
     // once it is loaded or failed. The style system calls it at each
     // change of a face's state.
@@ -289,7 +449,7 @@ export function createFontFaceSet({ document, core, fontPending, system, CSSStyl
         }
       }
     },
-  };
+  }));
   return set;
 }
 

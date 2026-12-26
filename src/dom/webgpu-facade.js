@@ -1,11 +1,19 @@
 // Handwritten WebGPU interface. Native effects execute on the GPU thread.
 // Interface coverage follows https://gpuweb.github.io/gpuweb/#idl-index.
 import { createEventUsing, dispatchEvent, SDEvent, SDEventTarget } from './events.js';
+import { componentCodeDocument } from './component-code.js';
+import { trackedInDocumentTask } from './realm-host-completions.js';
+import { documentScripts } from './scripts.js';
 
 const construction = Symbol('GPU-thread construction');
 const resources = new WeakMap();
 const values = new WeakMap();
 const queueDevices = new WeakMap();
+// The document whose page code made each device (its requestDevice() call):
+// the device's events and its `lost` arrive in tasks of that document's
+// task queue (docs/specifications/host-boundary.md, "Classic-script
+// session").
+const deviceDocuments = new WeakMap();
 let externalImageCopy = null;
 
 export function setGpuThreadExternalImageCopy(handler) { externalImageCopy = handler; }
@@ -36,9 +44,26 @@ function call(object, member, arguments_, resultType = 'value') {
   const owner = state(object);
   return owner.transport.call(owner, member, Array.from(arguments_), resultType);
 }
+// The Promise of a GPU-thread reply. The GPU thread replies in a host task;
+// for page code of a document, the Promise settles in a task of the
+// document's task queue, and the call counts as the document's page work
+// until the reply.
+function forPage(operation) {
+  const document = componentCodeDocument();
+  return document === null ? operation : trackedInDocumentTask(document, operation);
+}
 function callAsync(object, member, arguments_, resultType = 'value') {
   const owner = state(object);
-  return new Promise((reply, reject) => owner.transport.callAsync(owner, member, Array.from(arguments_), resultType, { reply, throw: reject }));
+  const document = componentCodeDocument();
+  const operation = new Promise((reply, reject) => owner.transport.callAsync(owner, member, Array.from(arguments_), resultType, { reply, throw: reject }));
+  if (document === null) return operation;
+  const reply = member === 'requestDevice'
+    ? operation.then((device) => {
+      if (device !== null) deviceDocuments.set(device, document);
+      return device;
+    })
+    : operation;
+  return trackedInDocumentTask(document, reply);
 }
 function get(object, member) { const owner = state(object); return owner.transport.get(owner, member); }
 function set(object, member, value) { const owner = state(object); owner.transport.set(owner, member, value); }
@@ -170,12 +195,21 @@ export class GPUDevice extends SDEventTarget {
     queueDevices.set(this.#queue, this);
     this.#lost = new Promise((reply) => { this.#lostReply = reply; });
     transport.observeDevice(description.handle, description.queue.handle, (event) => {
-      if (event.event === 'lost') this.#lostReply(new GPUDeviceLostInfo(construction, event.information));
-      else if (event.event === 'uncapturederror') {
+      let deliver;
+      if (event.event === 'lost') {
+        const information = new GPUDeviceLostInfo(construction, event.information);
+        deliver = () => this.#lostReply(information);
+      } else if (event.event === 'uncapturederror') {
         const error = createGpuFacade(transport, event.error);
-        const notification = createEventUsing(GPUUncapturedErrorEvent, 'uncapturederror', { error, cancelable: true });
-        if (dispatchEvent(this, notification)) console.error(error.message);
+        deliver = () => {
+          const notification = createEventUsing(GPUUncapturedErrorEvent, 'uncapturederror', { error, cancelable: true });
+          if (dispatchEvent(this, notification)) console.error(error.message);
+        };
       } else throw new Error(`Unknown GPU device event ${event.event}`);
+      // A page's device takes its events in tasks of its document.
+      const document = deviceDocuments.get(this);
+      if (document === undefined) deliver();
+      else documentScripts(document).queueTask(deliver);
     });
   }
   get label() { return label(this); }
@@ -220,7 +254,7 @@ export class GPUBuffer extends GpuObject {
   get mapState() { const owner = state(this); return owner.transport.bufferState(owner); }
   mapAsync(_mode, _offset = undefined, _size = undefined) {
     const owner = state(this);
-    return new Promise((reply, reject) => owner.transport.mapBuffer(owner, Array.from(arguments), { reply, throw: reject }));
+    return forPage(new Promise((reply, reject) => owner.transport.mapBuffer(owner, Array.from(arguments), { reply, throw: reject })));
   }
   getMappedRange(offset = undefined, size = undefined) {
     const owner = state(this);

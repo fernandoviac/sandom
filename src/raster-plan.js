@@ -4,24 +4,18 @@ import {
   MAX_SHADER_CLIP_ENTRIES,
 } from "./gpu-composition-clip.js";
 import {
-  CMD_IMAGE_FLAG_PIXELATED,
-  CMD_PUSH_BLEND_LAYER,
-  CMD_PUSH_OPACITY,
   RASTER_PLAN_ABI_VERSION,
   RASTER_PLAN_BOX_SHADOW_INSTANCE_FLOATS,
   RASTER_PLAN_CLIP_ENTRY_SIZE,
   RASTER_PLAN_CLIP_FLOATS,
   RASTER_PLAN_CLIP_PATH_MASK_FLOATS,
   RASTER_PLAN_FILTER_DESCRIPTOR_BYTES,
-  RASTER_PLAN_FILTER_LIST_OFFSET,
   RASTER_PLAN_FILTER_UNIFORM_SLOT_BYTES,
   RASTER_PLAN_GRADIENT_RECORD_BYTES,
   RASTER_PLAN_GRADIENT_STOP_BYTES,
-  RASTER_PLAN_GROUP_POP_FLOATS,
   RASTER_PLAN_HEADER_SIZE,
   RASTER_PLAN_MAGIC,
   RASTER_PLAN_NO_CLIP,
-  RASTER_PLAN_RECORD_FLAG_NEEDS_BACKDROP_COPY,
   RASTER_PLAN_RECORD_OFFSET_CLIP,
   RASTER_PLAN_RECORD_OFFSET_FLAGS,
   RASTER_PLAN_RECORD_OFFSET_GRADIENT,
@@ -36,9 +30,6 @@ import {
   RASTER_PLAN_RECORD_SIZE,
 } from "./wasm/layout.js";
 import { layoutConstant } from "./wasm/layout-table.js";
-const GROUP_PUSH = Object.fromEntries(["OPACITY", "BLEND_MODE", "FLAGS"]
-  .map((name) => [name, layoutConstant(`RASTER_PLAN_GROUP_PUSH_${name}`)]));
-const GROUP_FLAG_MASK = layoutConstant("RASTER_PLAN_GROUP_FLAG_MASK");
 
 const HEADER = Object.freeze(Object.fromEntries(["MAGIC", "VERSION", "TOTAL", "RECORD_COUNT", "RECORD_TABLE",
   "RECORD_STRIDE", "CLIP_TABLE", "CLIP_COUNT", "PAYLOAD", "PAYLOAD_BYTES", "PATH_ATLAS"]
@@ -51,10 +42,6 @@ const FILTER_COUNT = layoutConstant("RASTER_PLAN_FILTER_COUNT");
 const FILTER_PASS_KIND = layoutConstant("RASTER_PLAN_FILTER_PASS_KIND");
 const FILTER_PASS_UNIFORM_OFFSET = layoutConstant("RASTER_PLAN_FILTER_PASS_UNIFORM_OFFSET");
 const FILTER_PASS_UNIFORM_BYTES = layoutConstant("RASTER_PLAN_FILTER_PASS_UNIFORM_BYTES");
-const SEQUENCE_ENTRY = Object.freeze(Object.fromEntries(["SIZE", "FIRST", "INSTANCES", "PAYLOAD_START", "PAYLOAD_END", "BOUNDS"]
-  .map((name) => [name, layoutConstant(`GPU_FRAME_ENTRY_${name}`)])));
-const RECT = Object.freeze(Object.fromEntries(["SIZE", "X", "Y", "WIDTH", "HEIGHT"]
-  .map((name) => [name, layoutConstant(`RASTER_PLAN_RECT_${name}`) / 4])));
 
 export const EMPTY_CLIP_STATE = Object.freeze({
   entries: Object.freeze([]),
@@ -101,7 +88,7 @@ const RASTER_PLAN_FAILURES = Object.freeze([
   ["a clip entry affine that has no inverse (value: the entry index)", "write an invertible affine"],
   ["an image index that its GLYPH_BITMAP flag does not match, or a cache page index (value: the index, limit: the first index of the rule)",
     "set GLYPH_BITMAP exactly on the color glyph indices"],
-  ["a filter segment kind outside 1 to 3", "write matrix, blur or drop shadow segments"],
+  ["a filter segment kind outside 1 to 13", "write the segment kinds of the stream format: matrix, blur, drop shadow, and the SVG filter program stages"],
   ["a mask layer mode above 2 or composite above 3", "write the mask modes and composites of CSS Masking"],
   ["a gradient interpolation space above the limit", "write the interpolation spaces 0 to 14"],
   ["more plan bytes than a plan holds (value: the bytes the frame needs, in KiB, limit: the KiB the plan holds)",
@@ -109,6 +96,8 @@ const RASTER_PLAN_FAILURES = Object.freeze([
   ["an allocation of the plan that failed (value: the bytes)", "free memory or paint less"],
   ["a push group composite operator above the limit", "write the composite operators 0 to 13"],
   ["scrollbar rows outside memory (value: the row count)", "give the rows that lie in the core's memory"],
+  ["an SVG filter program segment that reads a slot that no earlier segment of its list wrote (value: the slot)",
+    "start the program with its source stage, and write each slot before a stage reads it"],
 ]);
 
 // The failure of the last raster_plan_prepare or raster_plan_rescroll of
@@ -537,223 +526,6 @@ export function openRasterPlan(module, plan) {
 
   return refresh();
 }
-
-// The address of record `index`'s filter pass list in the core's memory,
-// for raster_plan_filter_reach and raster_plan_filter_padding.
-function filterListAddress(reader, index, listOffset) {
-  return reader.payload(index).byteOffset + listOffset;
-}
-
-// Copies the native draw sequence of `reader`'s plan: per entry the first
-// record, instance count, payload span and four device-pixel bounds; the
-// instance upload prefix; and whether a visited clip carries a path mask.
-function rasterPlanSequence(reader, exports) {
-  const state = exports.raster_plan_sequence_create();
-  try {
-    const count = exports.raster_plan_sequence(state, reader.address);
-    if (count < 0) {
-      throw new RangeError(
-        `raster plan payload of record ${exports.raster_plan_sequence_failure_record(state)} ends at ` +
-          `${exports.raster_plan_sequence_failure_value(state)}, outside its region or word alignment`,
-      );
-    }
-    const entryWords = SEQUENCE_ENTRY.SIZE / 4;
-    const words = new Uint32Array(count * entryWords);
-    words.set(new Uint32Array(exports.memory.buffer, exports.raster_plan_sequence_entries(state), count * entryWords));
-    const floats = new Float32Array(words.buffer);
-    const field = (offset) => Uint32Array.from({ length: count }, (_, index) => words[index * entryWords + offset / 4]);
-    const bounds = new Float32Array(count * 4);
-    const boundsWord = SEQUENCE_ENTRY.BOUNDS / 4;
-    for (let index = 0; index < count; index++) {
-      bounds.set(floats.subarray(index * entryWords + boundsWord, index * entryWords + boundsWord + 4), index * 4);
-    }
-    return {
-      count,
-      first: field(SEQUENCE_ENTRY.FIRST),
-      instanceCount: field(SEQUENCE_ENTRY.INSTANCES),
-      payloadStart: field(SEQUENCE_ENTRY.PAYLOAD_START),
-      payloadEnd: field(SEQUENCE_ENTRY.PAYLOAD_END),
-      bounds,
-      uploadBytes: exports.raster_plan_sequence_upload_bytes(state),
-      pathMaskInUse: exports.raster_plan_sequence_path_mask(state) !== 0,
-    };
-  } finally {
-    exports.raster_plan_sequence_destroy(state);
-  }
-}
-
-// Renderer-core forms the draw sequence (`raster_plan_sequence`,
-// core/engine/gpu-frame.watpart), as it does for the GPU command stream;
-// `exports` belong to the core whose memory holds the plan.
-// One mutable cursor serves the complete frame. It walks the reader's draw
-// sequence: selecting an entry changes only numeric indices, and payloads
-// remain zero-copy views into the native plan. An entry may cover a SPAN of
-// consecutive mergeable records, in which case `instances`, `count` and
-// `gradients` describe the whole span and the backend issues one instanced
-// draw for it.
-export function createRasterPlanCursor(reader, exports, resources = {}) {
-  const sequence = rasterPlanSequence(reader, exports);
-  let entry = 0;
-  let recordIndex = 0;
-  let selectionGradients = null;
-  let resolvedImages = resources.images ?? null;
-  const filterListOffset = () =>
-    reader.kind(recordIndex) === CMD_PUSH_OPACITY ? RASTER_PLAN_FILTER_LIST_OFFSET : 0;
-  const cursor = {
-    // The entries the backend visits, then the payload prefix every draw
-    // reads from and whether any clip carries a path mask.
-    get entryCount() {
-      return sequence.count;
-    },
-    get uploadBytes() {
-      return sequence.uploadBytes;
-    },
-    get pathMaskInUse() {
-      return sequence.pathMaskInUse;
-    },
-    // Four device-pixel bounds per draw-sequence entry, without a copied view.
-    get bounds() {
-      return sequence.bounds;
-    },
-    // Selects entry `index` and returns its first record.
-    selectEntry(index) {
-      entry = index;
-      recordIndex = sequence.first[index];
-      selectionGradients = null;
-      return recordIndex;
-    },
-    setImages(images) {
-      resolvedImages = images;
-    },
-    get clipState() {
-      return reader.clipState(recordIndex);
-    },
-    get instances() {
-      return reader.payloadBytesView(
-        sequence.payloadStart[entry],
-        sequence.payloadEnd[entry],
-      );
-    },
-    // The selection's instance bytes within the payload region.
-    get payloadByteOffset() {
-      return sequence.payloadStart[entry];
-    },
-    get payloadByteLength() {
-      return sequence.payloadEnd[entry] - sequence.payloadStart[entry];
-    },
-    // Whether the selection's draw can write a pixel of the device-pixel
-    // rectangle `x, y, width, height`: its bounds, which hold every pixel
-    // centre its quads cover, overlap the rectangle's interior.
-    reaches(x, y, width, height) {
-      const bounds = sequence.bounds;
-      const at = entry * 4;
-      return bounds[at] < x + width && bounds[at + 2] > x &&
-        bounds[at + 1] < y + height && bounds[at + 3] > y;
-    },
-    get count() {
-      return sequence.instanceCount[entry];
-    },
-    get resourceIndex() {
-      return reader.resource(recordIndex);
-    },
-    get resourceGeneration() {
-      return cursor.atlas?.revision ?? 0;
-    },
-    get atlas() {
-      const identity = reader.resource(recordIndex);
-      if (!resources.atlasForIdentity) {
-        throw new Error(`Native atlas ${identity} requires the raster plan's graphics resource reader`);
-      }
-      return resources.atlasForIdentity(identity);
-    },
-    get image() {
-      const imageIndex = reader.resource(recordIndex);
-      const image = resolvedImages?.get(imageIndex);
-      if (image === undefined) {
-        throw new Error(
-          `native CMD_IMAGE resource ${imageIndex} is absent from the host image map`,
-        );
-      }
-      return image;
-    },
-    get pixelated() {
-      return (reader.flags(recordIndex) & CMD_IMAGE_FLAG_PIXELATED) !== 0;
-    },
-    get gradients() {
-      if (selectionGradients !== null) return selectionGradients;
-      // A span is gradient-free by construction (`drawSequence` refuses to
-      // extend across a record that carries gradient bytes), so only the
-      // selected record can contribute one.
-      const gradient = reader.gradientParts(recordIndex);
-      selectionGradients = Object.freeze(Array.from(
-        { length: cursor.count },
-        (_, index) => index === 0 ? gradient : null,
-      ));
-      return selectionGradients;
-    },
-    get gradient() {
-      return reader.gradientParts(recordIndex);
-    },
-    get opacity() {
-      return reader.payload(recordIndex)[GROUP_PUSH.OPACITY];
-    },
-    get blendMode() {
-      return reader.kind(recordIndex) === CMD_PUSH_BLEND_LAYER
-        ? reader.resource(recordIndex)
-        : reader.payload(recordIndex)[GROUP_PUSH.BLEND_MODE];
-    },
-    get filterPasses() {
-      return reader.filterPasses(recordIndex, filterListOffset());
-    },
-    // The address of the selection's filter pass list (see filterPasses).
-    get filterList() {
-      return filterListAddress(reader, recordIndex, filterListOffset());
-    },
-    get hasMask() {
-      return (reader.payload(recordIndex)[GROUP_PUSH.FLAGS] & GROUP_FLAG_MASK) !== 0;
-    },
-    get nativeComposite() {
-      const payload = reader.payload(recordIndex);
-      return payload.length === RASTER_PLAN_GROUP_POP_FLOATS ? payload : null;
-    },
-    get needsBackdropCopy() {
-      return (reader.flags(recordIndex) &
-        RASTER_PLAN_RECORD_FLAG_NEEDS_BACKDROP_COPY) !== 0;
-    },
-    get mode() {
-      return new Uint32Array(
-        reader.payload(recordIndex).buffer,
-        reader.payload(recordIndex).byteOffset,
-        2,
-      )[0];
-    },
-    get composite() {
-      return new Uint32Array(
-        reader.payload(recordIndex).buffer,
-        reader.payload(recordIndex).byteOffset,
-        2,
-      )[1];
-    },
-    get ownClipState() {
-      return reader.clipState(recordIndex);
-    },
-    get rects() {
-      const payload = reader.payload(recordIndex);
-      const rects = [];
-      for (let offset = 0; offset < payload.length; offset += RECT.SIZE) {
-        rects.push({
-          x: payload[offset + RECT.X],
-          y: payload[offset + RECT.Y],
-          w: payload[offset + RECT.WIDTH],
-          h: payload[offset + RECT.HEIGHT],
-        });
-      }
-      return rects;
-    },
-  };
-  return cursor;
-}
-
 
 // The native plan owns every revision. This cache holds only graphics views.
 const rasterPlanAtlasViews = new WeakMap();

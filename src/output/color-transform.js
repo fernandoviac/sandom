@@ -81,10 +81,37 @@ export function validateNativeOutputPolicy(request) {
   return request;
 }
 
+// The most pixels that one call of the color module transforms: its input
+// and output each hold 16 bytes a pixel in the module's memory (64 MiB
+// each here). A larger image transforms in bands of rows, as the transform
+// maps each pixel alone.
+const TRANSFORM_PIXEL_LIMIT = 4194304;
+
 export function transformImageForOutput(descriptor, request) {
-  const { width, height, colorEncoding } = descriptor;
+  const { width, height } = descriptor;
   const pixels = workingPixels(descriptor);
-  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0 || width * height > 16777214) throw new Error("output transform dimensions exceed color memory ceiling");
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+    throw new Error(`output transform takes whole positive dimensions; this image is ${width} × ${height}`);
+  }
+  const bandRows = Math.floor(TRANSFORM_PIXEL_LIMIT / width);
+  if (bandRows === 0) throw new Error(`output transform takes rows of at most ${TRANSFORM_PIXEL_LIMIT} pixels; this image's rows are ${width}`);
+  if (height <= bandRows) return transformBand(descriptor, pixels, width, height, request);
+  const rowStride = pixels === descriptor.pixels ? descriptor.rowStride ?? width * 16 : width * 16;
+  const rowFloats = rowStride / Float32Array.BYTES_PER_ELEMENT;
+  const output = new Float32Array(width * height * 4);
+  for (let top = 0; top < height; top += bandRows) {
+    const rows = Math.min(bandRows, height - top);
+    const band = pixels.subarray(top * rowFloats, (top + rows) * rowFloats);
+    const transformed = transformBand({ ...descriptor, pixels: band, height: rows, rowStride }, band, width, rows, request);
+    output.set(transformed.pixels, top * width * 4);
+  }
+  return { pixels: output, width, height };
+}
+
+// The output transform of one band of `height` rows whose float32 working
+// samples are `pixels` (descriptor.pixels, or their working samples).
+function transformBand(descriptor, pixels, width, height, request) {
+  const { colorEncoding } = descriptor;
   const native = colorRuntime();
   const working = native.exports.color_working_code(
     enumValue(native, "primaries", colorEncoding.primaries),

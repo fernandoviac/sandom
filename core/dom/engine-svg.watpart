@@ -214,19 +214,6 @@
     (global.set $engineSvgViewportHeight (local.get $height))
     (i32.const 1))
 
-  ;; Whether an attribute's trimmed value equals a keyword.
-  (func $engineSvgAttributeIs (param $node i32) (param $namePointer i32) (param $nameLength i32) (param $textPointer i32) (param $textLength i32) (result i32)
-    (local $attribute i32)
-    (local $cursor i32)
-    (local $end i32)
-    (local.set $attribute (call $findAttribute (local.get $node) (local.get $namePointer) (local.get $nameLength)))
-    (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
-    (local.set $cursor (i32.load offset=36 (local.get $attribute)))
-    (local.set $end (i32.add (local.get $cursor) (i32.load offset=40 (local.get $attribute))))
-    (local.set $cursor (call $computedTrimStart (local.get $cursor) (local.get $end)))
-    (local.set $end (call $computedTrimEnd (local.get $cursor) (local.get $end)))
-    (call $stringsEqual (local.get $cursor) (i32.sub (local.get $end) (local.get $cursor)) (local.get $textPointer) (local.get $textLength)))
-
   ;; Whether $byte is an SVG space: space, tab, line feed or carriage return.
   (func $svgAspectSpace (param $byte i32) (result i32)
     (i32.or (i32.or (i32.eq (local.get $byte) (i32.const 32)) (i32.eq (local.get $byte) (i32.const 9)))
@@ -324,7 +311,12 @@
   ;; The attribute is a presentation attribute of the `transform` property
   ;; (SVG 2 §8.5): a `transform` that the cascade gives SVG content keeps
   ;; the CSS form $transformWrite wrote, which paint resolves against the
-  ;; nearest viewport ($nodeOwnAffine).
+  ;; nearest viewport ($nodeOwnAffine). The attribute of a shape or text
+  ;; ($clearCss) takes that form too, so its matrix applies about the
+  ;; element's transform-origin in the viewBox (transform-box: view-box,
+  ;; CSS Transforms 1 §6), whose user agent value for SVG content is 0 0
+  ;; (user-agent.css). A nested svg and a foreignObject keep the user-space
+  ;; origin.
   (func $engineSvgTransform (param $node i32) (param $clearCss i32) (result i32)
     (local $attribute i32)
     (if (i32.and (local.get $clearCss) (call $transformFunctionList (call $engineStore)))
@@ -336,6 +328,8 @@
     (if (i32.eqz (call $engineSvgTransformAttribute (local.get $attribute))) (then (return (i32.const 0))))
     (call $engineSvgWriteAffine (global.get $transformA) (global.get $transformB) (global.get $transformC) (global.get $transformD)
       (global.get $transformE0) (global.get $transformF0))
+    (if (local.get $clearCss)
+      (then (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_KIND) (global.get $ENGINE_TRANSFORM_KIND_CSS))))
     (i32.const 1))
 
   ;; Shape transforms and gradientTransform share SVG list syntax and f64
@@ -890,8 +884,44 @@
     (local.set $index (call $engineKeywordIndex (call $engineScalar (local.get $name) (local.get $length)) (local.get $keywords)))
     (select (local.get $index) (i32.const 0) (i32.ge_s (local.get $index) (i32.const 0))))
 
+  ;; The paint of clip content ($sceneSvgClipContent): only its geometry
+  ;; counts (CSS Masking 1 §6.1), so it fills opaque black with its
+  ;; clip-rule as the fill rule, without a stroke, at opacity 1. clip-rule
+  ;; is the presentation attribute of the element or its nearest ancestor
+  ;; that has one (the clipPath, whose ancestors it inherits from):
+  ;; evenodd, else nonzero. Sandom has no clip-rule CSS property, so a
+  ;; style sheet's clip-rule does not apply.
+  (data (i32.const 0x036018d0) "clip-rulenonzero")
+  (func $engineSvgClipGeometry (param $node i32)
+    (local $index i32) (local $attribute i32) (local $evenodd i32)
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_COLOR) (f64.const 0))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_COLOR) (i32.const 4)) (f64.const 0))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_COLOR) (i32.const 8)) (f64.const 0))
+    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_COLOR) (i32.const 12)) (f64.const 1))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_OPACITY) (f64.const 1))
+    (call $engineStoreColor (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_STROKE_COLOR) (i32.const 0) (f64.const 0))
+    (global.set $engineSvgStrokeWidth (f64.const 0))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_STROKE_WIDTH) (f64.const 0))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PAINT_CURRENT_COLOR) (i32.const 0))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_OPACITY) (f64.const 1))
+    (local.set $index (call $nodeIndexFromPointer (local.get $node)))
+    (block $found (loop $ancestors
+      (local.set $node (call $scopeNode (local.get $index)))
+      (br_if $found (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+      (local.set $attribute (call $findAttribute (local.get $node) (i32.const 0x036018d0) (i32.const 9)))
+      (if (local.get $attribute) (then
+        (if (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+            (i32.const 0x03607d98) (i32.const 7))
+          (then (local.set $evenodd (i32.const 1)) (br $found)))
+        (br_if $found (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+          (i32.const 0x036018d9) (i32.const 7)))))
+      (local.set $index (i32.load offset=16 (local.get $node)))
+      (br_if $ancestors (local.get $index))))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_RULE) (local.get $evenodd)))
+
   ;; A shape: rect 0, circle 1, ellipse 2, line 3, path/polygon/polyline 4
-  ;; (path reference), g 5. Only a path's stroke outline can dash or take
+  ;; (path reference), g 5, image 7, and a text content element that holds
+  ;; elements 8 ($engineSvgTextPositions). Only a path's stroke outline can dash or take
   ;; a paint server, so a stroke that names a paint server, or a painted
   ;; stroke whose dash array has a nonzero length, makes the shape a path
   ;; record with a stroke entry. A rect, circle or ellipse with a
@@ -899,14 +929,17 @@
   ;; transform, and a path strokes in device pixels. Until the frame joins
   ;; the outline the renderer builds (engine_record_svg_shape_geometry), a
   ;; lowered rect, circle, ellipse or line keeps its own geometry in the
-  ;; first entry.
+  ;; first entry. A tspan takes no transform (SVG 2 §8.5: it is no
+  ;; transformable element).
   (func $engineSvgShape (param $node i32) (result i32)
     (local $tag i32)
     (local $kind i32)
     (local $entries i32)
     (local $lowered i32)
     (local.set $tag (call $sceneSvgTag (local.get $node)))
-    (if (i32.eqz (call $engineSvgTransform (local.get $node) (i32.const 1))) (then (return (i32.const 0))))
+    (if (i32.eq (local.get $tag) (i32.const 22))
+      (then (call $engineSvgWriteAffine (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0) (f64.const 0)))
+      (else (if (i32.eqz (call $engineSvgTransform (local.get $node) (i32.const 1))) (then (return (i32.const 0))))))
     (call $engineSvgPaint (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_COLOR) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_STROKE_COLOR))
     (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_STROKE_WIDTH) (global.get $engineSvgStrokeWidth))
     (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_FILL_OPACITY)
@@ -935,6 +968,22 @@
       (then (return (call $svgPaintPatternRecord (local.get $node)))))
     (if (i32.eq (local.get $tag) (i32.const 18))
       (then (return (call $svgMaskRecord (local.get $node)))))
+    (if (i32.eq (local.get $tag) (i32.const 20))
+      (then (return (call $svgClipRecord (local.get $node)))))
+    (if (call $sceneSvgClipContent) (then (call $engineSvgClipGeometry (local.get $node))))
+    ;; An image (SVG 2 §16.2) paints its image, never a fill or a stroke:
+    ;; its x, y, width and height (geometry kind 7, an auto size NaN) and its
+    ;; preserveAspectRatio, which aliases the line cap a shape keeps. Its
+    ;; image index arrives with the frame's resolution
+    ;; (resource-transfer.watpart $engineRecordRelocate).
+    (if (i32.eq (local.get $tag) (i32.const 21))
+      (then
+        (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_KIND) (global.get $ENGINE_SVG_KIND_IMAGE))
+        (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PRESERVE_ASPECT_RATIO)
+          (call $engineSvgPreserveAspectRatio (local.get $node)))
+        (return (call $svgGeometryCapture (local.get $node) (i32.const 7) (i32.const 1) (i32.const 0)))))
+    (if (i32.or (i32.eq (local.get $tag) (i32.const 9)) (i32.eq (local.get $tag) (i32.const 22)))
+      (then (return (call $engineSvgTextPositions (local.get $node) (i32.eq (local.get $tag) (i32.const 9))))))
     (if (i32.or (i32.eq (local.get $tag) (i32.const 5)) (i32.eq (local.get $tag) (i32.const 15)))
       (then
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_KIND) (global.get $ENGINE_SVG_KIND_GROUP))
@@ -1001,72 +1050,248 @@
                 (i32.xor (global.get $ENGINE_SVG_PAINT_CURRENT_COLOR_FILL) (i32.const 255))))))))
     (i32.const 1))
 
-  ;; Svg text: painted with its fill and its stroke, anchored by text-anchor
-  ;; (start when absent; another keyword is an error) at x and y (0 when
-  ;; absent; a value that is not one number is an error), never wrapping.
-  ;; A solid fill keeps fill-opacity in the alpha of its color, the opacity
+  ;; Svg text: painted with its fill and its stroke at x and y (0 when
+  ;; absent) ($engineSvgTextPaint). x and y take one <length-percentage>
+  ;; each ($engineSvgTextCoordinate); a percentage resolves after layout
+  ;; ($svgGeometryResolve).
+  (data (i32.const 0x036dc900) "serializeToScene: invalid SVG text coordinate; x, y, dx and dy take one length or percentage, not a list of positions")
+  (data (i32.const 0x036dc980) "dominantBaseline")
+  ;; The dominant-baseline keywords by their record value (SVG_TEXT_BASELINE_*).
+  (data (i32.const 0x036dc990) "\04auto\0aalphabetic\06middle\07central\07hanging\08text-top\0btext-bottom\0bideographic\0cmathematical\00")
+  ;; The text-anchor keywords, from SVG_TEXT_ANCHOR_START on.
+  (data (i32.const 0x036b0690) "textAnchor")
+  (data (i32.const 0x036b06a0) "\05start\06middle\03end\00")
+  (func $engineSvgText (param $node i32) (result i32)
+    (local $xKind i32) (local $x f64) (local $xFraction f64)
+    (local $yKind i32) (local $y f64) (local $yFraction f64)
+    (if (i32.eqz (call $engineSvgTransform (local.get $node) (i32.const 1))) (then (return (i32.const 0))))
+    (call $engineSvgTextCoordinate (local.get $node) (i32.const 0x03607e20) (i32.const 1))
+    (local.set $xFraction) (local.set $x) (local.set $xKind)
+    (if (i32.lt_s (local.get $xKind) (i32.const 0)) (then (return (i32.const 0))))
+    (call $engineSvgTextCoordinate (local.get $node) (i32.const 0x03607e24) (i32.const 1))
+    (local.set $yFraction) (local.set $y) (local.set $yKind)
+    (if (i32.lt_s (local.get $yKind) (i32.const 0)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $engineSvgTextPaint (local.get $node)
+          (local.get $xKind) (local.get $x) (local.get $xFraction) (local.get $yKind) (local.get $y) (local.get $yFraction)))
+      (then (return (i32.const 0))))
+    ;; A length is the position; another kind resolves after layout.
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_X)
+      (select (local.get $x) (f64.const 0) (i32.eq (local.get $xKind) (i32.const 1))))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_Y)
+      (select (local.get $y) (f64.const 0) (i32.eq (local.get $yKind) (i32.const 1))))
+    (i32.const 1))
+
+  ;; A segment of SVG text content (a text node's box of scene display 23,
+  ;; scene-build.watpart $sceneSvgTextContent) in the record that inherits
+  ;; from $node, the text or tspan that holds it: painted as SVG text
+  ;; ($engineSvgTextPaint) without a transform of its own, its spaces kept
+  ;; as its build collapsed them. Its position comes from the text's layout
+  ;; ($svgTextLayout); its paint servers take the whole text's object
+  ;; bounding box ($svgTextObjectBox). The record is published again with
+  ;; its geometry block.
+  (func $engineSvgTextSegment (param $node i32) (result i32)
+    (call $engineSvgWriteAffine (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0) (f64.const 0))
+    (if (i32.eqz (call $engineSvgTextPaint (local.get $node)
+          (i32.const 0) (f64.const 0) (f64.const 0) (i32.const 0) (f64.const 0) (f64.const 0)))
+      (then (return (i32.const 0))))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_X) (f64.const 0))
+    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_Y) (f64.const 0))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_BEHAVIOR)
+      (i32.or (global.get $ENGINE_TEXT_BEHAVIOR_NOWRAP) (global.get $ENGINE_TEXT_BEHAVIOR_PRESERVE_SPACES)))
+    (call $setStringOutput (global.get $engineRecord) (i32.sub (global.get $engineBlockCursor) (global.get $engineRecord)))
+    (i32.const 1))
+
+  ;; The paint and placement fields of an SVG text record: its fill and its
+  ;; stroke, its text-anchor and its dominant-baseline, never wrapping. A
+  ;; solid fill keeps fill-opacity in the alpha of its color, the opacity
   ;; of the painting operation that fills the glyphs (SVG 2 §13.4.3). The
   ;; stroke takes the fields of a shape's stroke that SVG text does not
   ;; alias (its color, opacity, cap and join) and a geometry span of its
-  ;; width, miter limit, dash phase and dashes ($engineSvgTextStroke).
-  (func $engineSvgText (param $node i32) (result i32)
-    (local $anchor i32)
-    (local $value f64)
-    (if (i32.eqz (call $engineSvgTransform (local.get $node) (i32.const 1))) (then (return (i32.const 0))))
-    (call $engineSvgPaint (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_COLOR) (i32.const 0))
-    (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_COLOR) (i32.const 12))
-      (f64.mul
-        (f64.promote_f32 (f32.load offset=12 (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_COLOR))))
-        (call $enginePixels (call $engineScalar (i32.const 0x03601880) (i32.const 11)) (f64.const 1))))
-    (if (i32.eqz (call $engineSvgTextStroke (local.get $node))) (then (return (i32.const 0))))
-    (local.set $anchor (global.get $ENGINE_SVG_TEXT_ANCHOR_START))
-    (if (call $findAttribute (local.get $node) (i32.const 0x03607da0) (i32.const 11))
+  ;; width, miter limit, dash phase and dashes ($engineSvgTextStroke), with
+  ;; the parameters of x and y ($xKind and $yKind above 1). text-anchor and
+  ;; dominant-baseline are the computed, inherited properties (SVG 2
+  ;; §11.10.1, CSS Inline 3 §4.1): the anchor start, middle or end, and the
+  ;; baseline that lies at y ($svgTextBaselineShift). The alignment-baseline
+  ;; of $node, the element that holds the text (not inherited), other than
+  ;; auto and baseline names that baseline instead: Blink shifts each SVG
+  ;; inline box by its own alignment baseline less its parent's
+  ;; (InlineLayoutStateStack::ComputeAlignmentBaselineShift), so along a
+  ;; text's boxes the shifts sum to the innermost box's, from its dominant
+  ;; baseline to its alignment baseline (before-edge and text-before-edge
+  ;; are text-top, after-edge and text-after-edge text-bottom). A segment's
+  ;; text root starts at 0 (NODE_SVG_TEXT_ROOT, $svgTextLayout).
+  (data (i32.const 0x036b06c0) "alignmentBaseline")
+  (data (i32.const 0x036b06e0) "\04auto\08baseline\0bbefore-edge\10text-before-edge\06middle\07central\0aafter-edge\0ftext-after-edge\0bideographic\0aalphabetic\07hanging\0cmathematical\08text-top\0btext-bottom\00")
+  ;; The SVG_TEXT_BASELINE_* value of each keyword above; 255 keeps the
+  ;; dominant baseline.
+  (data (i32.const 0x036b0780) "\ff\ff\05\05\02\03\06\06\07\01\04\08\05\06")
+  (func $engineSvgTextPaint (param $node i32)
+    (param $xKind i32) (param $x f64) (param $xFraction f64) (param $yKind i32) (param $y f64) (param $yFraction f64)
+    (result i32)
+    (local $anchor i32) (local $baseline i32) (local $store i32) (local $alignment i32)
+    (if (call $sceneSvgClipContent)
       (then
-        (local.set $anchor (i32.const 0))
-        (if (call $engineSvgAttributeIs (local.get $node) (i32.const 0x03607da0) (i32.const 11) (i32.const 0x03607dac) (i32.const 5))
-          (then (local.set $anchor (global.get $ENGINE_SVG_TEXT_ANCHOR_START))))
-        (if (call $engineSvgAttributeIs (local.get $node) (i32.const 0x03607da0) (i32.const 11) (i32.const 0x03607db4) (i32.const 6))
-          (then (local.set $anchor (global.get $ENGINE_SVG_TEXT_ANCHOR_MIDDLE))))
-        (if (call $engineSvgAttributeIs (local.get $node) (i32.const 0x03607da0) (i32.const 11) (i32.const 0x03607dbc) (i32.const 3))
-          (then (local.set $anchor (global.get $ENGINE_SVG_TEXT_ANCHOR_END))))
-        (if (i32.eqz (local.get $anchor))
-          (then
-            (call $setError (i32.const 9) (i32.const 0x03607dc0) (i32.const 45) (i32.const 0) (i32.const 0))
-            (return (i32.const 0))))))
-    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_ANCHOR) (local.get $anchor))
-    (local.set $value (call $engineSvgNumber (local.get $node) (i32.const 0x03607e20) (i32.const 1)))
-    (if (i32.and (i32.eqz (global.get $engineSvgValid)) (i32.ne (call $findAttribute (local.get $node) (i32.const 0x03607e20) (i32.const 1)) (i32.const 0)))
+        ;; Clip content: the glyphs fill opaque, without a stroke.
+        (call $engineSvgClipGeometry (local.get $node))
+        (call $engineStoreColor (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_COLOR) (i32.const 0) (f64.const 1))
+        (call $engineStoreU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_GEOM_LENGTH) (i32.const 0))
+        (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_GEOM_OFFSET) (i32.const 0)))
+      (else
+        (call $engineSvgPaint (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_COLOR) (i32.const 0))
+        (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_COLOR) (i32.const 12))
+          (f64.mul
+            (f64.promote_f32 (f32.load offset=12 (i32.add (global.get $engineRecord) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_COLOR))))
+            (call $enginePixels (call $engineScalar (i32.const 0x03601880) (i32.const 11)) (f64.const 1))))
+        (if (i32.eqz (call $engineSvgTextStroke (local.get $node)
+              (local.get $xKind) (local.get $x) (local.get $xFraction) (local.get $yKind) (local.get $y) (local.get $yFraction)))
+          (then (return (i32.const 0))))))
+    (local.set $anchor (call $engineKeywordIndex (call $engineScalar (i32.const 0x036b0690) (i32.const 10)) (i32.const 0x036b06a0)))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_ANCHOR)
+      (i32.add (global.get $ENGINE_SVG_TEXT_ANCHOR_START) (select (local.get $anchor) (i32.const 0) (i32.gt_s (local.get $anchor) (i32.const 0)))))
+    (local.set $baseline (call $engineKeywordIndex (call $engineScalar (i32.const 0x036dc980) (i32.const 16)) (i32.const 0x036dc990)))
+    (local.set $baseline (select (local.get $baseline) (i32.const 0) (i32.gt_s (local.get $baseline) (i32.const 0))))
+    (local.set $store (call $sceneStore (local.get $node)))
+    (local.set $alignment (call $sceneKeywordIndex (local.get $store)
+      (call $sceneStoreScalar (local.get $store) (i32.const 0x036b06c0) (i32.const 17)) (i32.const 0x036b06e0)))
+    (if (i32.ge_s (local.get $alignment) (i32.const 0))
       (then
-        (call $setError (i32.const 9) (i32.const 0x03607df0) (i32.const 45) (i32.const 0) (i32.const 0))
-        (return (i32.const 0))))
-    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_X) (select (f64.const 0) (local.get $value) (f64.ne (local.get $value) (local.get $value))))
-    (local.set $value (call $engineSvgNumber (local.get $node) (i32.const 0x03607e24) (i32.const 1)))
-    (if (i32.and (i32.eqz (global.get $engineSvgValid)) (i32.ne (call $findAttribute (local.get $node) (i32.const 0x03607e24) (i32.const 1)) (i32.const 0)))
-      (then
-        (call $setError (i32.const 9) (i32.const 0x03607df0) (i32.const 45) (i32.const 0) (i32.const 0))
-        (return (i32.const 0))))
-    (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_Y) (select (f64.const 0) (local.get $value) (f64.ne (local.get $value) (local.get $value))))
+        (local.set $alignment (i32.load8_u (i32.add (i32.const 0x036b0780) (local.get $alignment))))
+        (if (i32.ne (local.get $alignment) (i32.const 255)) (then (local.set $baseline (local.get $alignment))))))
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_BASELINE) (local.get $baseline))
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_BEHAVIOR) (global.get $ENGINE_TEXT_BEHAVIOR_NOWRAP))
+    (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_TEXT_ROOT) (i32.const 0))
     (i32.const 1))
 
-  ;; The stroke of an SVG text record (engine-text-stroke.watpart): its
+  ;; The x, y, dx or dy attribute (the name of $nameLength bytes at
+  ;; $namePointer) of SVG text content as $svgGeometryParameter gives an
+  ;; attribute: kind 0 when absent, 1 a length in px, 2 a percentage, 3 an
+  ;; affine calc() and 23 an expression, with its values. -1 with the error
+  ;; for a value that is not one <length-percentage>, such as a list of
+  ;; positions (SVG 2 §11.4).
+  (func $engineSvgTextCoordinate (param $node i32) (param $namePointer i32) (param $nameLength i32) (result i32 f64 f64)
+    (local $kind i32) (local $first f64) (local $second f64)
+    (if (i32.eqz (call $findAttribute (local.get $node) (local.get $namePointer) (local.get $nameLength)))
+      (then (return (i32.const 0) (f64.const 0) (f64.const 0))))
+    (call $svgGeometryParameter (local.get $node) (local.get $namePointer) (local.get $nameLength) (i32.const 1))
+    (local.set $second) (local.set $first) (local.set $kind)
+    (if (i32.or (i32.eqz (local.get $kind))
+          (i32.and (i32.eq (local.get $kind) (i32.const 1)) (f64.ge (f64.abs (local.get $first)) (f64.const inf))))
+      (then
+        (call $setError (i32.const 9) (i32.const 0x036dc900) (i32.const 117) (i32.const 0) (i32.const 0))
+        (return (i32.const -1) (f64.const 0) (f64.const 0))))
+    (local.get $kind) (local.get $first) (local.get $second))
+
+  ;; The x, y, dx and dy of a text content element that holds elements:
+  ;; text ($root 1) or a tspan in it, a record of SVG_KIND_TEXT. Each takes
+  ;; one <length-percentage> ($engineSvgTextCoordinate) into the two
+  ;; geometry entries SVG_KIND_TEXT describes: a length, a percentage of the
+  ;; nearest viewport's user size, or an affine calc() of both; the text's
+  ;; layout resolves them ($svgTextLayout). An expression whose percentage
+  ;; sits inside min(), max() or clamp() fails the build: the entries cannot
+  ;; hold it. The element's baseline-shift ($engineSvgTextBaselineShift)
+  ;; joins them.
+  (data (i32.const 0x036b0570) "serializeToScene: an SVG text position (x, y, dx or dy) puts a percentage inside min(), max() or clamp(); use a length, a percentage or a calc() sum")
+  (data (i32.const 0x036b0680) "dx")
+  (data (i32.const 0x036b0684) "dy")
+  (func $engineSvgTextPositions (param $node i32) (param $root i32) (result i32)
+    (local $payload i32) (local $index i32) (local $kind i32) (local $first f64) (local $second f64)
+    (local $flags i32) (local $name i32)
+    (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_KIND) (global.get $ENGINE_SVG_KIND_TEXT))
+    (local.set $payload (call $engineBlockBegin (i32.const 5)))
+    (if (i32.eqz (call $engineBlockReserve (local.get $payload) (i32.const 48))) (then (return (i32.const 0))))
+    (memory.fill (local.get $payload) (i32.const 0) (i32.const 48))
+    (local.set $flags (select (global.get $ENGINE_SVG_TEXT_POSITION_ROOT) (i32.const 0) (local.get $root)))
+    (loop $positions
+      (local.set $name (select (i32.const 0x03607e20) (i32.const 0x03607e24) (i32.eqz (local.get $index))))
+      (if (i32.ge_u (local.get $index) (i32.const 2))
+        (then (local.set $name (select (i32.const 0x036b0680) (i32.const 0x036b0684) (i32.eq (local.get $index) (i32.const 2))))))
+      (call $engineSvgTextCoordinate (local.get $node) (local.get $name) (select (i32.const 1) (i32.const 2) (i32.lt_u (local.get $index) (i32.const 2))))
+      (local.set $second) (local.set $first) (local.set $kind)
+      (if (i32.lt_s (local.get $kind) (i32.const 0)) (then (return (i32.const 0))))
+      (if (i32.eq (local.get $kind) (i32.const 23))
+        (then
+          (call $setError (i32.const 9) (i32.const 0x036b0570) (i32.const 148) (i32.const 0) (i32.const 0))
+          (return (i32.const 0))))
+      (if (i32.eq (local.get $kind) (i32.const 2)) (then (local.set $second (local.get $first)) (local.set $first (f64.const 0))))
+      (f32.store (i32.add (local.get $payload) (i32.shl (local.get $index) (i32.const 2))) (f32.demote_f64 (local.get $first)))
+      (f32.store (i32.add (i32.add (local.get $payload) (global.get $ENGINE_SVG_TEXT_POSITION_FRACTIONS)) (i32.shl (local.get $index) (i32.const 2)))
+        (f32.demote_f64 (local.get $second)))
+      (if (local.get $kind) (then (local.set $flags (i32.or (local.get $flags) (i32.shl (i32.const 1) (local.get $index))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $positions (i32.lt_u (local.get $index) (i32.const 4))))
+    (if (i32.eqz (call $engineSvgTextBaselineShift (local.get $payload))) (then (return (i32.const 0))))
+    (i32.store (i32.add (local.get $payload) (global.get $ENGINE_SVG_TEXT_POSITION_FLAGS))
+      (i32.or (local.get $flags) (i32.load (i32.add (local.get $payload) (global.get $ENGINE_SVG_TEXT_POSITION_FLAGS)))))
+    (call $engineStoreU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_GEOM_LENGTH) (i32.const 2))
+    (call $engineBlockEnd (local.get $payload) (i32.const 48))
+    (i32.const 1))
+
+;; The computed baseline-shift of the text content element whose record
+  ;; is open, into its positions at $payload as Blink takes it for SVG text
+  ;; (InlineLayoutStateStack::ApplyBaselineShift): sub or super as
+  ;; SVG_TEXT_POSITION_SUB or _SUPER, which the element's font measures at
+  ;; layout; a length, a percentage of the element's computed font size, or
+  ;; a calc() sum of both as the length the baselines move down, its
+  ;; negation, at SVG_TEXT_POSITION_SHIFT. 0 with the error for top, center
+  ;; and bottom (CSS Inline 3 §4.4), which Chrome does not parse, and for a
+  ;; percentage inside min(), max() or clamp().
+  (data (i32.const 0x036b07a0) "serializeToScene: SVG text baseline-shift takes a length, a percentage, a calc() sum, sub or super, not top, center, bottom or a percentage inside min(), max() or clamp()")
+  (func $engineSvgTextBaselineShift (param $payload i32) (result i32)
+    (local $slot i32) (local $start i32) (local $end i32) (local $keyword i32) (local $kind i32) (local $shift f64)
+    (local.set $slot (call $engineScalar (i32.const 0x036bc100) (i32.const 13)))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 1))))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return (i32.const 1))))
+    (local.set $start (call $engineSlotText (local.get $slot)))
+    (local.set $end (i32.add (local.get $start) (i32.load offset=56 (local.get $slot))))
+    (call $propertyTrim (local.get $start) (i32.sub (local.get $end) (local.get $start)))
+    (local.set $start (global.get $propertyStart)) (local.set $end (global.get $propertyEnd))
+    (local.set $keyword (call $svgBaselineShiftKeyword (local.get $start) (local.get $end)))
+    (if (i32.eqz (local.get $keyword))
+      (then (i32.store (i32.add (local.get $payload) (global.get $ENGINE_SVG_TEXT_POSITION_FLAGS)) (global.get $ENGINE_SVG_TEXT_POSITION_SUB))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $keyword) (i32.const 1))
+      (then (i32.store (i32.add (local.get $payload) (global.get $ENGINE_SVG_TEXT_POSITION_FLAGS)) (global.get $ENGINE_SVG_TEXT_POSITION_SUPER))
+        (return (i32.const 1))))
+    (if (i32.ge_s (local.get $keyword) (i32.const 2))
+      (then (call $setError (i32.const 9) (i32.const 0x036b07a0) (i32.const 170) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (call $contextLoad (global.get $engineStoreRecord))
+    (local.set $kind (call $lengthResolve (local.get $start) (i32.sub (local.get $end) (local.get $start))))
+    (if (i32.eq (local.get $kind) (i32.const 2)) (then (local.set $shift (global.get $lengthPixels))))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then (local.set $shift (f64.mul (f64.div (global.get $lengthPercentage) (f64.const 100))
+        (f64.load offset=24 (global.get $engineStoreRecord))))))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then (local.set $shift (f64.add (global.get $lengthPixels)
+        (f64.mul (call $lengthPercentFraction) (f64.load offset=24 (global.get $engineStoreRecord)))))))
+    (if (i32.or (i32.eq (local.get $kind) (i32.const 5))
+          (i32.and (i32.ne (local.get $kind) (i32.const 0)) (f64.ge (f64.abs (local.get $shift)) (f64.const inf))))
+      (then (call $setError (i32.const 9) (i32.const 0x036b07a0) (i32.const 170) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+    (f32.store (i32.add (local.get $payload) (global.get $ENGINE_SVG_TEXT_POSITION_SHIFT)) (f32.demote_f64 (f64.neg (local.get $shift))))
+    (i32.const 1))
+
+    ;; The stroke of an SVG text record (engine-text-stroke.watpart): its
   ;; color, opacity, cap, join and paint order in the record, and, for a
   ;; painted stroke, a geometry span: entry 0 holds the width, the miter
   ;; limit, the dash phase and the dash count (f32, user units), the next
   ;; entries the dash lengths, six f32 per entry. A stroke paints with a
   ;; positive width and a visible color, a gradient or a pattern. A text
-  ;; whose fill or stroke names a gradient appends the paint inputs and
-  ;; Header48 of kind 6 to the span (svg-layout-geometry.watpart), as its
-  ;; object bounding box is known after layout only; entry 0 then holds
-  ;; width 0 for a stroke that does not paint. A pattern fill replaces the
-  ;; text color: the record keeps fill-opacity, the pattern's group
-  ;; opacity, in its alpha. Returns 0 with the error for a miter limit or
-  ;; dash phase that the shape stroke rejects too, or for a paint server
-  ;; that the text cannot paint.
-  (func $engineSvgTextStroke (param $node i32) (result i32)
+  ;; whose fill or stroke names a gradient appends the paint inputs, and a
+  ;; text whose x or y resolves after layout (kind $xKind or $yKind above
+  ;; 1, $engineSvgTextCoordinate, with values $x and $xFraction, $y and
+  ;; $yFraction) its Parameter24 rows (slot 0 x, 1 y), and Header48 of
+  ;; kind 6 to the span (svg-layout-geometry.watpart), as its object
+  ;; bounding box and its viewport are known after layout only; entry 0
+  ;; then holds width 0 for a stroke that does not paint. A pattern fill
+  ;; replaces the text color: the record keeps fill-opacity, the pattern's
+  ;; group opacity, in its alpha. Returns 0 with the error for a miter
+  ;; limit or dash phase that the shape stroke rejects too, or for a paint
+  ;; server that the text cannot paint.
+  (func $engineSvgTextStroke (param $node i32)
+    (param $xKind i32) (param $x f64) (param $xFraction f64) (param $yKind i32) (param $y f64) (param $yFraction f64)
+    (result i32)
     (local $alpha f64) (local $miterLimit f64) (local $dashPhase f64) (local $count i32)
     (local $entries i32) (local $payload i32) (local $index i32) (local $paintFlags i32) (local $stroked i32)
-    (local $bytes i32) (local $cursor i32) (local $inputs i32) (local $header i32)
+    (local $bytes i32) (local $cursor i32) (local $inputs i32) (local $header i32) (local $parameters i32)
     (call $engineSvgPaintColor (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_STROKE_COLOR) (i32.const 0x03607e58) (i32.const 6)
       (f64.const 0) (i32.const 0))
     (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_STROKE_OPACITY)
@@ -1091,7 +1316,8 @@
     (local.set $stroked (i32.and (f64.gt (global.get $engineSvgStrokeWidth) (f64.const 0))
       (i32.or (i32.or (f64.gt (local.get $alpha) (f64.const 0)) (i32.ne (i32.and (local.get $paintFlags) (i32.const 64)) (i32.const 0)))
         (i32.ne (i32.and (global.get $svgPaintTextPatterns) (i32.const 2)) (i32.const 0)))))
-    (if (i32.eqz (i32.or (local.get $stroked) (local.get $paintFlags))) (then (return (i32.const 1))))
+    (local.set $parameters (i32.add (i32.gt_u (local.get $xKind) (i32.const 1)) (i32.gt_u (local.get $yKind) (i32.const 1))))
+    (if (i32.eqz (i32.or (i32.or (local.get $stroked) (local.get $paintFlags)) (local.get $parameters))) (then (return (i32.const 1))))
     (local.set $miterLimit (f64.const 4))
     (if (local.get $stroked) (then
       (local.set $miterLimit (call $enginePixels (call $engineScalar (i32.const 0x036018a0) (i32.const 16)) (f64.const 4)))
@@ -1109,12 +1335,13 @@
     (local.set $entries (i32.add (i32.const 1) (i32.div_u (i32.add (local.get $count) (i32.const 5)) (i32.const 6))))
     (local.set $bytes (i32.mul (local.get $entries) (global.get $ENGINE_SVG_GEOM_ENTRY_SIZE)))
     (local.set $inputs (global.get $svgPaintInputs))
-    (if (local.get $paintFlags) (then
+    (if (i32.or (local.get $paintFlags) (local.get $parameters)) (then
       (if (i32.and (local.get $paintFlags) (i32.const 32))
         (then (local.set $bytes (i32.add (local.get $bytes) (call $svgPaintInputBytes (local.get $inputs))))))
       (if (i32.and (local.get $paintFlags) (i32.const 64))
         (then (local.set $bytes (i32.add (local.get $bytes) (call $svgPaintInputBytes (i32.add (local.get $inputs) (i32.const 2136)))))))
-      (local.set $bytes (i32.add (local.get $bytes) (i32.const 48)))))
+      (local.set $bytes (i32.add (local.get $bytes)
+        (i32.add (i32.mul (local.get $parameters) (global.get $ENGINE_SVG_GEOM_ENTRY_SIZE)) (i32.const 48))))))
     (local.set $payload (call $engineBlockBegin (i32.const 5)))
     (if (i32.eqz (call $engineBlockReserve (local.get $payload) (local.get $bytes)))
       (then (return (i32.const 0))))
@@ -1131,7 +1358,7 @@
           (i32.shl (local.get $index) (i32.const 3))))))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $dashes)))
-    (if (local.get $paintFlags) (then
+    (if (i32.or (local.get $paintFlags) (local.get $parameters)) (then
       (local.set $cursor (i32.add (local.get $payload) (i32.mul (local.get $entries) (global.get $ENGINE_SVG_GEOM_ENTRY_SIZE))))
       (if (i32.and (local.get $paintFlags) (i32.const 32)) (then
         (memory.copy (local.get $cursor) (local.get $inputs) (call $svgPaintInputBytes (local.get $inputs)))
@@ -1140,12 +1367,25 @@
         (memory.copy (local.get $cursor) (i32.add (local.get $inputs) (i32.const 2136))
           (call $svgPaintInputBytes (i32.add (local.get $inputs) (i32.const 2136))))))
       (local.set $header (i32.sub (i32.add (local.get $payload) (local.get $bytes)) (i32.const 48)))
+      ;; The parameters end at the header.
+      (local.set $cursor (i32.sub (local.get $header) (i32.mul (local.get $parameters) (global.get $ENGINE_SVG_GEOM_ENTRY_SIZE))))
+      (if (i32.gt_u (local.get $xKind) (i32.const 1)) (then
+        (i32.store offset=4 (local.get $cursor) (local.get $xKind))
+        (f64.store offset=8 (local.get $cursor) (local.get $x))
+        (f64.store offset=16 (local.get $cursor) (local.get $xFraction))
+        (local.set $cursor (i32.add (local.get $cursor) (global.get $ENGINE_SVG_GEOM_ENTRY_SIZE)))))
+      (if (i32.gt_u (local.get $yKind) (i32.const 1)) (then
+        (i32.store (local.get $cursor) (i32.const 1))
+        (i32.store offset=4 (local.get $cursor) (local.get $yKind))
+        (f64.store offset=8 (local.get $cursor) (local.get $y))
+        (f64.store offset=16 (local.get $cursor) (local.get $yFraction))))
       (i32.store (local.get $header) (global.get $svgLayoutMagic))
       (i32.store offset=4 (local.get $header) (i32.const 6))
       (i32.store offset=8 (local.get $header) (local.get $entries))
       (i32.store offset=12 (local.get $header) (local.get $paintFlags))
       (f32.store offset=16 (local.get $header) (f32.const nan))
-      (f32.store offset=20 (local.get $header) (f32.const nan))))
+      (f32.store offset=20 (local.get $header) (f32.const nan))
+      (i32.store offset=44 (local.get $header) (local.get $parameters))))
     (call $engineStoreU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_GEOM_LENGTH) (i32.div_u (local.get $bytes) (global.get $ENGINE_SVG_GEOM_ENTRY_SIZE)))
     (call $engineBlockEnd (local.get $payload) (local.get $bytes))
     (i32.const 1))
@@ -1225,11 +1465,6 @@
   (data (i32.const 0x03607d48) "serializeToScene: invalid SVG viewBox")
   (data (i32.const 0x03607d70) "preserveAspectRatio")
   (data (i32.const 0x03607d98) "evenodd")
-  (data (i32.const 0x03607da0) "text-anchor")
-  (data (i32.const 0x03607dac) "start")
-  (data (i32.const 0x03607db4) "middle")
-  (data (i32.const 0x03607dbc) "end")
-  (data (i32.const 0x03607dc0) "serializeToScene: unsupported SVG text-anchor")
   (data (i32.const 0x03607df0) "serializeToScene: invalid SVG text coordinate")
   (data (i32.const 0x03607e20) "x")
   (data (i32.const 0x03607e24) "y")
@@ -1251,7 +1486,7 @@
   ;; The first six take lengths, and a unitless number of theirs takes px.
   (data (i32.const 0x03601c00)
     "\0cstroke-width\0bstrokeWidth\09font-size\08fontSize\11stroke-dashoffset\10strokeDashoffset\0eletter-spacing\0dletterSpacing\0cword-spacing\0bwordSpacing"
-    "\0ebaseline-shift\0dbaselineShift"
+    "\0ebaseline-shift\0dbaselineShift\12alignment-baseline\11alignmentBaseline"
     "\04fill\04fill\06stroke\06stroke\0bfont-family\0afontFamily\0bfont-weight\0afontWeight\0estroke-linecap\0dstrokeLinecap\0fstroke-linejoin\0estrokeLinejoin"
     "\07opacity\07opacity\0cfill-opacity\0bfillOpacity\0estroke-opacity\0dstrokeOpacity\11stroke-miterlimit\10strokeMiterlimit\10stroke-dasharray\0fstrokeDasharray\05color\05color"
     "\0bpaint-order\0apaintOrder\0epointer-events\0dpointerEvents\0avisibility\0avisibility\09fill-rule\08fillRule"

@@ -174,7 +174,7 @@ export const BATCH_OFFSET_COMMAND_COUNT = layoutConstant("BATCH_OFFSET_COMMAND_C
 // The composed engine synchronizes DOM table addresses natively; these
 // constants describe the initial map that the build checks, never a live address.
 export const LAYOUT_BUFFER_BASE = layoutConstant("LAYOUT_BUFFER_BASE");
-export const LAYOUT_BUFFER_SIZE = layoutConstant("LAYOUT_BUFFER_SIZE"); // 1,697 nodes * 1,008 B (initial)
+export const LAYOUT_BUFFER_SIZE = layoutConstant("LAYOUT_BUFFER_SIZE"); // 1,671 nodes * 1,024 B (initial)
 
 // --- Layout node record (LAYOUT_NODE_SIZE bytes) — STYLE ONLY (Slice 2) ---
 //
@@ -230,7 +230,8 @@ export const LAYOUT_BUFFER_SIZE = layoutConstant("LAYOUT_BUFFER_SIZE"); // 1,697
 // the individual transform properties
 // (LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSLATE); 0x32D the top layer
 // (LAYOUT_NODE_OFFSET_TOP_LAYER); 0x32E the size containment
-// (LAYOUT_NODE_OFFSET_SIZE_CONTAINMENT); 0x32F is reserved.
+// (LAYOUT_NODE_OFFSET_SIZE_CONTAINMENT); 0x32F the high byte of the
+// shaping context (LAYOUT_NODE_OFFSET_LANGUAGE_HIGH).
 // 0x330..0x37F hold the text paint fields of a DISPLAY_TEXT node
 // (LAYOUT_NODE_OFFSET_TEXT_DECORATION_COLORS, TEXT_PAINT_FIELDS_SIZE
 // bytes): paint fields, which the DOM core's frame transport and the
@@ -633,6 +634,7 @@ export const SVG_PATTERN_ROLE_BITS = layoutConstant("SVG_PATTERN_ROLE_BITS");
 export const SVG_PATTERN_ROLE_FILL = layoutConstant("SVG_PATTERN_ROLE_FILL");
 export const SVG_PATTERN_ROLE_STROKE = layoutConstant("SVG_PATTERN_ROLE_STROKE");
 export const SVG_PATTERN_ROLE_SVG_MASK = layoutConstant("SVG_PATTERN_ROLE_SVG_MASK");
+export const SVG_PATTERN_ROLE_SVG_CLIP = layoutConstant("SVG_PATTERN_ROLE_SVG_CLIP");
 export const SVG_PATTERN_UNITS_BOX = layoutConstant("SVG_PATTERN_UNITS_BOX");
 export const SVG_PATTERN_CONTENT_UNITS_BOX = layoutConstant("SVG_PATTERN_CONTENT_UNITS_BOX");
 export const SVG_PATTERN_MASK_TYPE_ALPHA = layoutConstant("SVG_PATTERN_MASK_TYPE_ALPHA");
@@ -867,8 +869,10 @@ export const LAYOUT_NODE_OFFSET_POSITION_STICKY = layoutConstant("NODE_POSITION_
 // and xml:lang attributes": the lang attribute of the nearest inclusive
 // ancestor element that has one) and its font feature set, as an index
 // into LANGUAGE_TABLE and LANGUAGE_TABLE_FEATURES; 0 when the node has
-// neither. The DOM core writes it for every box, text included.
-export const LAYOUT_NODE_OFFSET_LANGUAGE = layoutConstant("NODE_LANGUAGE"); // u8: LANGUAGE_TABLE index
+// neither. The DOM core writes it for every box, text included: the low
+// byte here and the high byte at LAYOUT_NODE_OFFSET_LANGUAGE_HIGH.
+export const LAYOUT_NODE_OFFSET_LANGUAGE = layoutConstant("NODE_LANGUAGE"); // u8: LANGUAGE_TABLE index, low byte
+export const LAYOUT_NODE_OFFSET_LANGUAGE_HIGH = layoutConstant("NODE_LANGUAGE_HIGH"); // u8: LANGUAGE_TABLE index, high byte
 // The authored font stack of a text node (design/font-fallback.md):
 // a FONT_STACK_TABLE index, or 0 for a stack of LAYOUT_NODE_OFFSET_FONT_INDEX
 // alone. Past CHANGED_GEN, so the core's row diff compares it explicitly.
@@ -1806,6 +1810,13 @@ export const CMD_DAMAGE = layoutConstant("CMD_DAMAGE");
 export const CMD_SCROLLBAR = layoutConstant("CMD_SCROLLBAR");
 export const CMD_SCROLLBAR_SIZE = layoutConstant("CMD_SCROLLBAR_SIZE");
 export const CMD_SCROLLBAR_OFFSET_NODE = layoutConstant("CMD_SCROLLBAR_OFFSET_NODE"); // u32
+// An SVG pattern paint (engine-constants.watpart CMD_PUSH_PATTERN): the
+// commands to the pop paint one tile in tile units, which the raster plan
+// repeats over DEST through the affine map of tile units to CSS px.
+export const CMD_PUSH_PATTERN = layoutConstant("CMD_PUSH_PATTERN");
+export const CMD_POP_PATTERN = layoutConstant("CMD_POP_PATTERN");
+export const CMD_PUSH_PATTERN_SIZE = layoutConstant("CMD_PUSH_PATTERN_SIZE");
+export const CMD_POP_PATTERN_SIZE = layoutConstant("CMD_POP_PATTERN_SIZE");
 
 // --- Rect command (0x01) ---
 // Slice P2: border color is PER SIDE (4 × rgba, top/right/bottom/left) and
@@ -2592,6 +2603,8 @@ const commandSizeRules = {
   [CMD_POP_BACKGROUND]: { size: CMD_POP_BACKGROUND_SIZE },
   [CMD_SET_NODE]: { size: CMD_SET_NODE_SIZE },
   [CMD_SCROLLBAR]: { size: CMD_SCROLLBAR_SIZE },
+  [CMD_PUSH_PATTERN]: { size: CMD_PUSH_PATTERN_SIZE },
+  [CMD_POP_PATTERN]: { size: CMD_POP_PATTERN_SIZE },
 };
 for (const opcode in commandSizeRules) Object.freeze(commandSizeRules[opcode]);
 export const COMMAND_SIZE_RULES = Object.freeze(commandSizeRules);
@@ -3036,8 +3049,8 @@ export const TEXT_RUN_VALID_GEN_OFFSET_EPOCH = layoutConstant("TEXT_RUN_VALID_GE
 // 0x003BE840-0x003D6840 (old text-line pool; FONT_STACK_TABLE now occupies
 // 0x003BE840-0x003C4840 and MATH_BOX 0x003C4840-0x003CD4F0),
 // 0x003E6940-0x003F6940 (old inline-item pool; LANGUAGE_TABLE now
-// occupies 0x003E6940-0x003E8940 and LANGUAGE_TABLE_FEATURES
-// 0x003E8940-0x003E9140),
+// occupies 0x003E6940-0x003EE940 and LANGUAGE_TABLE_FEATURES
+// 0x003EE940-0x003F0940),
 // 0x003F6940-0x00416B40 (old inline glyph map),
 // 0x00416B40-0x0042AB40 (old line-fragment pool),
 // 0x00485520-0x004A5720 (old inline edge map),
@@ -3246,8 +3259,8 @@ export const FONT_TABLE_MAX_ENTRIES = layoutConstant("FONT_TABLE_MAX_ENTRIES");
 // indexes this table; index 0 is "no language, no features" and its entry
 // stays unused. Entry: byte 0 is the tag length in bytes (0..31; 0 for an
 // entry that only carries features), bytes 1..31 are the tag in ASCII
-// lowercase. 32 B/entry × 256 entries = 8192 B in the old inline-item pool
-// hole. design/text-rendering.md ("Font features") explains the choice.
+// lowercase. 32 B/entry × 1024 entries = 32 KiB in the old inline-item
+// pool hole. design/text-rendering.md ("Font features") explains the choice.
 export const LANGUAGE_TABLE_BASE = layoutConstant("LANGUAGE_TABLE_BASE");
 export const LANGUAGE_TABLE_SIZE = layoutConstant("LANGUAGE_TABLE_SIZE");
 export const LANGUAGE_TABLE_ENTRY_SIZE = layoutConstant("LANGUAGE_TABLE_ENTRY_SIZE");
@@ -3262,7 +3275,7 @@ export const LANGUAGE_TABLE_TAG_MAX_LENGTH = layoutConstant("LANGUAGE_TABLE_TAG_
 // count` pairs come from font-variant-* and font-kerning, the rest from
 // font-feature-settings. With a non-zero letter-spacing the engine drops
 // the variant pairs liga, clig, dlig, hlig and calt and turns liga, clig
-// and calt off, as Blink does. 8 B/entry × 256 entries = 2048 B, after
+// and calt off, as Blink does. 8 B/entry × 1024 entries = 8 KiB, after
 // LANGUAGE_TABLE in the same hole.
 export const LANGUAGE_TABLE_FEATURES_BASE = layoutConstant("LANGUAGE_TABLE_FEATURES_BASE");
 export const LANGUAGE_TABLE_FEATURES_SIZE = layoutConstant("LANGUAGE_TABLE_FEATURES_SIZE");
@@ -3302,6 +3315,7 @@ export const FONT_TABLE_OFFSET_LENGTH = layoutConstant("FONT_TABLE_OFFSET_LENGTH
 export const FONT_TABLE_OFFSET_HASH = layoutConstant("FONT_TABLE_OFFSET_HASH");
 export const FONT_TABLE_OFFSET_FACE_INDEX = layoutConstant("FONT_TABLE_OFFSET_FACE_INDEX");
 export const FONT_TABLE_OFFSET_ITALIC = layoutConstant("FONT_TABLE_OFFSET_ITALIC");
+export const FONT_TABLE_OFFSET_REFERENCES = layoutConstant("FONT_TABLE_OFFSET_REFERENCES"); // u32, registrations that hold the entry; 0 for a free slot
 
 // Font stack table (design/font-fallback.md): the authored font stack
 // of a text node, primary face first. Entry: count (u16), then up to
@@ -3759,9 +3773,6 @@ export const FILTER_FN_DROP_SHADOW = layoutConstant("FILTER_FN_DROP_SHADOW");
 // Sized for the worst case: every one of the 10 distinct filter
 // functions in one list with NO folding (e.g. alternating blur/matrix),
 // same conservative sizing spirit as FILTER_MAX_ENTRIES.
-export const FILTER_SEGMENT_SCRATCH_BASE = layoutConstant("FILTER_SEGMENT_SCRATCH_BASE");
-export const FILTER_SEGMENT_SCRATCH_MAX = layoutConstant("FILTER_SEGMENT_SCRATCH_MAX");
-export const FILTER_SEGMENT_SCRATCH_SIZE = layoutConstant("FILTER_SEGMENT_SCRATCH_SIZE"); // 840 B (10 x 84 B segments)
 
 // =======================================================================
 // Exclusion scratch (design/floats.md): placed floats per BFC

@@ -1,6 +1,8 @@
 import { getDefaultGpu } from "../gpu-thread.js";
 import { isGpuThreadCapability } from "./webgpu-facade.js";
+import { realmInheritsGpu } from "../host/realm-capabilities.js";
 import { createEvent, createEventUsing, dispatchEvent, SDEvent, SDEventTarget } from "./events.js";
+import { createClipboard, memoryClipboard } from "./clipboard.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
 const environmentState = new WeakMap();
@@ -24,6 +26,7 @@ const environmentOptionNames = new Set([
   "userAgent",
   "platform",
   "webdriver",
+  "clipboard",
 ]);
 
 const orientationTypes = new Set([
@@ -193,6 +196,9 @@ export function normalizeComponentEnvironmentOptions(value, target = globalThis)
       throw new TypeError(`environment.${name} must be a boolean`);
     }
   }
+  if (value.clipboard !== undefined && (typeof value.clipboard?.read !== "function" || typeof value.clipboard?.write !== "function")) {
+    throw new TypeError("environment.clipboard must have read() and write(items) functions");
+  }
   if (
     value.gpu !== undefined && value.gpu !== null &&
     !isGpuThreadCapability(value.gpu)
@@ -233,6 +239,8 @@ export function normalizeComponentEnvironmentOptions(value, target = globalThis)
     userAgent: value.userAgent ?? runtimeUserAgent(target),
     platform: value.platform ?? runtimePlatform(target),
     webdriver: value.webdriver ?? false,
+    // The system clipboard (clipboard.js); null keeps one in memory.
+    clipboard: value.clipboard ?? null,
     sources,
   });
 }
@@ -706,11 +714,13 @@ function readNavigator(navigator, name, optionName) {
   return environment.options[optionName];
 }
 
+// Environment → its Clipboard, made when the page first reads it.
+const environmentClipboards = new WeakMap();
+
 export class Navigator {
   constructor(token, environment) {
     if (token !== constructorToken) throw new TypeError("Illegal constructor");
     navigatorEnvironment.set(this, environment);
-    Object.freeze(this);
   }
   get userAgent() {
     return readNavigator(this, "userAgent", "userAgent");
@@ -743,6 +753,16 @@ export class Navigator {
   }
   get webdriver() {
     return readNavigator(this, "webdriver", "webdriver");
+  }
+  // [SameObject]: one Clipboard for each environment.
+  get clipboard() {
+    const environment = navigatorEnvironment.get(this);
+    let clipboard = environmentClipboards.get(environment);
+    if (clipboard === undefined) {
+      clipboard = createClipboard(environment.options.clipboard ?? memoryClipboard());
+      environmentClipboards.set(environment, clipboard);
+    }
+    return clipboard;
   }
 }
 
@@ -930,9 +950,14 @@ export function createComponentEnvironment({
   }
   const initialURL = new URL(url).href;
   const observations = [];
+  // The successful reads observed: owner → property → sources.
+  const observedReads = new Map();
   // Whether the realm offers WebGPU, read before this environment installs
-  // its own navigator and without calling the realm's `gpu` getter.
-  const realmOffersGpu = target.navigator != null && "gpu" in target.navigator;
+  // its own navigator and without calling the realm's `gpu` getter. A
+  // document's realm has no navigator of the host
+  // (src/host/host-global-inventory.js): it offers WebGPU when its host does
+  // (src/host/realm-capabilities.js).
+  const realmOffersGpu = (target.navigator != null && "gpu" in target.navigator) || realmInheritsGpu(target);
   const environment = {
     document,
     url: initialURL,
@@ -954,7 +979,18 @@ export function createComponentEnvironment({
     createWebSocket: options.createWebSocket,
     options,
     target,
+    // A read that succeeds is observed once per owner, property and
+    // source: a page reads location on each message it posts, and each
+    // read captured a stack.
     observe(owner, propertyName, source, failed, details = {}) {
+      if (!failed) {
+        let properties = observedReads.get(owner);
+        if (properties === undefined) observedReads.set(owner, properties = new Map());
+        let sources = properties.get(propertyName);
+        if (sources === undefined) properties.set(propertyName, sources = new Set());
+        if (sources.has(source)) return;
+        sources.add(source);
+      }
       const stack = new Error().stack ?? null;
       observations.push(Object.freeze({
         propertyName,

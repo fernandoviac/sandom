@@ -56,6 +56,14 @@ export function enterComponentCode(document, callback, thisArgument, argumentsLi
   }
 }
 
+// HTML "report an exception" for page code of `document`: the document's
+// reporter (a document with scripts fires the page's error event first,
+// then tells its host; src/dom/scripts.js), else the realm's reportError.
+export function reportComponentException(document, error) {
+  const report = document?._reportException ?? globalThis.reportError;
+  report(error);
+}
+
 // Per document, the cancel functions of the tasks that its component code
 // scheduled and that have not run; null when its component code is closed.
 const pendingTasks = new WeakMap();
@@ -82,4 +90,29 @@ export function closeComponentCode(document) {
   const tasks = pendingTasks.get(document);
   pendingTasks.set(document, null);
   for (const task of tasks ?? []) task.cancel();
+}
+
+// The resources of a page that the session releases after it puts back the
+// realm's globals (releaseComponentResources): the page's message ports.
+// Once the component code closes, a port delivers no message of the page;
+// it closes later because Deno 2.9 builds the close event of a port from
+// the global `Event` at that time, which the page's window replaces.
+const pendingReleases = new WeakMap();
+
+// Records `release()` for the session's release. Returns the function that
+// forgets it.
+export function recordComponentRelease(document, release) {
+  let releases = pendingReleases.get(document);
+  if (releases === undefined) pendingReleases.set(document, (releases = new Set()));
+  const entry = { release };
+  releases.add(entry);
+  return () => releases.delete(entry);
+}
+
+// Runs the releases of `document`, after the session restores the realm's
+// globals.
+export function releaseComponentResources(document) {
+  const releases = pendingReleases.get(document);
+  pendingReleases.delete(document);
+  for (const entry of releases ?? []) entry.release();
 }

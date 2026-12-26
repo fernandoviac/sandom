@@ -3,29 +3,11 @@ import {
   createIntersectionObserverClass,
   createResizeObserverClass,
 } from "./dom-bindings.generated.js";
-import { enterComponentCode } from "./component-code.js";
+import { enterComponentCode, reportComponentException } from "./component-code.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
 const OBSERVER_RESIZE = layoutConstant("OBSERVER_RESIZE");
 const OBSERVER_INTERSECTION = layoutConstant("OBSERVER_INTERSECTION");
-const RESIZE_UNCHANGED = layoutConstant("RESIZE_UNCHANGED");
-const RESIZE_SKIPPED = layoutConstant("RESIZE_SKIPPED");
-// The ResizeObserverBoxOptions values by their WAT codes.
-const RESIZE_BOXES = Object.freeze({
-  "content-box": layoutConstant("RESIZE_BOX_CONTENT"),
-  "border-box": layoutConstant("RESIZE_BOX_BORDER"),
-  "device-pixel-content-box": layoutConstant("RESIZE_BOX_DEVICE_PIXEL_CONTENT"),
-});
-const geometryStateFinalizer = new FinalizationRegistry(({ core, handle }) => {
-  core.exports.geometry_observer_release(handle);
-});
-
-function releaseGeometryState(state, core) {
-  if (!state?.geometryHandle) return;
-  core.status("geometry_observer_release", state.geometryHandle);
-  geometryStateFinalizer.unregister(state);
-  state.geometryHandle = 0n;
-}
 
 // The geometry of a delivery checkpoint, built once and read by every
 // observer: each observer reads the checkpoint's frozen layout across
@@ -37,14 +19,6 @@ export function observerLayout(serialized, boxes, viewport) {
     viewportIndex: serialized.viewportIndex, viewport, presented: true });
 }
 
-// The margin, threshold and intersection records of
-// geometry-observer-options.watpart and geometry-observers.watpart, by WAT
-// name without the GEOMETRY_ prefix.
-const OBSERVER = Object.freeze(Object.fromEntries([
-  "MARGIN_SIZE", "MARGIN_VALUE", "MARGIN_PERCENT", "MARGINS_SIZE", "THRESHOLD_SIZE", "THRESHOLD_VALUE",
-  "THRESHOLD_PRESENT", "INTERSECTION_SIZE", "INTERSECTION_VALUES", "INTERSECTION_VALUE_COUNT",
-  "INTERSECTION_INTERSECTING",
-].map((name) => [name, layoutConstant(`GEOMETRY_${name}`)])));
 const F64 = Float64Array.BYTES_PER_ELEMENT;
 
 // The first $count f64 values of the core's output.
@@ -54,11 +28,6 @@ function outputNumbers(core, operation, count) {
   return Array.from({ length: count }, (_, index) => view.getFloat64(index * F64, true));
 }
 
-// A margin record ({ value, unit }) at `at` of `view`.
-function writeMargin(view, at, margin) {
-  view.setFloat64(at + OBSERVER.MARGIN_VALUE, margin.value, true);
-  view.setUint32(at + OBSERVER.MARGIN_PERCENT, margin.unit === "%" ? 1 : 0, true);
-}
 
 function logicalSize(inlineSize, blockSize) {
   return Object.freeze([Object.freeze({ inlineSize, blockSize })]);
@@ -77,37 +46,35 @@ function rectangle(x, y, width, height) {
 }
 
 
-function normalizeThresholds(core, value) {
-  const thresholds = value === undefined ? [0] : Array.isArray(value) ? value : [value];
-  const normalized = thresholds.map(Number);
-  const pointer = core.status("abi_allocate", normalized.length * OBSERVER.THRESHOLD_SIZE);
-  const view = new DataView(core.memory.buffer);
-  for (let index = 0; index < normalized.length; index++) {
-    const at = pointer + index * OBSERVER.THRESHOLD_SIZE;
-    view.setFloat64(at + OBSERVER.THRESHOLD_VALUE, normalized[index] ?? 0, true);
-    view.setUint32(at + OBSERVER.THRESHOLD_PRESENT, index in normalized ? 1 : 0, true);
+// The entries of a rendering checkpoint, as the core gathers them
+// (rendering_observer_gather): RENDERING_GATHER_* and RENDERING_*_ENTRY_*.
+const GATHER = Object.freeze(Object.fromEntries(["GATHER_HEADER_SIZE", "GATHER_SKIPPED", "GATHER_DEPTH",
+  "RESIZE_ENTRY_SIZE", "INTERSECTION_ENTRY_SIZE", "ENTRY_TARGET", "ENTRY_VALUES", "INTERSECTION_ENTRY_INTERSECTING"]
+  .map((name) => [name, layoutConstant(`RENDERING_${name}`)])));
+
+export class ResizeObserverEntry {
+  constructor(fields) {
+    Object.assign(this, fields);
+    Object.freeze(this);
   }
-  const count = core.status("geometry_thresholds", pointer, normalized.length);
-  return outputNumbers(core, "geometry_thresholds", count).map((value) => Number.isNaN(value) ? undefined : value);
 }
-
-function parseRootMargin(core, value) {
-  if (!core.status("geometry_root_margin", ...core.input(String(value ?? "0px")))) {
-    throw new SyntaxError(core.outputString("geometry_root_margin"));
+export class IntersectionObserverEntry {
+  constructor(fields) {
+    Object.assign(this, fields);
+    Object.freeze(this);
   }
-  const view = core.output("geometry_root_margin");
-  return { parsed: Array.from({ length: 4 }, (_, index) => ({
-    value: view.getFloat64(index * OBSERVER.MARGIN_SIZE + OBSERVER.MARGIN_VALUE, true),
-    unit: view.getUint32(index * OBSERVER.MARGIN_SIZE + OBSERVER.MARGIN_PERCENT, true) ? "%" : "px",
-  })), cssText: view.text(core.decoder, OBSERVER.MARGINS_SIZE) };
 }
+Object.defineProperty(ResizeObserverEntry.prototype, Symbol.toStringTag, { value: "ResizeObserverEntry", configurable: true });
+Object.defineProperty(IntersectionObserverEntry.prototype, Symbol.toStringTag,
+  { value: "IntersectionObserverEntry", configurable: true });
 
-
+// The core keeps the targets and options of each observer
+// (rendering-observer-registry.watpart); the observer keeps its callback,
+// and the document's registry keeps observers that observe alive.
 class RenderingObserver {
   constructor(document, callback, registryName) {
     this._document = document;
     this._callback = callback;
-    this._targets = new Map();
     this._registryName = registryName;
     this._core = document._domCore;
     this._ownerHandle = document._coreHandle;
@@ -121,34 +88,55 @@ class RenderingObserver {
     this._core.renderingObserversById ??= new Map();
   }
   _transportUnobserve(target) {
-    releaseGeometryState(this._targets.get(target), this._core);
-    this._targets.delete(target);
+    this._core.status("rendering_observer_unobserve", this._id, target._coreHandle);
   }
   _transportDisconnect() {
-    for (const state of this._targets.values()) releaseGeometryState(state, this._core);
-    this._targets.clear();
+    this._core.status("rendering_observer_disconnect", this._id);
     this._document[this._registryName]?.delete(this);
-    this._core.status("rendering_observer_active", this._id, 0);
     this._core.renderingObserversById.delete(this._id);
   }
   _requireTarget(target) {
-    if (!target || target.nodeType !== 1) {
+    if (!target || typeof target.nodeType !== "number") {
       throw new TypeError("Observer target must be an Element");
     }
     return target;
   }
-  _register(target, state) {
-    releaseGeometryState(this._targets.get(target), this._core);
-    state.geometryHandle = this._core.status("geometry_observer_create", this._ownerHandle);
-    geometryStateFinalizer.register(state, { core: this._core, handle: state.geometryHandle }, state);
-    this._targets.set(target, state);
+  _observed() {
     this._document[this._registryName] ??= new Set();
     this._document[this._registryName].add(this);
-    this._core.status("rendering_observer_active", this._id, 1);
     // The document's registry keeps the observer alive; the core's lookup
     // is weak, so it never keeps the document.
     this._core.renderingObserversById.set(this._id, new WeakRef(this));
     this._document._componentRenderSurface?._scheduleObserverFrame();
+  }
+  // The entries of this observer in the checkpoint's geometry, and the
+  // header's skipped flag and shallowest depth.
+  _gather(geometry, minimumDepth, time) {
+    const count = this._core.status("rendering_observer_gather", this._id, geometry.handle, minimumDepth);
+    const view = this._core.output("rendering_observer_gather");
+    const resize = this instanceof DocumentResizeObserver;
+    const size = resize ? GATHER.RESIZE_ENTRY_SIZE : GATHER.INTERSECTION_ENTRY_SIZE;
+    const read = [];
+    for (let index = 0; index < count; index++) {
+      const at = GATHER.GATHER_HEADER_SIZE + index * size;
+      const values = Array.from({ length: resize ? 10 : 13 },
+        (_, value) => view.getFloat64(at + GATHER.ENTRY_VALUES + value * F64, true));
+      read.push({ target: view.getBigUint64(at + GATHER.ENTRY_TARGET, true), values,
+        intersecting: resize ? false : view.getUint32(at + GATHER.INTERSECTION_ENTRY_INTERSECTING, true) !== 0 });
+    }
+    const skipped = view.getUint32(GATHER.GATHER_SKIPPED, true) !== 0;
+    const depth = view.getInt32(GATHER.GATHER_DEPTH, true);
+    const entries = read.map(({ target, values, intersecting }) => resize
+      ? new ResizeObserverEntry({ target: this._core.wrapperFor(target), contentRect: rectangle(...values.slice(0, 4)),
+        borderBoxSize: logicalSize(values[4], values[5]),
+        contentBoxSize: logicalSize(values[6], values[7]),
+        devicePixelContentBoxSize: logicalSize(values[8], values[9]) })
+      : new IntersectionObserverEntry({ time, target: this._core.wrapperFor(target),
+        rootBounds: rectangle(...values.slice(0, 4)),
+        boundingClientRect: rectangle(...values.slice(4, 8)),
+        intersectionRect: rectangle(...values.slice(8, 12)),
+        intersectionRatio: values[12], isIntersecting: intersecting }));
+    return { entries, shallowestDepth: depth < 0 ? Infinity : depth, skipped };
   }
 }
 
@@ -158,41 +146,16 @@ class ResizeObserverRuntime extends RenderingObserver {
     super(document, callback, "_resizeObservers");
   }
   _transportObserve(target, box) {
-    this._register(target, { box, signature: null });
-  }
-  _gather(serialized, boxes, geometry, minimumDepth) {
-    const entries = [];
-    let shallowestDepth = Infinity;
-    let skipped = false;
-    for (const [target, state] of this._targets) {
-      const index = serialized.indexOf.get(target);
-      if (index === undefined || !boxes[index]) continue;
-      const outcome = this._core.status("geometry_resize", state.geometryHandle,
-        geometry.handle, target._coreHandle,
-        RESIZE_BOXES[state.box],
-        minimumDepth);
-      if (outcome === RESIZE_UNCHANGED) continue;
-      if (outcome === RESIZE_SKIPPED) { skipped = true; continue; }
-      const values = outputNumbers(this._core, "geometry_resize", 10);
-      shallowestDepth = Math.min(shallowestDepth,
-        this._core.status("geometry_observer_depth", state.geometryHandle));
-      entries.push(Object.freeze({ target, contentRect: rectangle(...values.slice(0, 4)),
-        borderBoxSize: logicalSize(values[4], values[5]),
-        contentBoxSize: logicalSize(values[6], values[7]),
-        devicePixelContentBoxSize: logicalSize(values[8], values[9]) }));
-    }
-    return { entries, shallowestDepth, skipped };
+    this._core.status("resize_observer_observe", this._id, target._coreHandle,
+      box === undefined ? 0 : 1, ...this._core.nullableInput(box === undefined ? null : String(box)));
+    this._observed();
   }
 }
 
+// The box member of the options, which the core reads
+// (resize_observer_observe).
 function normalizeResizeOptions(options) {
-  const box = options.box ?? "content-box";
-  if (
-    !["content-box", "border-box", "device-pixel-content-box"].includes(box)
-  ) {
-    throw new TypeError(`Unsupported ResizeObserver box "${box}"`);
-  }
-  return box;
+  return options?.box;
 }
 
 export const DocumentResizeObserver = createResizeObserverClass({
@@ -203,42 +166,31 @@ export const DocumentResizeObserver = createResizeObserverClass({
 class IntersectionObserverRuntime extends RenderingObserver {
   constructor(document, callback, options) {
     super(document, callback, "_intersectionObservers");
-    this.root = options.root ?? null;
-    const margin = parseRootMargin(this._core, options.rootMargin);
-    this._rootMargins = margin.parsed;
-    this.rootMargin = margin.cssText;
-    this.thresholds = Object.freeze(normalizeThresholds(this._core, options.threshold));
+    const margin = options.rootMargin;
+    const threshold = options.threshold;
+    const thresholds = threshold === undefined ? [] : (Array.isArray(threshold) ? threshold : [threshold]).map(Number);
+    const [thresholdsPointer, thresholdsLength] = this._core.byteInput(new Uint8Array(new Float64Array(thresholds).buffer));
+    this._core.status("intersection_observer_configure", this._id, options.root?._coreHandle ?? 0n,
+      margin === undefined ? 0 : 1, ...this._core.nullableInput(margin === undefined ? null : String(margin)),
+      threshold === undefined ? 0 : 1, thresholdsPointer, thresholdsLength, thresholds.length);
   }
   _transportObserve(target) {
-    this._register(target, { thresholdIndex: null, isIntersecting: null });
+    this._core.status("intersection_observer_observe", this._id, target._coreHandle);
+    this._observed();
   }
   _transportTakeRecords() {
     return [];
   }
-  _gather(serialized, boxes, geometry, time) {
-    const entries = [];
-    for (const [target, state] of this._targets) {
-      const index = serialized.indexOf.get(target);
-      if (index === undefined || !boxes[index]) continue;
-      const bytes = new Uint8Array(OBSERVER.MARGINS_SIZE + this.thresholds.length * F64);
-      const view = new DataView(bytes.buffer);
-      this._rootMargins.forEach((margin, index) => writeMargin(view, index * OBSERVER.MARGIN_SIZE, margin));
-      this.thresholds.forEach((threshold, index) => view.setFloat64(OBSERVER.MARGINS_SIZE + index * F64, threshold, true));
-      const pointer = this._core.status("abi_allocate", bytes.byteLength);
-      this._core.refreshBytes().set(bytes, pointer);
-      if (!this._core.status("geometry_intersection", state.geometryHandle,
-        geometry.handle, target._coreHandle, this.root?._coreHandle ?? 0n,
-        pointer, pointer + OBSERVER.MARGINS_SIZE, this.thresholds.length)) continue;
-      const values = outputNumbers(this._core, "geometry_intersection", OBSERVER.INTERSECTION_VALUE_COUNT);
-      const resultView = this._core.output("geometry_intersection");
-      const isIntersecting = Boolean(resultView.getUint32(OBSERVER.INTERSECTION_INTERSECTING, true));
-      entries.push(Object.freeze({ time, target,
-        rootBounds: rectangle(...values.slice(0, 4)),
-        boundingClientRect: rectangle(...values.slice(4, 8)),
-        intersectionRect: rectangle(...values.slice(8, 12)),
-        intersectionRatio: values[12], isIntersecting }));
-    }
-    return entries;
+  _bindingRoot() {
+    return this._core.wrapperFor(this._core.handle("intersection_observer_root", this._id));
+  }
+  _bindingRootMargin() {
+    return this._core.string("intersection_observer_root_margin", this._id);
+  }
+  _bindingThresholds() {
+    this._thresholds ??= Object.freeze(outputNumbers(this._core, "intersection_observer_thresholds",
+      this._core.status("intersection_observer_thresholds", this._id)));
+    return this._thresholds;
   }
 }
 
@@ -246,21 +198,20 @@ export const DocumentIntersectionObserver = createIntersectionObserverClass({
   Base: IntersectionObserverRuntime,
 });
 
-// `layout()` answers the checkpoint's geometry (observerLayout of
-// `boxes`), which the caller owns: the frame reads it again for its
+// `layout()` answers the checkpoint's geometry (observerLayout of the
+// frame's boxes), which the caller owns: the frame reads it again for its
 // scrollbars when it presents these boxes.
 export function deliverRenderingObservers(
   document,
-  serialized,
-  boxes,
   time,
   minimumResizeDepth,
   layout,
 ) {
   let delivered = 0;
+  let resizeDelivered = 0;
   let shallowestResizeDepth = Infinity;
   let skippedResize = false;
-  if (!document) return { delivered, shallowestResizeDepth, skippedResize };
+  if (!document) return { delivered, resizeDelivered, shallowestResizeDepth, skippedResize };
   const core = document._domCore;
   const owner = document._coreHandle;
   const checkpoint = core.status("rendering_checkpoint_begin", owner);
@@ -277,25 +228,15 @@ export function deliverRenderingObservers(
       try {
         if (observer) {
           geometry ??= layout();
-          let entries;
+          const result = observer._gather(geometry, minimumResizeDepth, time);
+          const entries = result.entries;
           if (observer instanceof DocumentResizeObserver) {
-            const result = observer._gather(
-              serialized,
-              boxes,
-              geometry,
-              minimumResizeDepth,
-            );
-            entries = result.entries;
-            shallowestResizeDepth = Math.min(
-              shallowestResizeDepth,
-              result.shallowestDepth,
-            );
+            shallowestResizeDepth = Math.min(shallowestResizeDepth, result.shallowestDepth);
             skippedResize ||= result.skipped;
-          } else {
-            entries = observer._gather(serialized, boxes, geometry, time);
+            resizeDelivered += entries.length;
           }
           if (entries.length) {
-            enterComponentCode(observer._document, observer._callback, observer, [entries, observer]);
+            enterComponentCode(observer._document, invokeRenderingObserver, observer, [entries]);
           }
           delivered += entries.length;
         }
@@ -316,8 +257,22 @@ export function deliverRenderingObservers(
   } finally {
     core.status("rendering_checkpoint_abort", checkpoint, owner, token);
   }
-  return { delivered, shallowestResizeDepth, skippedResize };
+  return { delivered, resizeDelivered, shallowestResizeDepth, skippedResize };
 }
+
+// Calls the observer's callback with `entries` as component code of its
+// document. Resize Observer "broadcast active resize observations" and
+// Intersection Observer "notify intersection observers" invoke it with
+// Web IDL's "report": an exception it throws is reported for its document,
+// and the other observers still run.
+function invokeRenderingObserver(entries) {
+  try {
+    this._callback(entries, this);
+  } catch (error) {
+    reportComponentException(this._document, error);
+  }
+}
+
 export function documentHasRenderingObservers(document) {
   return Boolean(
     document?._resizeObservers?.size || document?._intersectionObservers?.size,

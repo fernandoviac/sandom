@@ -34,13 +34,16 @@
 // the sandom-fonts checkout next to Sandom; a certified run maps it to the
 // published set. Without a mapping, the location is the published set. The npm
 // package has no import map, so its build writes the published set as the
-// specifier (deployment/build-npm.js). Every file is checked against the
-// SHA-256 of the pin before use.
+// specifier (deployment/build-npm.js). A host that installs the npm package
+// and holds the set at another place, such as a sandom-fonts checkout at the
+// pinned commit, passes that place as the `location` option of
+// loadBundledSystemFonts or loadFontSetFallbackFamilies. Every file is
+// checked against the SHA-256 of the pin before use.
 //
 // The provenance and licence of each file are in docs/legal/fonts.md.
 
 import { FONT_SET } from "./font-set.js";
-import { readPackageAsset } from "./package-assets.js";
+import { readFontSetAsset } from "./package-assets.js";
 import { sharedDomCore } from "./dom-wasm/core.js";
 import { layoutConstant } from "./wasm/layout-table.js";
 
@@ -149,7 +152,7 @@ function faceSelector(faces) {
 
 export const BUNDLED_SYSTEM_FONTS_SYMBOL = Symbol.for("sandom.bundledSystemFonts");
 export const FONT_SET_FALLBACK_FAMILIES_SYMBOL = Symbol.for("sandom.fontSetFallbackFamilies");
-export const FONT_SET_SPECIFIER = "https://cdn.urania-libs.com/set/2621941e2c701e45/sandom-fonts/";
+export const FONT_SET_SPECIFIER = "https://cdn.urania-libs.com/set/103a4ecec19d8f16/sandom-fonts/";
 
 // The location of the font set: the import-map target of
 // FONT_SET_SPECIFIER, else the published set of the pin. The npm package
@@ -173,7 +176,7 @@ async function readSetFile(location, path) {
     throw new Error(`The pinned font set ${FONT_SET.setHash} has no file ${path}; pin a set that has it (tools/pin-font-set.js)`);
   }
   const url = new URL(path, location);
-  const bytes = await readPackageAsset(url);
+  const bytes = await readFontSetAsset(location, path);
   const observed = hex(await crypto.subtle.digest("SHA-256", bytes));
   if (observed !== expected) {
     throw new Error(

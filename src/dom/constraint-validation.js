@@ -8,6 +8,7 @@ import { elementLabels } from "./form-dom.js";
 import { setSubmissionValue } from "./form-submission-values.js";
 import { withCustomElementReactions } from "./custom-elements.js";
 import { nodeMember } from "./node-members.js";
+import { recordInstalledBinding } from "./dom-bindings.generated.js";
 
 const INPUT_ACTIVATION_CHECK_VALIDITY = layoutConstant("INPUT_ACTIVATION_CHECK_VALIDITY");
 const INPUT_ACTIVATION_REPORT_VALIDITY = layoutConstant("INPUT_ACTIVATION_REPORT_VALIDITY");
@@ -41,13 +42,14 @@ for (const [name, bit] of VALIDITY_FLAGS) {
     get() {
       const element = validityElements.get(this);
       if (element === undefined) throw new TypeError(`Illegal invocation: ${name} needs a ValidityState`);
-      return (element._domCore.status("input_control_validity", element._coreHandle) & bit) !== 0;
+      return element._domCore.status("input_control_validity_flag", element._coreHandle, bit) === 1;
     },
     enumerable: true,
     configurable: true,
   });
 }
 Object.defineProperty(ValidityState.prototype, Symbol.toStringTag, { value: "ValidityState", configurable: true });
+recordInstalledBinding(ValidityState.prototype, "ValidityState");
 
 const validityStates = new WeakMap();
 function validityOf(element) {
@@ -119,7 +121,10 @@ const methods = {
 // Installs the members on the prototypes of the listed elements, and the
 // methods on the form prototype.
 export function installConstraintValidationBindings(prototypes, formPrototype) {
-  for (const prototype of prototypes) Object.defineProperties(prototype, { ...members, ...methods });
+  for (const prototype of prototypes) {
+    Object.defineProperties(prototype, { ...members, ...methods });
+    recordInstalledBinding(prototype, "ConstraintValidation");
+  }
   Object.defineProperties(formPrototype, {
     ...methods,
     // [CEReactions] reset(): the form's reset

@@ -8,7 +8,7 @@
   ;; empty, the call's output and its error message.
   (memory (export "memory") 1)
 
-  (global $INPUT i32 (i32.const 16384))
+  (global $INPUT i32 (i32.const 16384)) (; host ;)
   (global $transientBase (mut i32) (i32.const 16384))
   (global $transientEnd (mut i32) (i32.const 16384))
   (global $outputPointer (mut i32) (i32.const 0))
@@ -82,19 +82,19 @@
   ;; empty for arrays and objects when the binding omits composite JSON).
   ;; The elements of an array follow its entry; the key (a string entry) and
   ;; value of each field follow an object's entry.
-  (global $HOST_VALUE_TAG i32 (i32.const 0))
-  (global $HOST_VALUE_NUMBER i32 (i32.const 4))
-  (global $HOST_VALUE_TEXT_LENGTH i32 (i32.const 12))
-  (global $HOST_VALUE_TEXT i32 (i32.const 16))
-  (global $HOST_VALUE_JSON_LENGTH_SIZE i32 (i32.const 4))
-  (global $HOST_VALUE_TAG_UNDEFINED i32 (i32.const 0))
-  (global $HOST_VALUE_TAG_NULL i32 (i32.const 1))
-  (global $HOST_VALUE_TAG_NUMBER i32 (i32.const 2))
-  (global $HOST_VALUE_TAG_STRING i32 (i32.const 3))
-  (global $HOST_VALUE_TAG_BOOLEAN i32 (i32.const 4))
-  (global $HOST_VALUE_TAG_OBJECT i32 (i32.const 5))
-  (global $HOST_VALUE_TAG_ARRAY i32 (i32.const 6))
-  (global $HOST_VALUE_TAG_OTHER i32 (i32.const 7))
+  (global $HOST_VALUE_TAG i32 (i32.const 0)) (; host ;)
+  (global $HOST_VALUE_NUMBER i32 (i32.const 4)) (; host ;)
+  (global $HOST_VALUE_TEXT_LENGTH i32 (i32.const 12)) (; host ;)
+  (global $HOST_VALUE_TEXT i32 (i32.const 16)) (; host ;)
+  (global $HOST_VALUE_JSON_LENGTH_SIZE i32 (i32.const 4)) (; host ;)
+  (global $HOST_VALUE_TAG_UNDEFINED i32 (i32.const 0)) (; host ;)
+  (global $HOST_VALUE_TAG_NULL i32 (i32.const 1)) (; host ;)
+  (global $HOST_VALUE_TAG_NUMBER i32 (i32.const 2)) (; host ;)
+  (global $HOST_VALUE_TAG_STRING i32 (i32.const 3)) (; host ;)
+  (global $HOST_VALUE_TAG_BOOLEAN i32 (i32.const 4)) (; host ;)
+  (global $HOST_VALUE_TAG_OBJECT i32 (i32.const 5)) (; host ;)
+  (global $HOST_VALUE_TAG_ARRAY i32 (i32.const 6)) (; host ;)
+  (global $HOST_VALUE_TAG_OTHER i32 (i32.const 7)) (; host ;)
   (global $hostValuesStart (mut i32) (i32.const 0))
   (global $hostValuesEnd (mut i32) (i32.const 0))
   ;; The last entry that $hostValueAt reached and its index: a read at or
@@ -332,9 +332,9 @@
   ;; The request check of a file encoder: value 0, the request's format,
   ;; must be that of $format (ENCODER_FORMAT_*); an Error names the encoder
   ;; otherwise.
-  (global $ENCODER_FORMAT_PNG i32 (i32.const 0))
-  (global $ENCODER_FORMAT_BMP i32 (i32.const 4))
-  (global $ENCODER_FORMAT_PPM i32 (i32.const 5))
+  (global $ENCODER_FORMAT_PNG i32 (i32.const 0)) (; host ;)
+  (global $ENCODER_FORMAT_BMP i32 (i32.const 4)) (; host ;)
+  (global $ENCODER_FORMAT_PPM i32 (i32.const 5)) (; host ;)
   (func (export "output_encoder_request") (param $format i32) (param $values i32) (param $valuesLength i32) (result i32)
     (call $beginOperation)
     (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
@@ -349,7 +349,7 @@
 
   ;; OUTPUT_PNG_DISPLAY_P3 when value 0, a PNG request's output primaries,
   ;; is display-p3: the file embeds the Display P3 profile.
-  (global $OUTPUT_PNG_DISPLAY_P3 i32 (i32.const 1))
+  (global $OUTPUT_PNG_DISPLAY_P3 i32 (i32.const 1)) (; host ;)
   (func (export "output_png_profile") (param $values i32) (param $valuesLength i32) (result i32)
     (call $beginOperation)
     (call $hostValuesBegin (local.get $values) (local.get $valuesLength))
@@ -362,8 +362,8 @@
   ;; A JPEG takes $quality when it is a number ($hasQuality 1) from 0 to
   ;; 1, else Chrome's default 0.92. Returns the JPEG quality in percent,
   ;; rounded, or CANVAS_ENCODING_PNG; the output is the MIME type.
-  (global $CANVAS_ENCODING_PNG i32 (i32.const -1))
-  (global $CANVAS_ENCODING_TYPES i32 (i32.const 4096))
+  (global $CANVAS_ENCODING_PNG i32 (i32.const -1)) (; host ;)
+  (global $CANVAS_ENCODING_TYPES i32 (i32.const 4096)) (; host ;)
   (data (i32.const 4096) "image/jpegimage/png")
   (func (export "canvas_encoding") (param $hasType i32) (param $quality f64) (param $hasQuality i32)
     (param $type i32) (param $typeLength i32) (result i32)
@@ -403,22 +403,22 @@
   ;; each primaries and transfer function pieces; u32 alpha mode count and
   ;; the alpha mode pieces; u32 1 when the format requires mastering
   ;; metadata for its encodings.
-  (global $FORMAT_CONTRACT_SIZE i32 (i32.const 168))
-  (global $FORMAT_CONTRACT_NAME i32 (i32.const 0))
-  (global $FORMAT_CONTRACT_DEPTH_COUNT i32 (i32.const 4))
-  (global $FORMAT_CONTRACT_DEPTHS i32 (i32.const 8))
-  (global $FORMAT_CONTRACT_DEPTH_SIZE i32 (i32.const 16))
-  (global $FORMAT_CONTRACT_DEPTH_NUMBER i32 (i32.const 0))
-  (global $FORMAT_CONTRACT_DEPTH_PIECE i32 (i32.const 8))
-  (global $FORMAT_CONTRACT_ENCODING_COUNT i32 (i32.const 104))
-  (global $FORMAT_CONTRACT_ENCODINGS i32 (i32.const 108))
-  (global $FORMAT_CONTRACT_ENCODING_SIZE i32 (i32.const 8))
-  (global $FORMAT_CONTRACT_ENCODING_PRIMARIES i32 (i32.const 0))
-  (global $FORMAT_CONTRACT_ENCODING_TRANSFER i32 (i32.const 4))
-  (global $FORMAT_CONTRACT_ALPHA_COUNT i32 (i32.const 148))
-  (global $FORMAT_CONTRACT_ALPHAS i32 (i32.const 152))
-  (global $FORMAT_CONTRACT_ALPHA_SIZE i32 (i32.const 4))
-  (global $FORMAT_CONTRACT_MASTERING i32 (i32.const 164))
+  (global $FORMAT_CONTRACT_SIZE i32 (i32.const 168)) (; host ;)
+  (global $FORMAT_CONTRACT_NAME i32 (i32.const 0)) (; host ;)
+  (global $FORMAT_CONTRACT_DEPTH_COUNT i32 (i32.const 4)) (; host ;)
+  (global $FORMAT_CONTRACT_DEPTHS i32 (i32.const 8)) (; host ;)
+  (global $FORMAT_CONTRACT_DEPTH_SIZE i32 (i32.const 16)) (; host ;)
+  (global $FORMAT_CONTRACT_DEPTH_NUMBER i32 (i32.const 0)) (; host ;)
+  (global $FORMAT_CONTRACT_DEPTH_PIECE i32 (i32.const 8)) (; host ;)
+  (global $FORMAT_CONTRACT_ENCODING_COUNT i32 (i32.const 104)) (; host ;)
+  (global $FORMAT_CONTRACT_ENCODINGS i32 (i32.const 108)) (; host ;)
+  (global $FORMAT_CONTRACT_ENCODING_SIZE i32 (i32.const 8)) (; host ;)
+  (global $FORMAT_CONTRACT_ENCODING_PRIMARIES i32 (i32.const 0)) (; host ;)
+  (global $FORMAT_CONTRACT_ENCODING_TRANSFER i32 (i32.const 4)) (; host ;)
+  (global $FORMAT_CONTRACT_ALPHA_COUNT i32 (i32.const 148)) (; host ;)
+  (global $FORMAT_CONTRACT_ALPHAS i32 (i32.const 152)) (; host ;)
+  (global $FORMAT_CONTRACT_ALPHA_SIZE i32 (i32.const 4)) (; host ;)
+  (global $FORMAT_CONTRACT_MASTERING i32 (i32.const 164)) (; host ;)
   (func (export "output_format_contract") (param $format i32) (result i32)
     (local $contract i32) (local $out i32) (local $index i32) (local $count i32) (local $mask i32)
     (call $beginOperation)
@@ -568,19 +568,19 @@
   ;; text depth), u32 bit depth piece, u32 alpha mode, tone map and gamut map
   ;; pieces, u32 target peak source (REQUEST_PEAK_*), f64 default target
   ;; peak. Error 18 names the first failed rule.
-  (global $REQUEST_CHECK_SIZE i32 (i32.const 48))
-  (global $REQUEST_CHECK_DYNAMIC_RANGE i32 (i32.const 0))
-  (global $REQUEST_CHECK_BIT_DEPTH i32 (i32.const 8))
-  (global $REQUEST_CHECK_BIT_DEPTH_PIECE i32 (i32.const 16))
-  (global $REQUEST_CHECK_ALPHA_MODE i32 (i32.const 20))
-  (global $REQUEST_CHECK_TONE_MAP i32 (i32.const 24))
-  (global $REQUEST_CHECK_GAMUT_MAP i32 (i32.const 28))
-  (global $REQUEST_CHECK_PEAK_SOURCE i32 (i32.const 32))
-  (global $REQUEST_CHECK_PEAK i32 (i32.const 40))
+  (global $REQUEST_CHECK_SIZE i32 (i32.const 48)) (; host ;)
+  (global $REQUEST_CHECK_DYNAMIC_RANGE i32 (i32.const 0)) (; host ;)
+  (global $REQUEST_CHECK_BIT_DEPTH i32 (i32.const 8)) (; host ;)
+  (global $REQUEST_CHECK_BIT_DEPTH_PIECE i32 (i32.const 16)) (; host ;)
+  (global $REQUEST_CHECK_ALPHA_MODE i32 (i32.const 20)) (; host ;)
+  (global $REQUEST_CHECK_TONE_MAP i32 (i32.const 24)) (; host ;)
+  (global $REQUEST_CHECK_GAMUT_MAP i32 (i32.const 28)) (; host ;)
+  (global $REQUEST_CHECK_PEAK_SOURCE i32 (i32.const 32)) (; host ;)
+  (global $REQUEST_CHECK_PEAK i32 (i32.const 40)) (; host ;)
   ;; The target peak source: the request's value, null, or the default.
-  (global $REQUEST_PEAK_REQUEST i32 (i32.const 0))
-  (global $REQUEST_PEAK_NULL i32 (i32.const 1))
-  (global $REQUEST_PEAK_DEFAULT i32 (i32.const 2))
+  (global $REQUEST_PEAK_REQUEST i32 (i32.const 0)) (; host ;)
+  (global $REQUEST_PEAK_NULL i32 (i32.const 1)) (; host ;)
+  (global $REQUEST_PEAK_DEFAULT i32 (i32.const 2)) (; host ;)
   (func (export "output_request_check") (param $format i32) (param $values i32) (param $valuesLength i32) (result i32)
     (local $contract i32) (local $value i32) (local $transfer i32) (local $hdrEncoding i32) (local $range i32)
     (local $depth i32) (local $alpha i32) (local $tone i32) (local $gamut i32) (local $peakSource i32)

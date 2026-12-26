@@ -359,6 +359,17 @@
         (then
           (local.set $command (i32.add (local.get $command) (global.get $CMD_POP_CLIP_SIZE)))
           (br $commands)))
+      ;; A pattern draws its tile over its destination rect (tile units,
+      ;; through its transform to CSS px); its tile's commands paint
+      ;; there and nowhere else.
+      (if (i32.eq (local.get $opcode) (global.get $CMD_PUSH_PATTERN))
+        (then
+          (local.set $size (call $damagePatternSkip (local.get $command)))
+          (local.set $transform (i32.add (local.get $command) (global.get $CMD_PUSH_PATTERN_OFFSET_TRANSFORM)))
+          (local.set $x (f32.load (i32.add (local.get $command) (global.get $CMD_PUSH_PATTERN_OFFSET_DEST_X))))
+          (local.set $y (f32.load (i32.add (local.get $command) (global.get $CMD_PUSH_PATTERN_OFFSET_DEST_Y))))
+          (local.set $width (f32.load (i32.add (local.get $command) (global.get $CMD_PUSH_PATTERN_OFFSET_DEST_WIDTH))))
+          (local.set $height (f32.load (i32.add (local.get $command) (global.get $CMD_PUSH_PATTERN_OFFSET_DEST_HEIGHT))))))
       ;; A node or scroll marker draws nothing.
       (if (i32.or (i32.eq (local.get $opcode) (global.get $CMD_SET_NODE))
             (i32.eq (local.get $opcode) (global.get $CMD_SET_SCROLL)))
@@ -403,6 +414,38 @@
     (f32.sub (local.get $left) (local.get $x)) (f32.sub (local.get $top) (local.get $y))
     (f32.sub (local.get $right) (local.get $x)) (f32.sub (local.get $bottom) (local.get $y)))
 
+;; The bytes from the pattern push at $command through its matching pop
+  ;; (a walk inside the pattern ends at the command cursor first).
+  (func $damagePatternSkip (param $command i32) (result i32)
+    (local $at i32) (local $depth i32) (local $opcode i32)
+    (local.set $at (local.get $command))
+    (block $done (loop $commands
+      (br_if $done (i32.ge_u (local.get $at) (global.get $commandCursor)))
+      (local.set $opcode (i32.load8_u (local.get $at)))
+      (if (i32.eq (local.get $opcode) (global.get $CMD_PUSH_PATTERN))
+        (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.eq (local.get $opcode) (global.get $CMD_POP_PATTERN))
+        (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (local.set $at (i32.add (local.get $at) (call $emittedCommandSize (local.get $at) (global.get $commandCursor))))
+      (br_if $commands (local.get $depth))))
+    (i32.sub (local.get $at) (local.get $command)))
+
+  ;; The area in CSS px where the innermost pattern being emitted repeats
+  ;; its tile (left, top, right, bottom; $emitSvgPattern), and whether one
+  ;; is: its content and its template paint there.
+  (global $damagePatternActive (mut i32) (i32.const 0))
+  (global $damagePatternLeft (mut f32) (f32.const 0))
+  (global $damagePatternTop (mut f32) (f32.const 0))
+  (global $damagePatternRight (mut f32) (f32.const 0))
+  (global $damagePatternBottom (mut f32) (f32.const 0))
+
+  ;; The display that damage reads node $nodePtr's area by: a pattern
+  ;; template paints as an SVG shape, through its ink ($emitSvgPattern).
+  (func $damageDisplay (param $nodePtr i32) (result i32)
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_KIND))) (global.get $SVG_KIND_PATTERN))
+      (then (return (global.get $DISPLAY_SVG_SHAPE))))
+    (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+
   ;; Records, at $offset of node $i's damage entry with flag $flag, the
   ;; area that the node's commands from $start cover.
   (func $damageAreaRecord (param $i i32) (param $start i32) (param $offset i32) (param $flag i32)
@@ -411,8 +454,13 @@
     ;; A query emit can paint another scene: it leaves the damage state of
     ;; the render pipeline alone ($queryEmitMode).
     (if (global.get $queryEmitMode) (then (return)))
-    (call $damageCommandsArea (local.get $start))
-    (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
+    (if (global.get $damagePatternActive)
+      (then
+        (local.set $left (global.get $damagePatternLeft)) (local.set $top (global.get $damagePatternTop))
+        (local.set $right (global.get $damagePatternRight)) (local.set $bottom (global.get $damagePatternBottom)))
+      (else
+        (call $damageCommandsArea (local.get $start))
+        (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)))
     (local.set $entry (i32.add (call $damageNode (local.get $i)) (local.get $offset)))
     (f32.store (local.get $entry) (local.get $left))
     (f32.store offset=4 (local.get $entry) (local.get $top))
@@ -808,7 +856,7 @@
     (local $boxOccludable i32)
     (local.set $nodePtr (call $nodePtrOf (local.get $i)))
     (local.set $entry (call $damageNode (local.get $i)))
-    (local.set $display (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+    (local.set $display (call $damageDisplay (local.get $nodePtr)))
     (if (i32.eq (local.get $display) (global.get $DISPLAY_SVG_SHAPE))
       (then
         (if (i32.and (i32.load offset=16 (local.get $entry)) (i32.const 1))
@@ -1130,7 +1178,7 @@
     (local $left f32) (local $top f32) (local $right f32) (local $bottom f32)
     (local $outline f32) (local $entry i32) (local $display i32)
     (local.set $entry (call $damageNode (local.get $i)))
-    (local.set $display (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+    (local.set $display (call $damageDisplay (local.get $nodePtr)))
     (if (i32.eq (local.get $display) (global.get $DISPLAY_SVG_SHAPE))
       (then
         (if (i32.and (i32.load offset=16 (local.get $entry)) (i32.const 1))

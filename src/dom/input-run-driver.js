@@ -12,7 +12,7 @@
 //   so that the run begins at the state that the runs before it leave.
 // - frame(event) takes a frame event { code, target, pseudo, elapsed,
 //   name }: INPUT_FRAME_EVENT_* `code` at node handle `target` (0n for the
-//   document), `pseudo` 0 the element, 1 ::before, 2 ::after.
+//   document), `pseudo` 0 the element, 1 ::before, 2 ::after, 7 ::marker.
 // - whenIdle(callback) calls `callback` once no run steps, waits or is
 //   held: at once when none does.
 import { dispatchEvent } from "./events.js";
@@ -24,7 +24,7 @@ const FRAME_EVENT_CODES = new Map([
   ["transitioncancel", 6], ["animationstart", 7], ["animationiteration", 8], ["animationend", 9],
   ["animationcancel", 10],
 ]);
-const PSEUDO_CODES = new Map([["", 0], ["::before", 1], ["::after", 2]]);
+const PSEUDO_CODES = new Map([["", 0], ["::before", 1], ["::after", 2], ["::marker", 7]]);
 
 export function setInputRunDriver(document, driver) {
   if (drivers.has(document)) throw new Error("setInputRunDriver: the document already has a run driver");

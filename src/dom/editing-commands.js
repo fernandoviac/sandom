@@ -13,6 +13,7 @@
 // the window has transient activation, and paste never, as Chrome does for
 // a script.
 import { layoutConstant } from "../wasm/layout-table.js";
+import { recordInstalledBinding } from "./dom-bindings.generated.js";
 import { withCustomElementReactions } from "./custom-elements.js";
 import { activationClock } from "./local-time.js";
 
@@ -38,6 +39,9 @@ function enabled(document, code) {
 }
 
 export function installEditingCommands(prototype) {
+  // The queryCommand* members as the core serves them (the catalog
+  // DocumentEditingFields).
+  recordInstalledBinding(prototype, "DocumentEditingFields");
   Object.defineProperties(prototype, {
     execCommand: {
       value: function execCommand(commandId, _showUI = false, value = "") {
@@ -58,7 +62,13 @@ export function installEditingCommands(prototype) {
     },
     queryCommandEnabled: {
       value: function queryCommandEnabled(commandId) {
-        return enabled(this, commandCode(this, commandId));
+        if (!this._editingCommands) return false;
+        const command = String(commandId);
+        // The clock reads the surface, which can start a core operation:
+        // it comes before the staged input.
+        const clock = activationClock(this);
+        return this._domCore.status("editing_query_enabled", this._coreHandle,
+          ...this._domCore.input(command), clock) === 1;
       },
       writable: true,
       enumerable: true,
@@ -66,8 +76,7 @@ export function installEditingCommands(prototype) {
     },
     queryCommandIndeterm: {
       value: function queryCommandIndeterm(commandId) {
-        const code = commandCode(this, commandId);
-        return code !== 0 && this._domCore.status("editing_command_indeterm", this._coreHandle, code) === 1;
+        return this._domCore.status("editing_query_indeterm", this._coreHandle, ...this._domCore.input(String(commandId))) === 1;
       },
       writable: true,
       enumerable: true,
@@ -75,8 +84,7 @@ export function installEditingCommands(prototype) {
     },
     queryCommandState: {
       value: function queryCommandState(commandId) {
-        const code = commandCode(this, commandId);
-        return code !== 0 && this._domCore.status("editing_command_state", this._coreHandle, code) === 1;
+        return this._domCore.status("editing_query_state", this._coreHandle, ...this._domCore.input(String(commandId))) === 1;
       },
       writable: true,
       enumerable: true,
@@ -84,7 +92,7 @@ export function installEditingCommands(prototype) {
     },
     queryCommandSupported: {
       value: function queryCommandSupported(commandId) {
-        return commandCode(this, commandId) !== 0;
+        return this._domCore.status("editing_query_supported", ...this._domCore.input(String(commandId))) === 1;
       },
       writable: true,
       enumerable: true,
@@ -92,9 +100,7 @@ export function installEditingCommands(prototype) {
     },
     queryCommandValue: {
       value: function queryCommandValue(commandId) {
-        const code = commandCode(this, commandId);
-        if (code === 0) return "";
-        return this._domCore.string("editing_command_value", this._coreHandle, code) ?? "";
+        return this._domCore.string("editing_query_value", this._coreHandle, ...this._domCore.input(String(commandId))) ?? "";
       },
       writable: true,
       enumerable: true,

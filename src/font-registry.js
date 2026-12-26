@@ -258,6 +258,11 @@ function createRegistry({
   // Opaque host owner identities stay live exactly while native faces use them.
   const runtimeOwnerTokens = new Map();
   const facesByID = new Map();
+  // The IDs of the faces that the registry removed (an unregistered runtime
+  // face, a forgotten host answer): the engine of a shared runtime can still
+  // hold a range request of one from the document that declared it
+  // (faceRemoved).
+  const removedFaceIDs = new Set();
   // The inspection record of each face whose bytes the core keeps:
   // { family, weight, stretch } (hosted and runtime faces).
   const keptFaceRecords = new Map();
@@ -310,6 +315,7 @@ function createRegistry({
     for (const [faceID, resourceHandle] of released) {
       faceIDs.delete(facesByID.get(faceID));
       facesByID.delete(faceID);
+      removedFaceIDs.add(faceID);
       keptFaceRecords.delete(faceID);
       resources.delete(faceID);
       if (resourceHandle !== 0n) engineSourceTransport?.release({ resourceHandle });
@@ -481,6 +487,7 @@ function createRegistry({
     else specification.faces.push(face);
     faceIDs.set(registered, faceID);
     facesByID.set(faceID, registered);
+    removedFaceIDs.delete(faceID);
     if (fields.bytes) {
       // `document`: the handle of the face's document, 0n for a face of
       // every document; the renderer names an engine instance after a face
@@ -510,6 +517,12 @@ function createRegistry({
     return face.load();
   }
 
+  // The owner of runtime face `faceID` of this registry's catalog
+  // (registerRuntimeFont, declareRuntimeFont), or null.
+  function runtimeFaceOwner(faceID) {
+    return facesByID.get(faceID)?.owner ?? null;
+  }
+
   function unregisterRuntimeFont(familyKey, owner) {
     const ownerBinding = runtimeOwnerTokens.get(owner);
     const removed = core.status("font_runtime_face_remove", fontCatalogHandle,
@@ -523,6 +536,7 @@ function createRegistry({
     if (removed === FONT_REMOVED_FAMILY) runtimeFontFamilies.delete(familyKey);
     faceIDs.delete(face);
     facesByID.delete(faceID);
+    removedFaceIDs.add(faceID);
     keptFaceRecords.delete(faceID);
     resources.delete(faceID);
     ownerBinding.references--;
@@ -595,6 +609,16 @@ function createRegistry({
 
   function runtimeFontFamily(key) {
     return runtimeFontFamilies.get(key) ?? null;
+  }
+
+  // The name of the family that family key `key` resolved to: the
+  // font-family of a document's @font-face rule, the CSS family that a
+  // system font resolver gave, or the own name of the bundled family of a
+  // generic family ("Crimson Text" for serif). Null for a key that the
+  // registry does not hold.
+  function familyName(key) {
+    const specification = runtimeFontFamilies.get(key) ?? hostedFontFamilies.get(key) ?? genericFontFamilies.get(key);
+    return specification?.faceFamily ?? specification?.cssFamily ?? null;
   }
 
   function familySpec(familyKey) {
@@ -768,7 +792,8 @@ function createRegistry({
     if (bundled === null) return null;
     return {
       identity: bundled.familyIdentity,
-      specification: { ...bundled, cssFamily: name, faces: new Map() },
+      // faceFamily: the bundled family's own name (familyName).
+      specification: { ...bundled, cssFamily: name, faceFamily: bundled.cssFamily, faces: new Map() },
     };
   }
 
@@ -884,6 +909,7 @@ function createRegistry({
       const resource = report.getBigInt64(FONT_FACE_ROW.RESOURCE, true);
       faceIDs.set(face, faceID);
       facesByID.set(faceID, face);
+      removedFaceIDs.delete(faceID);
       const record = { family: key, weight: requestedWeight, stretch: 100, document: 0n };
       keptFaceRecords.set(faceID, record);
       resources.set(faceID, resource);
@@ -1089,9 +1115,13 @@ function createRegistry({
     registerRuntimeFont,
     declareRuntimeFont,
     loadDeclaredFace,
+    runtimeFaceOwner,
+    // Whether the registry removed the declared face `faceID`.
+    faceRemoved: (faceID) => removedFaceIDs.has(faceID),
     unregisterRuntimeFont,
     loadFont,
     runtimeFontFamily,
+    familyName,
     fontFamilyCssValue,
     fontStackKeysForCssValue,
     availableFontStackKeys,

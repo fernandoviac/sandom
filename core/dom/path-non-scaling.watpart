@@ -7,7 +7,13 @@
   ;; phase in host pixels.
   ;;
   ;; Request collection rewrites each CMD_SVG_PATH of a non-scaling stroke
-  ;; entry before anything else reads it. The derived path text is the
+  ;; entry before anything else reads it. The rewrite is the frame's: the
+  ;; command buffer is retained, and other surfaces of the core reuse it
+  ;; with device coverage. Each rewrite keeps the bytes it replaces in an
+  ;; undo row, and each emission writes them back first
+  ;; ($renderer_engine_svgPathNonScalingRestore, called by the engine's
+  ;; $emitCommandsWithViewport), so that a recorded frame changes no
+  ;; retained command that a later emission reuses. The derived path text is the
   ;; centerline under M = L · S, where S places the entry's centerline
   ;; bounds on the command's rectangle and L is the command's linear part
   ;; (identity without a transform), so its units are local CSS px with the
@@ -37,6 +43,47 @@
   (global $svgPathNonScalingRows (mut i32) (i32.const 0))
   (global $svgPathNonScalingCount (mut i32) (i32.const 0))
   (global $svgPathNonScalingCapacity (mut i32) (i32.const 0))
+  ;; Undo rows ($SVG_PATH_NON_SCALING_UNDO_SIZE bytes): the address of a
+  ;; rewritten command u32, the count of its bytes kept u32 (20, or 52
+  ;; with a linear part), and those bytes as they were before the rewrite.
+  (global $SVG_PATH_NON_SCALING_UNDO_SIZE i32 (i32.const 60))
+  (global $svgPathNonScalingUndo (mut i32) (i32.const 0))
+  (global $svgPathNonScalingUndoCount (mut i32) (i32.const 0))
+  (global $svgPathNonScalingUndoCapacity (mut i32) (i32.const 0))
+
+  ;; Writes back each command that a rewrite replaced since the last call.
+  ;; Each undo row names a command of the command buffer at the address it
+  ;; had during the frame, so the engine calls it at the start of each
+  ;; emission, before anything moves or writes the buffer.
+  (func $renderer_engine_svgPathNonScalingRestore
+    (local $row i32) (local $end i32) (local $count i32)
+    (local.set $count (global.get $svgPathNonScalingUndoCount))
+    (local.set $row (global.get $svgPathNonScalingUndo))
+    (local.set $end (i32.add (local.get $row) (i32.mul (local.get $count) (global.get $SVG_PATH_NON_SCALING_UNDO_SIZE))))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $row) (local.get $end)))
+      (memory.copy (i32.load (local.get $row)) (i32.add (local.get $row) (i32.const 8)) (i32.load offset=4 (local.get $row)))
+      (local.set $row (i32.add (local.get $row) (global.get $SVG_PATH_NON_SCALING_UNDO_SIZE)))
+      (br $rows)))
+    (global.set $svgPathNonScalingUndoCount (i32.const 0)))
+
+  ;; Keeps the bytes of $command that a rewrite replaces in an undo row.
+  (func $svgPathNonScalingKeep (param $command i32) (param $bytes i32)
+    (local $grown i32) (local $row i32)
+    (if (i32.eq (global.get $svgPathNonScalingUndoCount) (global.get $svgPathNonScalingUndoCapacity)) (then
+      (global.set $svgPathNonScalingUndoCapacity (select (i32.const 16)
+        (i32.shl (global.get $svgPathNonScalingUndoCapacity) (i32.const 1)) (i32.eqz (global.get $svgPathNonScalingUndoCapacity))))
+      (local.set $grown (call $allocate (i32.mul (global.get $svgPathNonScalingUndoCapacity) (global.get $SVG_PATH_NON_SCALING_UNDO_SIZE))))
+      (memory.copy (local.get $grown) (global.get $svgPathNonScalingUndo)
+        (i32.mul (global.get $svgPathNonScalingUndoCount) (global.get $SVG_PATH_NON_SCALING_UNDO_SIZE)))
+      (call $free (global.get $svgPathNonScalingUndo))
+      (global.set $svgPathNonScalingUndo (local.get $grown))))
+    (local.set $row (i32.add (global.get $svgPathNonScalingUndo)
+      (i32.mul (global.get $svgPathNonScalingUndoCount) (global.get $SVG_PATH_NON_SCALING_UNDO_SIZE))))
+    (i32.store (local.get $row) (local.get $command))
+    (i32.store offset=4 (local.get $row) (local.get $bytes))
+    (memory.copy (i32.add (local.get $row) (i32.const 8)) (local.get $command) (local.get $bytes))
+    (global.set $svgPathNonScalingUndoCount (i32.add (global.get $svgPathNonScalingUndoCount) (i32.const 1))))
   ;; Whether the path parse callbacks (svg-path-bounds.watpart) write the
   ;; path they receive into $svgPathText.
   (global $svgPathTextCapture (mut i32) (i32.const 0))
@@ -275,6 +322,7 @@
       (local.set $highY (f64.max (local.get $highY) (local.get $translateY)))
       (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
       (br $corners)))
+    (call $svgPathNonScalingKeep (local.get $command) (select (i32.const 52) (i32.const 20) (i32.and (local.get $flags) (i32.const 1))))
     (i32.store16 offset=2 (local.get $command) (local.get $derived))
     (i32.store8 offset=1 (local.get $command) (i32.or (local.get $flags) (i32.const 8)))
     (f32.store offset=4 (local.get $command) (f32.demote_f64 (local.get $lowX)))

@@ -158,15 +158,58 @@
 
   ;; ------------------------------------------------------------ uploads
 
-  (func $gpuCanvasFlushStorage (param $flush i32) (param $size i32) (param $bytes i32) (param $length i32) (result i32)
-    (local $buffer i32)
+  ;; True on a GLSL stream: the flush's storage is data textures.
+  (func $gpuCanvasFlushGlsl (param $flush i32) (result i32)
+    (i32.ne (i32.load offset=1356 (i32.load offset=4 (local.get $flush))) (i32.const 0)))
+
+  ;; The storage of $size bytes, $length of them from $bytes: a storage
+  ;; buffer, or on a GLSL stream a data texture (rgba32uint when $integer,
+  ;; else rgba32float) with a mirror of its bytes in the frame, so that a
+  ;; write of part of a texel (gpuCanvasFlushStorageWrite) rewrites whole
+  ;; texels. Storage entry (16 bytes, the flush's list at 48): next0,
+  ;; texture4, mirror8, size12.
+  (func $gpuCanvasFlushStorage (param $flush i32) (param $size i32) (param $bytes i32) (param $length i32) (param $integer i32) (result i32)
+    (local $buffer i32) (local $mirror i32) (local $entry i32)
     (local.set $size (i32.and (i32.add (local.get $size) (i32.const 3)) (i32.const -4)))
     (if (i32.lt_u (local.get $size) (i32.const 16)) (then (local.set $size (i32.const 16))))
+    (if (call $gpuCanvasFlushGlsl (local.get $flush)) (then
+      (local.set $size (i32.and (i32.add (local.get $size) (i32.const 15)) (i32.const -16)))
+      (local.set $buffer (call $gpuCanvasFrameOwn (i32.load offset=16 (local.get $flush))
+        (call $gpuDataTexture (i32.load (local.get $flush)) (local.get $size) (select (i32.const 10) (i32.const 3) (local.get $integer)))))
+      (local.set $mirror (call $gpuCanvasFlushBytes (local.get $flush) (local.get $size)))
+      (local.set $entry (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 16)))
+      (i32.store (local.get $entry) (i32.load offset=48 (local.get $flush)))
+      (i32.store offset=4 (local.get $entry) (local.get $buffer))
+      (i32.store offset=8 (local.get $entry) (local.get $mirror))
+      (i32.store offset=12 (local.get $entry) (local.get $size))
+      (i32.store offset=48 (local.get $flush) (local.get $entry))
+      (if (local.get $length) (then
+        (call $gpuCanvasFlushStorageWrite (local.get $flush) (local.get $buffer) (i32.const 0) (local.get $bytes) (local.get $length))))
+      (return (local.get $buffer))))
     (local.set $buffer (call $gpuCanvasFrameOwn (i32.load offset=16 (local.get $flush))
       (call $gpuBuffer (i32.load (local.get $flush)) (local.get $size) (i32.const 136))))
     (if (local.get $length) (then
       (call $gpuWrite (i32.load (local.get $flush)) (local.get $buffer) (i32.const 0) (local.get $bytes) (local.get $length))))
     (local.get $buffer))
+
+  ;; Writes $length bytes from $source at byte $offset of the flush's
+  ;; storage $handle.
+  (func $gpuCanvasFlushStorageWrite (param $flush i32) (param $handle i32) (param $offset i32) (param $source i32) (param $length i32)
+    (local $entry i32) (local $start i32) (local $end i32)
+    (if (i32.eqz (call $gpuCanvasFlushGlsl (local.get $flush))) (then
+      (call $gpuWrite (i32.load (local.get $flush)) (local.get $handle) (local.get $offset) (local.get $source) (local.get $length))
+      (return)))
+    (local.set $entry (i32.load offset=48 (local.get $flush)))
+    (block $found (loop $entries
+      (call $gpuCanvasFlushCheck (i32.ne (local.get $entry) (i32.const 0)))
+      (br_if $found (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $handle)))
+      (local.set $entry (i32.load (local.get $entry))) (br $entries)))
+    (call $gpuCanvasFlushCheck (i32.le_u (i32.add (local.get $offset) (local.get $length)) (i32.load offset=12 (local.get $entry))))
+    (memory.copy (i32.add (i32.load offset=8 (local.get $entry)) (local.get $offset)) (local.get $source) (local.get $length))
+    (local.set $start (i32.and (local.get $offset) (i32.const -16)))
+    (local.set $end (i32.and (i32.add (i32.add (local.get $offset) (local.get $length)) (i32.const 15)) (i32.const -16)))
+    (call $gpuDataWrite (i32.load (local.get $flush)) (local.get $handle) (local.get $start)
+      (i32.add (i32.load offset=8 (local.get $entry)) (local.get $start)) (i32.sub (local.get $end) (local.get $start))))
 
   ;; Glyph instances: quad x, y, width, height and atlas u, v, width,
   ;; height (f32), the distance range in local pixels (f32) and the command
@@ -276,15 +319,15 @@
         (i32.store offset=108 (local.get $list) (i32.shr_u (local.get $commands) (i32.const 7)))
         (local.set $commands (i32.add (local.get $commands) (i32.load offset=4 (local.get $list))))
         (i32.store offset=112 (local.get $list) (call $gpuCanvasFlushStorage (local.get $flush)
-          (i32.load offset=12 (local.get $list)) (i32.load offset=8 (local.get $list)) (i32.load offset=12 (local.get $list))))
+          (i32.load offset=12 (local.get $list)) (i32.load offset=8 (local.get $list)) (i32.load offset=12 (local.get $list)) (i32.const 0)))
         (i32.store offset=116 (local.get $list) (call $gpuCanvasFlushStorage (local.get $flush)
-          (i32.load offset=20 (local.get $list)) (i32.load offset=16 (local.get $list)) (i32.load offset=20 (local.get $list))))
+          (i32.load offset=20 (local.get $list)) (i32.load offset=16 (local.get $list)) (i32.load offset=20 (local.get $list)) (i32.const 1)))
         (i32.store offset=120 (local.get $list) (call $gpuCanvasFlushStorage (local.get $flush)
-          (i32.load offset=44 (local.get $list)) (i32.load offset=40 (local.get $list)) (i32.load offset=44 (local.get $list))))
+          (i32.load offset=44 (local.get $list)) (i32.load offset=40 (local.get $list)) (i32.load offset=44 (local.get $list)) (i32.const 0)))
         (call $gpuCanvasFlushGlyphs (local.get $flush) (local.get $list))))
       (local.set $job (i32.load (local.get $job))) (br $jobs)))
     (if (i32.lt_u (local.get $commands) (i32.const 128)) (then (local.set $commands (i32.const 128))))
-    (i32.store offset=32 (local.get $flush) (call $gpuCanvasFlushStorage (local.get $flush) (local.get $commands) (i32.const 0) (i32.const 0)))
+    (i32.store offset=32 (local.get $flush) (call $gpuCanvasFlushStorage (local.get $flush) (local.get $commands) (i32.const 0) (i32.const 0) (i32.const 1)))
     (local.set $job (i32.load offset=24 (local.get $flush)))
     (block $written (loop $writes
       (br_if $written (i32.eqz (local.get $job)))
@@ -292,7 +335,7 @@
       (if (i32.eq (i32.load offset=104 (local.get $list)) (i32.const 1)) (then
         (i32.store offset=104 (local.get $list) (i32.const 2))
         (if (i32.load offset=4 (local.get $list)) (then
-          (call $gpuWrite (i32.load (local.get $flush)) (i32.load offset=32 (local.get $flush))
+          (call $gpuCanvasFlushStorageWrite (local.get $flush) (i32.load offset=32 (local.get $flush))
             (i32.shl (i32.load offset=108 (local.get $list)) (i32.const 7))
             (i32.load offset=100 (local.get $list)) (i32.load offset=4 (local.get $list)))))))
       (local.set $job (i32.load (local.get $job))) (br $writes))))

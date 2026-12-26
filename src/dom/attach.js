@@ -71,7 +71,10 @@ function liveOptions({ schedule = "loop", onInput = null }) {
 // host's next frame: the request is inert.
 function surfaceClock(clock, schedule) {
   const clockOptions = clock === null ? {} : { now: clock.now, requestFrame: clock.requestFrame, cancelFrame: clock.cancelFrame };
-  return schedule === "host" ? { ...clockOptions, requestFrame: () => 0, cancelFrame: () => {} } : clockOptions;
+  // A host schedule without a clock of the host runs on the real clock's
+  // time: the surface takes requestFrame only with now.
+  if (schedule !== "host") return clockOptions;
+  return { now: () => performance.now(), ...clockOptions, requestFrame: () => 0, cancelFrame: () => {} };
 }
 const HostHTMLCanvasElement = globalThis.HTMLCanvasElement;
 const HostOffscreenCanvas = globalThis.OffscreenCanvas;
@@ -91,10 +94,11 @@ const hostReportError = globalThis.reportError;
 async function useWorkerDevice(backend) {
   const runtime = backend.document._sandomSceneRendererRuntime ?? { hasGraphicsDevice, useGraphicsDevice };
   if (runtime.hasGraphicsDevice()) return;
+  // A worker without a WebGPU adapter renders on WebGL 2: the automatic
+  // selection of createRenderContext (src/rasterize.js) chooses it, and the
+  // frames carry the WebGL 2 device that the presenter takes.
   const adapter = await hostGpu?.requestAdapter();
-  if (!adapter) {
-    throw new Error("attach in a worker needs WebGPU: this worker has no WebGPU adapter");
-  }
+  if (!adapter) return;
   const device = await adapter.requestDevice({ requiredFeatures: gpuPassTimingFeatures(adapter) });
   device.addEventListener("uncapturederror", (event) => {
     hostReportError(new Error(`Sandom worker device: ${event.error.constructor.name}: ${event.error.message}`));

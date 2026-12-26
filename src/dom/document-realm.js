@@ -8,6 +8,7 @@
 // it, and removes them when the document is released. The DOM layer keeps
 // no module-level state for one realm: everything below is a property of
 // the document or keyed by the realm's global object.
+import { settleInDocumentTask } from "./realm-host-completions.js";
 import { claimRealmForDocument, installComponentGlobals } from "./component-globals.js";
 import { eraseEventListenersAndHandlers, installWindowEventHandlers } from "./event-handlers.js";
 import { componentCodeDocument } from "./component-code.js";
@@ -20,12 +21,17 @@ export function installDocumentFetch(window, document) {
     configurable: true,
     enumerable: false,
     writable: true,
+    // The fetch completes in the host; its Promise settles in a task of the
+    // document's task queue (realm-host-completions.js).
     value: (input, init) =>
-      document._resources.fetch(
-        typeof input === "string" || input instanceof URL
-          ? new URL(input, document.baseURI).href
-          : input,
-        init,
+      settleInDocumentTask(
+        document,
+        document._resources.fetch(
+          typeof input === "string" || input instanceof URL
+            ? new URL(input, document.baseURI).href
+            : input,
+          init,
+        ),
       ),
   });
 }
@@ -34,8 +40,10 @@ export function installDocumentFetch(window, document) {
 // document's host evaluates no classic script. `installTasks(globalObject)`
 // installs the document's task sources (timers) on the global object;
 // `reportRejection(reason, promise)` hears every promise rejection that the
-// realm leaves unhandled while the document holds it.
-export function enterDocumentRealm(document, installTasks, reportRejection) {
+// realm leaves unhandled while the document holds it, and
+// `reportException(error)` every exception of the document's code that the
+// realm's own callbacks report (a session's trackUncaughtExceptions).
+export function enterDocumentRealm(document, installTasks, reportRejection, reportException) {
   if (document._realm !== undefined) return document._realm;
   const session = document._resources.classicScriptSession;
   if (session === null) {
@@ -67,13 +75,20 @@ export function enterDocumentRealm(document, installTasks, reportRejection) {
     reportRejection(event.reason, event.promise);
   };
   let stopRejectionTracking = null;
-  const stopRejectionListening = () => {
-    if (stopRejectionTracking === null) return;
-    const stop = stopRejectionTracking;
+  let stopExceptionTracking = null;
+  const stopTracking = () => {
+    const stops = [stopRejectionTracking, stopExceptionTracking];
     stopRejectionTracking = null;
-    stop();
+    stopExceptionTracking = null;
+    for (const stop of stops) stop?.();
   };
   try {
+    // An exception that the realm reports (in Deno, by default, ending the
+    // process) is the document's when its code raised it.
+    if (typeof session.trackUncaughtExceptions === "function") {
+      stopExceptionTracking = session.trackUncaughtExceptions(reportException,
+        () => componentCodeDocument() === document);
+    }
     if (typeof session.trackUnhandledRejections === "function") {
       // A rejected promise of the caller's realm is the document's when the
       // document's code rejected it (component-code.js).
@@ -99,7 +114,7 @@ export function enterDocumentRealm(document, installTasks, reportRejection) {
     installDocumentFetch(globalObject, document);
     installTasks(globalObject);
   } catch (error) {
-    stopRejectionListening();
+    stopTracking();
     restoreGlobals(globalObject, previous, installedNames(globalObject, previous));
     releaseClaim();
     throw error;
@@ -116,7 +131,7 @@ export function enterDocumentRealm(document, installTasks, reportRejection) {
         eraseEventListenersAndHandlers(globalObject, document._domCore);
         restoreGlobals(globalObject, previous, installed);
       } finally {
-        stopRejectionListening();
+        stopTracking();
         releaseClaim();
       }
     },

@@ -59,9 +59,11 @@
   (global $svgPathDeviceY (mut i32) (i32.const 0))
   ;; Whether draws may take device coverage. A core whose frames another
   ;; core draws turns it off (svg_path_device_coverage_set 0: a JavaScript
-  ;; surface with onRasterPlan for each of its frames): the other core draws
-  ;; every path from its field, and a non-scaling stroke becomes an
-  ;; ordinary stroke of its mapped centerline (path-non-scaling.watpart).
+  ;; surface with onRasterPlan for each of its frames): it plans every path
+  ;; from its field, and a non-scaling stroke becomes an ordinary stroke of
+  ;; its mapped centerline (path-non-scaling.watpart). The core that draws
+  ;; the frames turns it on and resolves their device draws itself
+  ;; (svg_path_plan_devices).
   (global $svgPathDeviceCoverage (mut i32) (i32.const 1))
   (func (export "svg_path_device_coverage_set") (param $enabled i32)
     (global.set $svgPathDeviceCoverage (i32.ne (local.get $enabled) (i32.const 0))))
@@ -75,10 +77,12 @@
   ;; a device index for a DOM or authored path whose stroke, or for a fill
   ;; whose thinnest contour ($svgPathThinnest), is narrower than two texels
   ;; of its field (as atlas_path_msdf_size sizes the field for the draw's
-  ;; screen size), else the command's index. With $insert a new device
-  ;; index is registered; without it, an unregistered one gives -1. Request
-  ;; collection and the raster plan both resolve the draw here. -1 with the
-  ;; error when the device indices are exhausted.
+  ;; screen size), or for a stroke whose outline Skia does not resolve into
+  ;; its fill (path entry offset 136, path-resources.watpart), else the
+  ;; command's index. With $insert a new device index is registered;
+  ;; without it, an unregistered one gives -1. Request collection and the
+  ;; raster plan both resolve the draw here. -1 with the error when the
+  ;; device indices are exhausted.
   (func $svgPathDeviceIndex (param $command i32) (param $scale f32) (param $insert i32) (result i32)
     (local $base i32) (local $flags i32) (local $entry i32) (local $s f64)
     (local $width f64) (local $height f64) (local $minimumX f64) (local $minimumY f64)
@@ -127,20 +131,25 @@
           (f64.max (f64.promote_f32 (f32.load offset=28 (local.get $entry))) (f64.const 1.4142135623730951)))))
       (else
         ;; The field's texels span the longer side of the bounds; a stroke
-        ;; is as narrow as its width, a fill as its thinnest contour.
-        (local.set $feature (if (result f64) (i32.load offset=12 (local.get $entry))
-          (then (f64.promote_f32 (f32.load offset=16 (local.get $entry))))
-          (else (call $svgPathThinnest (local.get $base)))))
-        (if (global.get $errorKind) (then (return (i32.const -1))))
-        (if (f64.ge
-              (f64.mul (local.get $feature)
-                (f64.sub (f64.convert_i32_u (call $atlasPathMsdfSize
-                  (call $svgPathScreenSize (local.get $width) (local.get $height)
-                    (local.get $a) (local.get $b) (local.get $c) (local.get $d))
-                  (i32.const 0)))
-                  (f64.const 12)))
-              (f64.mul (f64.const 2) (f64.max (local.get $boundsWidth) (local.get $boundsHeight))))
-          (then (return (local.get $base))))))
+        ;; is as narrow as its width, a fill as its thinnest contour. A
+        ;; stroke that Skia does not resolve draws from a raster at any
+        ;; width: its field is a distance field of its fill, which rounds
+        ;; the corners where its strokes meet (glyph_msdf.cpp,
+        ;; generateFieldFromOutline).
+        (if (i32.eqz (i32.load offset=136 (local.get $entry))) (then
+          (local.set $feature (if (result f64) (i32.load offset=12 (local.get $entry))
+            (then (f64.promote_f32 (f32.load offset=16 (local.get $entry))))
+            (else (call $svgPathThinnest (local.get $base)))))
+          (if (global.get $errorKind) (then (return (i32.const -1))))
+          (if (f64.ge
+                (f64.mul (local.get $feature)
+                  (f64.sub (f64.convert_i32_u (call $atlasPathMsdfSize
+                    (call $svgPathScreenSize (local.get $width) (local.get $height)
+                      (local.get $a) (local.get $b) (local.get $c) (local.get $d))
+                    (i32.const 0)))
+                    (f64.const 12)))
+                (f64.mul (f64.const 2) (f64.max (local.get $boundsWidth) (local.get $boundsHeight))))
+            (then (return (local.get $base))))))))
     ;; As the raster plan places the entry: the command's rectangle holds
     ;; the bounds, then the command's affine. A centerline without extent
     ;; on an axis keeps the device scale there.
@@ -270,6 +279,124 @@
     (i32.store offset=56 (local.get $record) (i32.const 0))
     (i32.store offset=60 (local.get $record) (i32.const 0))
     (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (local.get $index)))
+
+  ;; Plan inputs of another core (renderPlanInputs in src/scene-renderer.js).
+  ;; The core that recorded them planned every path from its field; the
+  ;; core that draws them takes the device draws of a local render. It
+  ;; holds the recorded definition of each SVG path index that the frames
+  ;; draw as a pinned entry at that index (svg_path_plan_define), which
+  ;; $svgPathDeviceIndex measures as the recording core measured its own
+  ;; entry. The recording names the indices: a core that draws plan inputs
+  ;; registers no paths of its own. Returns 1; 0 with the error for an
+  ;; index from 32768 on or path data that cannot be measured. A new
+  ;; definition of an index releases the entry that it held and the device
+  ;; records of that entry. Dashes are f64 values, as svg_path_register
+  ;; takes them.
+  (func (export "svg_path_plan_define")
+    (param $index i32) (param $path i32) (param $length i32) (param $fill i32) (param $stroke i32)
+    (param $width f64) (param $cap i32) (param $join i32) (param $miter f64)
+    (param $dashes i32) (param $dashCount i32) (param $phase f64) (result i32)
+    (local $capacity i32) (local $grown i32) (local $entry i32) (local $at i32) (local $owned i32)
+    (call $beginOperation)
+    (if (i32.ge_u (local.get $index) (i32.const 32768)) (then
+      (call $setError (i32.const 9) (i32.const 0x036af8c0) (i32.const 45) (i32.add (local.get $index) (i32.const 1)) (i32.const 32768))
+      (return (i32.const 0))))
+    (if (i32.ge_u (local.get $index) (global.get $svgPathEntryCapacity)) (then
+      (local.set $capacity (select (global.get $svgPathEntryCapacity) (i32.const 16) (global.get $svgPathEntryCapacity)))
+      (block $sized (loop $double
+        (br_if $sized (i32.gt_u (local.get $capacity) (local.get $index)))
+        (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1))) (br $double)))
+      (local.set $grown (call $allocate (i32.mul (local.get $capacity) (global.get $SVG_PATH_ENTRY_SIZE))))
+      (memory.copy (local.get $grown) (global.get $svgPathEntries)
+        (i32.mul (global.get $svgPathEntryCount) (global.get $SVG_PATH_ENTRY_SIZE)))
+      (call $free (global.get $svgPathEntries))
+      (global.set $svgPathEntries (local.get $grown))
+      (global.set $svgPathEntryCapacity (local.get $capacity))))
+    ;; The indices up to $index that named no entry are free.
+    (block $reached (loop $gaps
+      (br_if $reached (i32.gt_u (global.get $svgPathEntryCount) (local.get $index)))
+      (local.set $entry (call $svgPathEntry (global.get $svgPathEntryCount)))
+      (memory.fill (local.get $entry) (i32.const 0) (global.get $SVG_PATH_ENTRY_SIZE))
+      (i32.store offset=96 (local.get $entry) (global.get $SVG_PATH_ENTRY_FREE))
+      (global.set $svgPathEntryCount (i32.add (global.get $svgPathEntryCount) (i32.const 1))) (br $gaps)))
+    ;; A released index leaves the free list, so no registration takes it.
+    (block $unlisted (loop $search
+      (br_if $unlisted (i32.ge_u (local.get $at) (global.get $svgPathFreeCount)))
+      (if (i32.eq (i32.load (i32.add (global.get $svgPathFreeList) (i32.shl (local.get $at) (i32.const 2)))) (local.get $index)) (then
+        (global.set $svgPathFreeCount (i32.sub (global.get $svgPathFreeCount) (i32.const 1)))
+        (i32.store (i32.add (global.get $svgPathFreeList) (i32.shl (local.get $at) (i32.const 2)))
+          (i32.load (i32.add (global.get $svgPathFreeList) (i32.shl (global.get $svgPathFreeCount) (i32.const 2)))))
+        (br $unlisted)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $search)))
+    (if (i32.eqz (i32.and (i32.load offset=96 (call $svgPathEntry (local.get $index))) (global.get $SVG_PATH_ENTRY_FREE))) (then
+      (local.set $at (i32.const 0))
+      (block $released (loop $devices
+        (br_if $released (i32.ge_u (local.get $at) (global.get $svgPathDeviceCount)))
+        (if (i32.eq (i32.load (call $svgPathDeviceRecord (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (local.get $at))))
+              (local.get $index))
+          (then (call $svgPathDeviceRelease (local.get $at))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $devices)))
+      (call $svgPathEntryRelease (local.get $index))))
+    ;; A fill keeps the stroke fields of $svgPathEntryFor's fills.
+    (if (i32.eqz (local.get $stroke)) (then
+      (local.set $width (f64.const 0)) (local.set $cap (i32.const 0)) (local.set $join (i32.const 0))
+      (local.set $miter (f64.const 4)) (local.set $dashCount (i32.const 0)) (local.set $phase (f64.const 0))))
+    (if (local.get $dashCount) (then
+      (local.set $owned (call $allocate (i32.shl (local.get $dashCount) (i32.const 2))))
+      (local.set $at (i32.const 0))
+      (block $converted (loop $convert
+        (br_if $converted (i32.ge_u (local.get $at) (local.get $dashCount)))
+        (f32.store (i32.add (local.get $owned) (i32.shl (local.get $at) (i32.const 2)))
+          (f32.demote_f64 (f64.load (i32.add (local.get $dashes) (i32.shl (local.get $at) (i32.const 3))))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1))) (br $convert)))))
+    (if (i32.eqz (call $svgPathEntryWrite (local.get $index) (local.get $path)
+          (call $svgPathValidLength (local.get $path) (local.get $length)) (local.get $fill)
+          (i32.ne (local.get $stroke) (i32.const 0)) (f32.demote_f64 (local.get $width)) (local.get $cap) (local.get $join)
+          (f32.demote_f64 (local.get $miter)) (local.get $owned) (local.get $dashCount) (f32.demote_f64 (local.get $phase))))
+      (then (return (i32.const 0))))
+    ;; Only $svgPathDeviceIndex reads the entry, from its bounds: a stroke
+    ;; needs no metric entry here.
+    (local.set $entry (call $svgPathEntry (local.get $index)))
+    (i32.store offset=44 (local.get $entry) (i32.const 1))
+    (i32.store offset=96 (local.get $entry) (global.get $SVG_PATH_ENTRY_PINNED))
+    (i32.const 1))
+
+  ;; The device draws of a frame of plan inputs: a new epoch, the device
+  ;; index of each CMD_SVG_PATH of the $bytes of commands at $commands at
+  ;; device scale $scale, registered as request collection registers them
+  ;; ($svgPathDeviceIndex), then the release of the device records that no
+  ;; recent frame drew. The output holds the frame's device indices, u32
+  ;; each; returns their count, or -1 with the error.
+  (func (export "svg_path_plan_devices") (param $commands i32) (param $bytes i32) (param $scale f64) (result i32)
+    (local $offset i32) (local $command i32) (local $size i32) (local $index i32) (local $count i32)
+    (local $output i32) (local $record i32)
+    (call $beginOperation)
+    (global.set $svgPathEpoch (i32.add (global.get $svgPathEpoch) (i32.const 1)))
+    (block $walked (loop $walk
+      (br_if $walked (i32.ge_u (local.get $offset) (local.get $bytes)))
+      (local.set $command (i32.add (local.get $commands) (local.get $offset)))
+      (local.set $size (call $renderer_engine_rasterCommandSize (local.get $command) (i32.sub (local.get $bytes) (local.get $offset))))
+      (if (i32.eqz (local.get $size)) (then
+        (call $setError (i32.const 1) (i32.const 0x036afa80) (i32.const 44) (local.get $offset) (local.get $bytes))
+        (return (i32.const -1))))
+      ;; CMD_SVG_PATH
+      (if (i32.eq (i32.load8_u (local.get $command)) (i32.const 9)) (then
+        (if (i32.lt_s (call $svgPathDeviceIndex (local.get $command) (f32.demote_f64 (local.get $scale)) (i32.const 1)) (i32.const 0))
+          (then (return (i32.const -1))))))
+      (local.set $offset (i32.add (local.get $offset) (local.get $size))) (br $walk)))
+    (call $svgPathDeviceCollect)
+    (local.set $output (call $svgPathOutputReserve (i32.shl (global.get $svgPathDeviceCount) (i32.const 2))))
+    (block $listed (loop $list
+      (br_if $listed (i32.ge_u (local.get $index) (global.get $svgPathDeviceCount)))
+      (local.set $record (call $svgPathDeviceRecord (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (local.get $index))))
+      (if (i32.and (i32.ge_s (i32.load (local.get $record)) (i32.const 0))
+            (i32.eq (i32.load offset=48 (local.get $record)) (global.get $svgPathEpoch))) (then
+        (i32.store (i32.add (local.get $output) (i32.shl (local.get $count) (i32.const 2)))
+          (i32.add (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE) (local.get $index)))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $list)))
+    (call $setStringOutput (local.get $output) (i32.shl (local.get $count) (i32.const 2)))
+    (local.get $count))
 
   ;; Whether device index $path holds its tile list: 0 from the insert or
   ;; release that cleared it until svg_path_device_tiles_set, then 1; -1

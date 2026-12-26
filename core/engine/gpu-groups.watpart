@@ -1,6 +1,6 @@
   ;; Raster-plan record kinds are the engine's command identities
   ;; ($renderer_engine_CMD_*).
-  ;; Scene112 owns group execution state (1196 bytes).
+  ;; Scene112 owns group execution state (1224 bytes).
   ;; mainEncoder0, encoder4, detached8, mainTarget12, target16, pass20,
   ;; quad24, atlas28, maxExtent32, plan36, foreignPlan40/capacity44,
   ;; damage48/capacity52/count56, freeNodes60, stack heads64..80,
@@ -10,16 +10,21 @@
   ;; culled pop1168 (the matching pop of a group that step result 4 skips),
   ;; frame1172..1187 (the rectangle of the frame), filter result shift
   ;; 1188..1195 (i32 x, y: the frame's texel t is the last
-  ;; $gpuGroupsFilters result's texel t + shift).
+  ;; $gpuGroupsFilters result's texel t + shift), the retained results
+  ;; (entries1196, capacity1200, count1204, resource identity1208), and the
+  ;; pending retained result of a masked group (its push index1212 + 1, its
+  ;; entry1216 + 1), and the tile texture that a pattern's pop draws
+  ;; (1220).
   ;; Stack node: next0, texture4, previousTarget8, suspendedPass12,
-  ;; record16, value20, operator24, previous region32..47, output
-  ;; region48..63. Nodes return to a context-owned free list.
+  ;; record16, value20, operator24, retained result entry28 (+ 1, 0 for
+  ;; none), previous region32..47, output region48..63. Nodes return to a context-owned free list.
   (func $gpuGroups (param $stream i32) (result i32)
     (local $scene i32) (local $groups i32)
     (local.set $scene (call $gpuScene (local.get $stream)))
     (local.set $groups (i32.load offset=112 (local.get $scene)))
     (if (i32.eqz (local.get $groups)) (then
-      (local.set $groups (call $gpuAllocate (i32.const 1196)))
+      (local.set $groups (call $gpuAllocate (i32.const 1224)))
+      (memory.fill (local.get $groups) (i32.const 0) (i32.const 1224))
       (i32.store offset=112 (local.get $scene) (local.get $groups))))
     (local.get $groups))
   (func $gpuGroupsReserve (param $block i32) (param $length i32) (result i32)
@@ -45,7 +50,7 @@
         (i32.trunc_f32_u (f32.load (i32.add (local.get $source) (local.get $index)))))
       (local.set $index (i32.add (local.get $index) (i32.const 4)))
       (br_if $words (i32.lt_u (local.get $index) (local.get $length)))))
-  (func (export "gpu_groups_begin") (param $stream i32) (param $plan i32)
+  (func $gpuGroupsBegin (export "gpu_groups_begin") (param $stream i32) (param $plan i32)
     (param $encoder i32) (param $target i32) (param $pass i32) (param $quad i32)
     (param $atlas i32) (param $maxExtent i32) (param $damage i32) (param $damageCount i32)
     (local $groups i32) (local $scene i32)
@@ -67,7 +72,7 @@
       (i32.load offset=12 (local.get $scene)) (i32.load offset=16 (local.get $scene)))
     (memory.copy (i32.add (local.get $groups) (i32.const 1152)) (i32.add (local.get $groups) (i32.const 1172)) (i32.const 16))
     (call $gpuGroupsDamage (local.get $groups) (local.get $damage) (local.get $damageCount) (i32.const 0)))
-  (func (export "gpu_groups_detached_encoder") (param $stream i32) (result i32)
+  (func $gpuGroupsDetachedEncoder (export "gpu_groups_detached_encoder") (param $stream i32) (result i32)
     (i32.load offset=8 (call $gpuGroups (local.get $stream))))
   (func $gpuGroupsRecord (param $groups i32) (param $index i32) (result i32)
     (local $plan i32)
@@ -132,6 +137,7 @@
     (call $free (i32.load offset=40 (local.get $groups)))
     (call $free (i32.load offset=48 (local.get $groups)))
     (call $free (i32.load offset=84 (local.get $groups)))
+    (call $free (i32.load offset=1196 (local.get $groups)))
     (call $free (local.get $groups)))
   (func $gpuGroupsTexture (param $stream i32) (param $width i32) (param $height i32) (param $usage i32) (result i32)
     (i32.load offset=4 (call $gpuSceneTexture (local.get $stream) (local.get $width) (local.get $height)
@@ -189,12 +195,24 @@
     (drop (call $gpuRecord (local.get $stream) (i32.const 10) (local.get $pass) (local.get $x0) (local.get $y0)
       (select (i32.sub (local.get $x1) (local.get $x0)) (i32.const 0) (i32.gt_s (local.get $x1) (local.get $x0)))
       (select (i32.sub (local.get $y1) (local.get $y0)) (i32.const 0) (i32.gt_s (local.get $y1) (local.get $y0))))))
+  ;; Whether the filter pass list at $list runs an SVG filter program.
+  (func $rasterFilterHasProgram (param $list i32) (result i32)
+    (local $index i32)
+    (block $done (loop $passes
+      (br_if $done (i32.ge_u (local.get $index) (i32.load (local.get $list))))
+      (if (i32.eq (i32.load (i32.add (local.get $list) (i32.add (i32.const 4) (i32.mul (local.get $index) (i32.const 12)))))
+            (global.get $RASTER_PLAN_PASS_SLOT_STORE))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $passes)))
+    (i32.const 0))
   ;; The extent of the opacity group from push record $from to its pop
   ;; record $to, at $out: the union of the bounds of its draws, grown by
   ;; the filter reach of each opacity group from $from to $to and by one
   ;; pixel. The group's composite changes no pixel outside it. Returns 0,
   ;; with no extent, when a record between them is another group kind,
-  ;; whose passes read or write beyond the bounds of the draws.
+  ;; whose passes read or write beyond the bounds of the draws, or a group
+  ;; with an SVG filter program.
   (func $gpuGroupsExtent (param $groups i32) (param $from i32) (param $to i32) (param $out i32) (result i32)
     (local $index i32) (local $record i32) (local $kind i32) (local $list i32) (local $drawn i32)
     (local $minimumX f32) (local $minimumY f32) (local $maximumX f32) (local $maximumY f32)
@@ -223,8 +241,28 @@
               (local.set $maximumY (f32.load offset=52 (local.get $record)))
               (local.set $drawn (i32.const 1))))
           (br $next)))
+        ;; A pattern's tile draws in a texture of its own; its pop draws
+        ;; the repeated rectangle, the bounds of each of its records.
+        (if (i32.or (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_PUSH_PATTERN))
+              (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_POP_PATTERN))) (then
+          (if (local.get $drawn)
+            (then
+              (local.set $minimumX (f32.min (local.get $minimumX) (f32.load offset=40 (local.get $record))))
+              (local.set $minimumY (f32.min (local.get $minimumY) (f32.load offset=44 (local.get $record))))
+              (local.set $maximumX (f32.max (local.get $maximumX) (f32.load offset=48 (local.get $record))))
+              (local.set $maximumY (f32.max (local.get $maximumY) (f32.load offset=52 (local.get $record)))))
+            (else
+              (local.set $minimumX (f32.load offset=40 (local.get $record)))
+              (local.set $minimumY (f32.load offset=44 (local.get $record)))
+              (local.set $maximumX (f32.load offset=48 (local.get $record)))
+              (local.set $maximumY (f32.load offset=52 (local.get $record)))
+              (local.set $drawn (i32.const 1))))
+          (br $next)))
         (if (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_PUSH_OPACITY)) (then
           (local.set $list (i32.add (call $gpuGroupsPayload (local.get $groups) (local.get $record)) (i32.const 16)))
+          ;; An SVG filter program writes its whole filter region (a flood
+          ;; fills it), beyond the bounds of the draws and their reach.
+          (if (call $rasterFilterHasProgram (local.get $list)) (then (return (i32.const 0))))
           (local.set $reachX (i32.add (local.get $reachX) (call $rasterFilterReach (local.get $list) (i32.const 0) (i32.const 0))))
           (local.set $reachY (i32.add (local.get $reachY) (call $rasterFilterReach (local.get $list) (i32.const 0) (i32.const 1))))
           (br $next)))
@@ -297,6 +335,41 @@
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $rectangles)))
     (call $gpuGroupsRectangle (local.get $out) (local.get $x0) (local.get $y0) (local.get $x1) (local.get $y1)))
+;; Whether the extent at $extent of a group inside other groups can reach
+  ;; the frame's damage: it meets a damage rectangle grown by the filter
+  ;; reach of the opacity groups open around it, whose filters carry its
+  ;; pixels that far. 1 without damage, and on the main target, where
+  ;; $gpuGroupsUsed limits the extent to the damage itself.
+  (func $gpuGroupsReachesDamage (param $groups i32) (param $extent i32) (result i32)
+    (local $count i32) (local $index i32) (local $rectangle i32) (local $part i32)
+    (local $reachX i32) (local $reachY i32) (local $node i32) (local $list i32)
+    (local.set $count (i32.load offset=56 (local.get $groups)))
+    (if (i32.or (i32.lt_s (local.get $count) (i32.const 0))
+          (i32.eq (i32.load offset=16 (local.get $groups)) (i32.load offset=12 (local.get $groups))))
+      (then (return (i32.const 1))))
+    (local.set $node (i32.load offset=64 (local.get $groups)))
+    (block $reached (loop $nodes
+      (br_if $reached (i32.eqz (local.get $node)))
+      (local.set $list (i32.add (call $gpuGroupsPayload (local.get $groups) (i32.load offset=16 (local.get $node))) (i32.const 16)))
+      (local.set $reachX (i32.add (local.get $reachX) (call $rasterFilterReach (local.get $list) (i32.const 0) (i32.const 0))))
+      (local.set $reachY (i32.add (local.get $reachY) (call $rasterFilterReach (local.get $list) (i32.const 0) (i32.const 1))))
+      (local.set $node (i32.load (local.get $node)))
+      (br $nodes)))
+    ;; The uniform block is free between passes: it holds one part.
+    (local.set $part (i32.add (local.get $groups) (i32.const 288)))
+    (block $done (loop $rectangles
+      (br_if $done (i32.ge_s (local.get $index) (local.get $count)))
+      (local.set $rectangle (i32.add (i32.load offset=48 (local.get $groups)) (i32.mul (local.get $index) (i32.const 16))))
+      (call $gpuGroupsRectangle (local.get $part)
+        (i32.sub (i32.load (local.get $rectangle)) (local.get $reachX))
+        (i32.sub (i32.load offset=4 (local.get $rectangle)) (local.get $reachY))
+        (i32.add (i32.add (i32.load (local.get $rectangle)) (i32.load offset=8 (local.get $rectangle))) (local.get $reachX))
+        (i32.add (i32.add (i32.load offset=4 (local.get $rectangle)) (i32.load offset=12 (local.get $rectangle))) (local.get $reachY)))
+      (call $gpuGroupsIntersect (local.get $part) (local.get $extent))
+      (if (i32.eqz (call $gpuGroupsEmpty (local.get $part))) (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $rectangles)))
+    (i32.const 0))
   (func $gpuGroupsPipeline (param $stream i32) (param $identity i32) (result i32)
     (local $pointer i32) (local $handle i32)
     (if (i32.or (i32.lt_u (local.get $identity) (i32.const 10)) (i32.gt_u (local.get $identity) (i32.const 17))) (then (unreachable)))
@@ -420,6 +493,14 @@
     (if (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_DROP_SHADOW))
       (then (return (i32.trunc_f64_s (f64.ceil (f64.abs (f64.promote_f32
         (f32.load (i32.add (local.get $uniform) (i32.shl (local.get $axis) (i32.const 2)))))))))))
+    ;; An offset stage reads its offset away, a morphology stage its
+    ;; radius, rounded up, and one more texel for bilinear reads.
+    (if (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_STAGE))
+      (then
+        (if (i32.or (f32.eq (f32.load (local.get $uniform)) (f32.convert_i32_u (global.get $FILTER_STAGE_OFFSET)))
+              (f32.eq (f32.load (local.get $uniform)) (f32.convert_i32_u (global.get $FILTER_STAGE_MORPHOLOGY))))
+          (then (return (i32.add (i32.const 1) (i32.trunc_f64_s (f64.ceil (f64.abs (f64.promote_f32
+            (f32.load offset=48 (i32.add (local.get $uniform) (i32.shl (local.get $axis) (i32.const 2))))))))))))))
     (i32.const 0))
   ;; The downsampled Gaussian of a box run whose uniform is at $uniform
   ;; (raster-plan.watpart, $rasterFilterWriteBlur): `levels` 2× downsamples,
@@ -506,7 +587,7 @@
     (param $region i32) (param $reachX i32) (param $reachY i32) (param $padX i32) (param $padY i32)
     (param $shiftX i32) (param $shiftY i32) (result i32)
     (local $output i32) (local $data i32) (local $pipeline i32) (local $bind i32) (local $pass i32)
-    (local.set $output (call $gpuGroupsTexture (local.get $stream) (local.get $width) (local.get $height) (i32.const 20)))
+    (local.set $output (call $gpuGroupsTexture (local.get $stream) (local.get $width) (local.get $height) (i32.const 21)))
     (local.set $data (call $gpuGroupsUniformBase (local.get $stream) (f32.const 1) (f32.const 0) (i32.const 0)))
     (memory.fill (local.get $data) (i32.const 0) (i32.const 48))
     (f32.store (local.get $data) (f32.convert_i32_u (local.get $sourceWidth)))
@@ -600,6 +681,7 @@
     (local $shiftX i32) (local $shiftY i32) (local $blurShiftX i32) (local $blurShiftY i32)
     (local $index i32) (local $count i32) (local $descriptor i32) (local $uniform i32) (local $kind i32)
     (local $output i32) (local $pipeline i32) (local $bind i32) (local $data i32) (local $pass i32)
+    (local $slots i32) (local $slot i32) (local $second i32)
     (local.set $groups (call $gpuGroups (local.get $stream)))
     (local.set $scene (call $gpuScene (local.get $stream)))
     (local.set $reaches (call $gpuGroupsFilterReaches (local.get $groups) (local.get $list)))
@@ -620,6 +702,23 @@
       (local.set $descriptor (i32.add (local.get $list) (i32.add (i32.const 4) (i32.mul (local.get $index) (i32.const 12)))))
       (local.set $uniform (i32.add (local.get $list) (i32.load offset=4 (local.get $descriptor))))
       (local.set $kind (i32.load (local.get $descriptor)))
+      ;; The slots of an SVG filter program: each holds a texture and its
+      ;; shift (FILTER_SLOT_*). A store keeps the current texture, a load
+      ;; makes a slot's texture current.
+      (if (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_SLOT_STORE)) (then
+        (local.set $slots (call $gpuGroupsFilterSlots (local.get $slots)))
+        (local.set $slot (i32.add (local.get $slots) (i32.mul (i32.trunc_f32_u (f32.load (local.get $uniform))) (global.get $FILTER_SLOT_SIZE))))
+        (i32.store (local.get $slot) (local.get $texture))
+        (i32.store offset=4 (local.get $slot) (local.get $shiftX))
+        (i32.store offset=8 (local.get $slot) (local.get $shiftY))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $passes)))
+      (if (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_SLOT_LOAD)) (then
+        (local.set $slot (call $gpuGroupsFilterSlot (local.get $slots) (local.get $uniform) (i32.const 0)))
+        (local.set $texture (i32.load (local.get $slot)))
+        (local.set $shiftX (i32.load offset=4 (local.get $slot)))
+        (local.set $shiftY (i32.load offset=8 (local.get $slot)))
+        (local.set $blurIndex (i32.const 0))
+        (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $passes)))
       (if (i32.and (i32.and (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_BOX_BLUR_H)) (i32.eqz (local.get $blurIndex)))
           (f32.gt (f32.load offset=20 (local.get $uniform)) (f32.const 0))) (then
         (local.set $blurSource (local.get $texture))
@@ -630,7 +729,7 @@
           (local.get $padX) (local.get $padY) (local.get $width) (local.get $height)))
         (local.set $shiftX (i32.const 0)) (local.set $shiftY (i32.const 0))
         (local.set $index (i32.add (local.get $index) (i32.const 6))) (br $passes)))
-      (local.set $output (call $gpuGroupsTexture (local.get $stream) (local.get $width) (local.get $height) (i32.const 20)))
+      (local.set $output (call $gpuGroupsTexture (local.get $stream) (local.get $width) (local.get $height) (i32.const 21)))
       (local.set $data (call $gpuGroupsUniformBase (local.get $stream) (f32.const 1) (f32.const 0) (i32.const 0)))
       (if (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_MATRIX)) (then
         (f32.store offset=16 (local.get $data) (f32.const 1))
@@ -642,7 +741,7 @@
         (local.set $bind (call $gpuGroupsCompositeBind (local.get $stream) (local.get $pipeline) (local.get $texture) (local.get $texture) (i32.const 0)))
         (local.set $blurIndex (i32.const 0)))
       (else
-        (memory.fill (local.get $data) (i32.const 0) (i32.const 48))
+        (memory.fill (local.get $data) (i32.const 0) (global.get $FILTER_STAGE_UNIFORM_BYTES))
         (f32.store (local.get $data) (f32.convert_i32_u (local.get $width)))
         (f32.store offset=4 (local.get $data) (f32.convert_i32_u (local.get $height)))
         (if (i32.or (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_BOX_BLUR_H)) (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_BOX_BLUR_V))) (then
@@ -656,6 +755,34 @@
           (local.set $pipeline (call $gpuGroupsPipeline (local.get $stream) (i32.const 11)))
           (local.set $bind (call $gpuGroupsFilterBind (local.get $stream) (local.get $pipeline) (local.get $texture) (i32.const 0) (i32.const 48) (i32.const 1)))
           (local.set $blurIndex (i32.rem_u (i32.add (local.get $blurIndex) (i32.const 1)) (i32.const 6))))
+        (else (if (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_STAGE)) (then
+          ;; A stage of the filter-stage shader (drop-shadow.wgsl, mode
+          ;; 1 and after): its first input is the current texture, a
+          ;; composite's second input the texture of slot u2.
+          (local.set $second (local.get $texture))
+          (f32.store offset=40 (local.get $data) (f32.convert_i32_s (local.get $shiftX)))
+          (f32.store offset=44 (local.get $data) (f32.convert_i32_s (local.get $shiftY)))
+          (if (f32.eq (f32.load (local.get $uniform)) (f32.convert_i32_u (global.get $FILTER_STAGE_COMPOSITE))) (then
+            (local.set $slot (call $gpuGroupsFilterSlot (local.get $slots) (local.get $uniform) (i32.const 8)))
+            (local.set $second (i32.load (local.get $slot)))
+            (f32.store offset=40 (local.get $data) (f32.convert_i32_s (i32.load offset=4 (local.get $slot))))
+            (f32.store offset=44 (local.get $data) (f32.convert_i32_s (i32.load offset=8 (local.get $slot))))))
+          (f32.store offset=32 (local.get $data) (f32.convert_i32_s (local.get $shiftX)))
+          (f32.store offset=36 (local.get $data) (f32.convert_i32_s (local.get $shiftY)))
+          (f32.store offset=48 (local.get $data) (f32.load (local.get $uniform)))
+          (f32.store offset=52 (local.get $data) (f32.load offset=4 (local.get $uniform)))
+          ;; u4 to u7: a flood's colour (color) or k1 to k4 (k); u8 to u11 the
+          ;; rectangle (rect).
+          (memory.copy (i32.add (local.get $data) (i32.const 16)) (i32.add (local.get $uniform) (i32.const 16)) (i32.const 16))
+          (memory.copy (i32.add (local.get $data) (i32.const 64)) (i32.add (local.get $uniform) (i32.const 16)) (i32.const 32))
+          (f32.store offset=96 (local.get $data) (f32.convert_i32_u (local.get $padX)))
+          (f32.store offset=100 (local.get $data) (f32.convert_i32_u (local.get $padY)))
+          (memory.copy (i32.add (local.get $data) (i32.const 8)) (i32.add (local.get $uniform) (i32.const 48)) (i32.const 8))
+          (memory.copy (i32.add (local.get $data) (i32.const 104)) (i32.add (local.get $uniform) (i32.const 48)) (i32.const 8))
+          (local.set $pipeline (call $gpuGroupsPipeline (local.get $stream) (i32.const 13)))
+          (local.set $bind (call $gpuGroupsFilterBind (local.get $stream) (local.get $pipeline) (local.get $texture) (local.get $second)
+            (global.get $FILTER_STAGE_UNIFORM_BYTES) (i32.const 1)))
+          (local.set $blurIndex (i32.const 0)))
         (else
           (if (i32.ne (local.get $kind) (global.get $RASTER_PLAN_PASS_DROP_SHADOW)) (then (unreachable)))
           (memory.copy (i32.add (local.get $data) (i32.const 8)) (local.get $uniform) (i32.const 8))
@@ -665,12 +792,14 @@
           (f32.store offset=40 (local.get $data) (f32.convert_i32_s (local.get $blurShiftX)))
           (f32.store offset=44 (local.get $data) (f32.convert_i32_s (local.get $blurShiftY)))
           (local.set $pipeline (call $gpuGroupsPipeline (local.get $stream) (i32.const 13)))
-          (local.set $bind (call $gpuGroupsFilterBind (local.get $stream) (local.get $pipeline) (local.get $texture) (local.get $blurSource) (i32.const 48) (i32.const 1)))
-          (local.set $blurIndex (i32.const 0))))))
+          (local.set $bind (call $gpuGroupsFilterBind (local.get $stream) (local.get $pipeline) (local.get $texture) (local.get $blurSource)
+            (global.get $FILTER_STAGE_UNIFORM_BYTES) (i32.const 1)))
+          (local.set $blurIndex (i32.const 0))))))))
       (local.set $pass (call $gpuGroupsPass (local.get $stream) (local.get $output) (i32.const 0)
         (select (global.get $GPU_PASS_FILTER_MATRIX)
           (select (global.get $GPU_PASS_FILTER_DROP_SHADOW) (global.get $GPU_PASS_FILTER_BLUR)
-            (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_DROP_SHADOW)))
+            (i32.or (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_DROP_SHADOW))
+              (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_STAGE))))
           (i32.eq (local.get $kind) (global.get $RASTER_PLAN_PASS_MATRIX)))))
       (local.set $descriptor (i32.add (local.get $reaches) (i32.mul (i32.add (local.get $index) (i32.const 1)) (i32.const 8))))
       (call $gpuGroupsScissor (local.get $stream) (local.get $pass) (local.get $region)
@@ -681,9 +810,28 @@
       (local.set $texture (local.get $output))
       (local.set $shiftX (i32.const 0)) (local.set $shiftY (i32.const 0))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $passes)))
+    (if (local.get $slots) (then (call $free (local.get $slots))))
     (i32.store offset=1188 (local.get $groups) (i32.add (local.get $padX) (local.get $shiftX)))
     (i32.store offset=1192 (local.get $groups) (i32.add (local.get $padY) (local.get $shiftY)))
     (local.get $texture))
+  ;; The slot table of a filter pass list: 256 slots of FILTER_SLOT_SIZE
+  ;; bytes (texture, shift x, shift y), allocated at the program's first
+  ;; store and freed with the list's run.
+  (global $FILTER_SLOT_SIZE i32 (i32.const 12))
+  (global $FILTER_STAGE_UNIFORM_BYTES i32 (i32.const 112))
+  (func $gpuGroupsFilterSlots (param $slots i32) (result i32)
+    (if (local.get $slots) (then (return (local.get $slots))))
+    (call $gpuAllocate (i32.mul (i32.const 256) (global.get $FILTER_SLOT_SIZE))))
+  ;; The slot that the f32 at $uniform + $offset names. A program stores a
+  ;; slot before any stage reads it (svg-filter-program.watpart), so a read
+  ;; of an empty slot is a broken program.
+  (func $gpuGroupsFilterSlot (param $slots i32) (param $uniform i32) (param $offset i32) (result i32)
+    (local $slot i32)
+    (if (i32.eqz (local.get $slots)) (then (unreachable)))
+    (local.set $slot (i32.add (local.get $slots) (i32.mul
+      (i32.trunc_f32_u (f32.load (i32.add (local.get $uniform) (local.get $offset)))) (global.get $FILTER_SLOT_SIZE))))
+    (if (i32.eqz (i32.load (local.get $slot))) (then (unreachable)))
+    (local.get $slot))
   ;; Sets the source shift of the composite uniform at $data (composite.wgsl
   ;; sourceShift) to that of the last result of $gpuGroupsFilters.
   (func $gpuGroupsFilterResultShift (param $groups i32) (param $data i32)
@@ -704,20 +852,272 @@
         (if (i32.eqz (local.get $depth)) (then (return (local.get $index))))))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $records))
     (unreachable))
+;; Whether the opacity group from push $push to pop $pop draws: 0 when its
+  ;; draws are unlimited, 1 when limited to the extent written at $extent
+  ;; (the used pixels of $gpuGroupsExtent), 2 when it changes no pixel that
+  ;; the frame uses (gpu_groups_step, result 4).
+  (func $gpuGroupsLimit (param $groups i32) (param $push i32) (param $pop i32) (param $extent i32) (result i32)
+    (local $popRecord i32)
+    (local.set $popRecord (call $gpuGroupsRecord (local.get $groups) (local.get $pop)))
+    (if (i32.or (call $gpuGroupsReadsBackdrop (local.get $groups) (local.get $popRecord))
+          (f32.ne (f32.load offset=20 (call $gpuGroupsPayload (local.get $groups) (local.get $popRecord))) (f32.const 0)))
+      (then (return (i32.const 0))))
+    (if (f32.eq (f32.load (call $gpuGroupsPayload (local.get $groups) (call $gpuGroupsRecord (local.get $groups) (local.get $push))))
+          (f32.const 0))
+      (then (return (i32.const 2))))
+    (if (i32.eqz (call $gpuGroupsExtent (local.get $groups) (local.get $push) (local.get $pop) (local.get $extent)))
+      (then (return (i32.const 0))))
+    (call $gpuGroupsUsed (local.get $groups) (local.get $extent))
+    (select (i32.const 2) (i32.const 1) (i32.or (call $gpuGroupsEmpty (local.get $extent))
+      (i32.eqz (call $gpuGroupsReachesDamage (local.get $groups) (local.get $extent))))))
+  ;; The index of the push of the opacity group that the mask pushed at
+  ;; record $index masks: the first CMD_PUSH_OPACITY after the mask's
+  ;; layers (CMD_PUSH_MASK_LAYER .. CMD_POP_MASK_LAYER brackets).
+  (func $gpuGroupsMaskedPush (param $groups i32) (param $index i32) (result i32)
+    (local $kind i32) (local $depth i32)
+    (loop $records
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (local.set $kind (i32.load16_u (call $gpuGroupsRecord (local.get $groups) (local.get $index))))
+      (if (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_PUSH_MASK_LAYER)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (if (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_POP_MASK_LAYER)) (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (br_if $records (i32.or (i32.ne (local.get $depth) (i32.const 0))
+        (i32.ne (local.get $kind) (global.get $renderer_engine_CMD_PUSH_OPACITY)))))
+    (local.get $index))
+  ;; Retained group results. An opacity group whose records draw the same
+  ;; as in an earlier frame of the stream composites the result that frame
+  ;; kept, instead of drawing its content, filters and mask again: a frame
+  ;; that changes a few draws redraws only the groups that hold them. A
+  ;; group is retained when it is limited ($gpuGroupsExtent, no backdrop
+  ;; read) and its extent lies in the frame. Its key is a 64-bit digest of
+  ;; its records ($gpuGroupsDigest), from its mask's push for a masked
+  ;; group, and of the frame's resource identity: the frame drops every
+  ;; result when that identity changes (an image or a path definition
+  ;; changed, whose pixels equal records draw). The result keeps the
+  ;; group's filtered texture and its mask over the extent, in textures of
+  ;; the extent's size (scene textures of identity, which a frame that
+  ;; does not use them releases); the composite reads them with the shift
+  ;; of the extent's corner. A result that no frame composited in 60
+  ;; frames is dropped; until then each frame keeps its textures, as the
+  ;; frames that do not draw the group (out of their damage) do not ask
+  ;; for them. A group keeps its result in the second consecutive frame
+  ;; that draws it unchanged: the first frame records its key alone (an
+  ;; entry without textures, dropped a frame later), so a group that
+  ;; changes every frame copies nothing. Entry (36 bytes): key i64, source texture identity8, mask
+  ;; texture identity12, extent x16, y20, width24, height28, the scene
+  ;; frame that last composited it32; identities are scene texture
+  ;; identities, 0 for no mask.
+  (global $GROUP_RESULT_ENTRY_SIZE i32 (i32.const 36)) (; host ;)
+  (func $gpuGroupsResults (export "gpu_groups_results") (param $stream i32) (param $resource i32)
+    (local $groups i32) (local $index i32) (local $count i32) (local $entry i32) (local $frame i32)
+    (local.set $groups (call $gpuGroups (local.get $stream)))
+    (i32.store offset=1212 (local.get $groups) (i32.const 0))
+    (if (i32.ne (i32.load offset=1208 (local.get $groups)) (local.get $resource)) (then
+      (i32.store offset=1204 (local.get $groups) (i32.const 0))
+      (i32.store offset=1208 (local.get $groups) (local.get $resource))))
+    (local.set $frame (i32.load offset=8 (call $gpuScene (local.get $stream))))
+    (local.set $count (i32.load offset=1204 (local.get $groups)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $entry (i32.add (i32.load offset=1196 (local.get $groups)) (i32.mul (local.get $index) (global.get $GROUP_RESULT_ENTRY_SIZE))))
+      (if (i32.gt_u (i32.sub (local.get $frame) (i32.load offset=32 (local.get $entry)))
+            (select (i32.const 60) (i32.const 1) (i32.load offset=8 (local.get $entry))))
+        (then
+          (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+          (memory.copy (local.get $entry)
+            (i32.add (i32.load offset=1196 (local.get $groups)) (i32.mul (local.get $count) (global.get $GROUP_RESULT_ENTRY_SIZE)))
+            (global.get $GROUP_RESULT_ENTRY_SIZE)))
+        (else
+          (drop (call $gpuSceneTextureFind (local.get $stream) (i32.load offset=8 (local.get $entry))))
+          (if (i32.load offset=12 (local.get $entry)) (then
+            (drop (call $gpuSceneTextureFind (local.get $stream) (i32.load offset=12 (local.get $entry))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))))
+      (br $entries)))
+    (i32.store offset=1204 (local.get $groups) (local.get $count)))
+  ;; FNV-1a over $length bytes at $bytes, continuing $hash.
+  (func $gpuGroupsDigestBytes (param $hash i64) (param $bytes i32) (param $length i32) (result i64)
+    (local $index i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (local.get $length)))
+      (local.set $hash (i64.mul (i64.xor (local.get $hash) (i64.load8_u (i32.add (local.get $bytes) (local.get $index))))
+        (i64.const 0x100000001b3)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each)))
+    (local.get $hash))
+  ;; The digest of records $from to $to and of the frame's resource
+  ;; identity: for each record its kind, flags, clip entry, payload,
+  ;; gradient, instance count, resource and bounds, as
+  ;; $rasterPlanRecordsEqual compares them.
+  (func $gpuGroupsDigest (param $groups i32) (param $from i32) (param $to i32) (result i64)
+    (local $hash i64) (local $index i32) (local $record i32) (local $plan i32) (local $region i32) (local $clip i32)
+    (local.set $plan (i32.load offset=36 (local.get $groups)))
+    (local.set $region (i32.add (local.get $plan) (i32.load offset=60 (local.get $plan))))
+    (local.set $hash (call $gpuGroupsDigestBytes (i64.const 0xcbf29ce484222325) (i32.add (local.get $groups) (i32.const 1208)) (i32.const 4)))
+    (local.set $index (local.get $from))
+    (block $done (loop $records
+      (br_if $done (i32.gt_u (local.get $index) (local.get $to)))
+      (local.set $record (call $gpuGroupsRecord (local.get $groups) (local.get $index)))
+      (local.set $hash (call $gpuGroupsDigestBytes (local.get $hash) (local.get $record) (i32.const 4)))
+      (local.set $hash (call $gpuGroupsDigestBytes (local.get $hash) (i32.add (local.get $record) (i32.const 20)) (i32.const 12)))
+      (local.set $hash (call $gpuGroupsDigestBytes (local.get $hash) (i32.add (local.get $record) (i32.const 36)) (i32.const 20)))
+      (local.set $clip (call $gpuGroupsClip (local.get $groups) (local.get $record)))
+      (if (local.get $clip) (then
+        (local.set $hash (call $gpuGroupsDigestBytes (local.get $hash) (local.get $clip) (global.get $RASTER_PLAN_CLIP_ENTRY_SIZE)))))
+      (local.set $hash (call $gpuGroupsDigestBytes (local.get $hash)
+        (i32.add (local.get $region) (i32.load offset=16 (local.get $record))) (i32.load offset=20 (local.get $record))))
+      (local.set $hash (call $gpuGroupsDigestBytes (local.get $hash)
+        (i32.add (local.get $region) (i32.load offset=32 (local.get $record))) (i32.load offset=36 (local.get $record))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $records)))
+    (local.get $hash))
+  ;; The entry of key $key (its index + 1), or 0. An entry whose textures
+  ;; a frame released is dropped; a found entry's textures stay for this
+  ;; frame. An entry without textures holds a key seen a frame before.
+  (func $gpuGroupsResultFind (param $stream i32) (param $groups i32) (param $key i64) (result i32)
+    (local $index i32) (local $entry i32) (local $count i32)
+    (local.set $count (i32.load offset=1204 (local.get $groups)))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $entry (i32.add (i32.load offset=1196 (local.get $groups)) (i32.mul (local.get $index) (global.get $GROUP_RESULT_ENTRY_SIZE))))
+      (if (i64.eq (i64.load (local.get $entry)) (local.get $key)) (then
+        (if (i32.eqz (i32.load offset=8 (local.get $entry))) (then
+          (i32.store offset=32 (local.get $entry) (i32.load offset=8 (call $gpuScene (local.get $stream))))
+          (return (i32.add (local.get $index) (i32.const 1)))))
+        (if (if (result i32) (call $gpuSceneTextureFind (local.get $stream) (i32.load offset=8 (local.get $entry)))
+              (then (if (result i32) (i32.load offset=12 (local.get $entry))
+                (then (i32.ne (call $gpuSceneTextureFind (local.get $stream) (i32.load offset=12 (local.get $entry))) (i32.const 0)))
+                (else (i32.const 1))))
+              (else (i32.const 0)))
+          (then
+            (i32.store offset=32 (local.get $entry) (i32.load offset=8 (call $gpuScene (local.get $stream))))
+            (return (i32.add (local.get $index) (i32.const 1)))))
+        ;; Released: the last entry takes its place.
+        (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+        (memory.copy (local.get $entry)
+          (i32.add (i32.load offset=1196 (local.get $groups)) (i32.mul (local.get $count) (global.get $GROUP_RESULT_ENTRY_SIZE)))
+          (global.get $GROUP_RESULT_ENTRY_SIZE))
+        (i32.store offset=1204 (local.get $groups) (local.get $count))
+        (return (i32.const 0))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $entries)))
+    (i32.const 0))
+  ;; A new entry of key $key over the extent at $extent (index + 1). Its
+  ;; textures follow at the group's pop ($gpuGroupsResultKeep).
+  (func $gpuGroupsResultAdd (param $stream i32) (param $groups i32) (param $key i64) (param $extent i32) (result i32)
+    (local $count i32) (local $entry i32)
+    (local.set $count (i32.load offset=1204 (local.get $groups)))
+    (local.set $entry (i32.add (call $gpuGroupsReserve (i32.add (local.get $groups) (i32.const 1196))
+      (i32.mul (i32.add (local.get $count) (i32.const 1)) (global.get $GROUP_RESULT_ENTRY_SIZE)))
+      (i32.mul (local.get $count) (global.get $GROUP_RESULT_ENTRY_SIZE))))
+    (i64.store (local.get $entry) (local.get $key))
+    (i32.store offset=8 (local.get $entry) (i32.const 0))
+    (i32.store offset=12 (local.get $entry) (i32.const 0))
+    (i32.store offset=16 (local.get $entry) (i32.load (local.get $extent)))
+    (i32.store offset=20 (local.get $entry) (i32.load offset=4 (local.get $extent)))
+    (i32.store offset=24 (local.get $entry) (i32.sub (i32.load offset=8 (local.get $extent)) (i32.load (local.get $extent))))
+    (i32.store offset=28 (local.get $entry) (i32.sub (i32.load offset=12 (local.get $extent)) (i32.load offset=4 (local.get $extent))))
+    (i32.store offset=32 (local.get $entry) (i32.load offset=8 (call $gpuScene (local.get $stream))))
+    (i32.store offset=1204 (local.get $groups) (i32.add (local.get $count) (i32.const 1)))
+    (i32.add (local.get $count) (i32.const 1)))
+  (func $gpuGroupsResultEntry (param $groups i32) (param $number i32) (result i32)
+    (i32.add (i32.load offset=1196 (local.get $groups))
+      (i32.mul (i32.sub (local.get $number) (i32.const 1)) (global.get $GROUP_RESULT_ENTRY_SIZE))))
+  ;; Copies a texture's $width x $height texels from ($x, $y) into a new
+  ;; texture of the scene; returns its identity.
+  (func $gpuGroupsResultCopy (param $stream i32) (param $encoder i32) (param $source i32) (param $x i32) (param $y i32)
+    (param $width i32) (param $height i32) (result i32)
+    (local $identity i32) (local $texture i32)
+    (local.set $identity (call $gpuHandle))
+    (local.set $texture (i32.load offset=4 (call $gpuSceneTexture (local.get $stream) (local.get $width) (local.get $height)
+      (i32.load offset=20 (call $gpuScene (local.get $stream))) (i32.const 6) (i32.const 1) (local.get $identity))))
+    (call $gpuTextureRegionCopy (local.get $stream) (local.get $encoder) (local.get $source) (local.get $texture)
+      (local.get $x) (local.get $y) (i32.const 0) (i32.const 0) (local.get $width) (local.get $height))
+    (local.get $identity))
+  ;; Keeps the result of the group of entry $number: its filtered texture
+  ;; $texture (whose texel t + shift1188 is the frame's texel t) and its
+  ;; mask $mask (frame texels, 0 for none), over the entry's extent, by
+  ;; copies on $encoder.
+  (func $gpuGroupsResultKeep (param $stream i32) (param $groups i32) (param $encoder i32) (param $number i32) (param $texture i32) (param $mask i32)
+    (local $entry i32)
+    (local.set $entry (call $gpuGroupsResultEntry (local.get $groups) (local.get $number)))
+    (i32.store offset=8 (local.get $entry) (call $gpuGroupsResultCopy (local.get $stream) (local.get $encoder) (local.get $texture)
+      (i32.add (i32.load offset=16 (local.get $entry)) (i32.load offset=1188 (local.get $groups)))
+      (i32.add (i32.load offset=20 (local.get $entry)) (i32.load offset=1192 (local.get $groups)))
+      (i32.load offset=24 (local.get $entry)) (i32.load offset=28 (local.get $entry))))
+    (if (local.get $mask) (then
+      (i32.store offset=12 (local.get $entry) (call $gpuGroupsResultCopy (local.get $stream) (local.get $encoder) (local.get $mask)
+        (i32.load offset=16 (local.get $entry)) (i32.load offset=20 (local.get $entry))
+        (i32.load offset=24 (local.get $entry)) (i32.load offset=28 (local.get $entry)))))))
+  ;; Composites the kept result of entry $number for the group whose pop is
+  ;; record $pop, on the current target and pass, as the pop composites
+  ;; the group's own result.
+  (func $gpuGroupsResultComposite (param $stream i32) (param $groups i32) (param $number i32) (param $pop i32)
+    (local $entry i32) (local $data i32) (local $payload i32) (local $source i32) (local $mask i32)
+    (local.set $entry (call $gpuGroupsResultEntry (local.get $groups) (local.get $number)))
+    (local.set $payload (call $gpuGroupsPayload (local.get $groups) (local.get $pop)))
+    (local.set $source (i32.load offset=4 (call $gpuSceneTextureFind (local.get $stream) (i32.load offset=8 (local.get $entry)))))
+    (local.set $data (call $gpuGroupsUniformBase (local.get $stream) (f32.const 1) (f32.const 0) (i32.const 0)))
+    (memory.copy (i32.add (local.get $data) (i32.const 8)) (local.get $payload) (global.get $RASTER_PLAN_GROUP_POP_BYTES))
+    ;; The kept texel t is the frame's texel t + the extent's corner.
+    (f32.store offset=216 (local.get $data) (f32.convert_i32_s (i32.sub (i32.const 0) (i32.load offset=16 (local.get $entry)))))
+    (f32.store offset=220 (local.get $data) (f32.convert_i32_s (i32.sub (i32.const 0) (i32.load offset=20 (local.get $entry)))))
+    (f32.store offset=212 (local.get $data) (f32.const 1))
+    (if (i32.load offset=12 (local.get $entry)) (then
+      (local.set $mask (i32.load offset=4 (call $gpuSceneTextureFind (local.get $stream) (i32.load offset=12 (local.get $entry)))))))
+    (call $gpuGroupsComposite (local.get $stream)
+      (select (i32.const 12) (i32.const 10) (f32.ne (f32.load offset=20 (local.get $payload)) (f32.const 0)))
+      (local.get $source) (local.get $source) (local.get $mask)))
+  ;; The extent of a retained result of the group from $push to $pop at
+  ;; $extent: the group's whole extent, which must lie in the frame. 0
+  ;; when the group cannot be retained.
+  (func $gpuGroupsRetainable (param $groups i32) (param $push i32) (param $pop i32) (param $extent i32) (result i32)
+    (local $popRecord i32)
+    (local.set $popRecord (call $gpuGroupsRecord (local.get $groups) (local.get $pop)))
+    (if (i32.or (i32.eqz (i32.load offset=1208 (local.get $groups)))
+          (i32.or (call $gpuGroupsReadsBackdrop (local.get $groups) (local.get $popRecord))
+            (f32.ne (f32.load offset=20 (call $gpuGroupsPayload (local.get $groups) (local.get $popRecord))) (f32.const 0))))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $gpuGroupsExtent (local.get $groups) (local.get $push) (local.get $pop) (local.get $extent))) (then (return (i32.const 0))))
+    (call $gpuGroupsIntersect (local.get $extent) (i32.add (local.get $groups) (i32.const 1172)))
+    (i32.eqz (call $gpuGroupsEmpty (local.get $extent))))
+  ;; Looks up the retained result of the group from $push to $pop, whose
+  ;; records begin at $from (its mask's push for a masked group). A kept
+  ;; result composites at once: -1, and the frame skips the records to the
+  ;; pop. A group that keeps its result this frame: the number of its
+  ;; entry, for its pop to fill. 0 for a group that keeps none.
+  (func $gpuGroupsRetain (param $stream i32) (param $groups i32) (param $from i32) (param $push i32) (param $pop i32) (result i32)
+    (local $key i64) (local $number i32) (local $extent i32)
+    (local.set $extent (i32.add (local.get $groups) (i32.const 336)))
+    (if (i32.eqz (call $gpuGroupsRetainable (local.get $groups) (local.get $push) (local.get $pop) (local.get $extent)))
+      (then (return (i32.const 0))))
+    (local.set $key (call $gpuGroupsDigest (local.get $groups) (local.get $from) (local.get $pop)))
+    (local.set $number (call $gpuGroupsResultFind (local.get $stream) (local.get $groups) (local.get $key)))
+    (if (i32.eqz (local.get $number)) (then
+      (drop (call $gpuGroupsResultAdd (local.get $stream) (local.get $groups) (local.get $key) (local.get $extent)))
+      (return (i32.const 0))))
+    (if (i32.eqz (i32.load offset=8 (call $gpuGroupsResultEntry (local.get $groups) (local.get $number)))) (then
+      (return (local.get $number))))
+    (call $gpuGroupsResultComposite (local.get $stream) (local.get $groups) (local.get $number)
+      (call $gpuGroupsRecord (local.get $groups) (local.get $pop)))
+    (i32.const -1))
   ;; Results 1..3 request scene resource transport; 0 is a group transition.
   ;; Result 4 skips an opacity group: no pass, texture or composite draw;
   ;; execution continues after its matching pop, whose index is at 1168.
   ;; A group is skipped when it composites source-over with no backdrop
-  ;; read and no mask, and its opacity is 0 or its extent
-  ;; ($gpuGroupsExtent) holds no pixel that the frame uses. Such a group
-  ;; whose records are draws and opacity groups only is limited: its output
-  ;; region (node 48) bounds the used pixels of its extent, and its content
-  ;; passes draw only that region grown by its filter reach.
+  ;; read, and its opacity is 0 or its extent ($gpuGroupsExtent) holds no
+  ;; pixel that the frame uses. Such a group whose records are draws and
+  ;; opacity groups only is limited: its output region (node 48) bounds the
+  ;; used pixels of its extent, and its content passes draw only that
+  ;; region grown by its filter reach. A mask only scales the content's
+  ;; coverage, so a masked group is limited and skipped alike. Its mask
+  ;; comes first (CMD_PUSH_MASK and its layers, before the group's push):
+  ;; the mask's push skips the mask with the group when the group is
+  ;; skipped, and a group skipped at its own push discards its mask.
   ;; Other results name an unsupported raster-plan kind.
   (func $gpuGroupsStep (export "gpu_groups_step") (param $stream i32) (param $index i32) (result i32)
     (local $groups i32) (local $record i32) (local $payload i32) (local $kind i32) (local $node i32)
     (local $texture i32) (local $backdrop i32) (local $mask i32) (local $data i32) (local $pipeline i32) (local $bind i32)
     (local $request i32) (local $popIndex i32) (local $pop i32) (local $limited i32) (local $extent i32) (local $list i32)
+    (local $push i32) (local $number i32) (local $entry i32)
     (local.set $groups (call $gpuGroups (local.get $stream)))
     (local.set $record (call $gpuGroupsRecord (local.get $groups) (local.get $index)))
     (local.set $kind (i32.load16_u (local.get $record)))
@@ -736,24 +1136,37 @@
     (if (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_PUSH_OPACITY)) (then
       (local.set $popIndex (call $gpuGroupsMatchingPopIndex (local.get $groups) (local.get $index)))
       (local.set $pop (call $gpuGroupsRecord (local.get $groups) (local.get $popIndex)))
-      (local.set $limited (i32.and (i32.eqz (call $gpuGroupsReadsBackdrop (local.get $groups) (local.get $pop)))
-        (i32.and (f32.eq (f32.load offset=20 (call $gpuGroupsPayload (local.get $groups) (local.get $pop))) (f32.const 0))
-          (i32.eqz (i32.and (i32.trunc_f32_u (f32.load offset=8 (local.get $payload))) (global.get $RASTER_PLAN_GROUP_FLAG_MASK))))))
       ;; The extent takes the uniform block after the 32 bytes that
       ;; $gpuGroupsUsed works in.
       (local.set $extent (i32.add (local.get $groups) (i32.const 320)))
-      (if (local.get $limited) (then
-        (if (f32.eq (f32.load (local.get $payload)) (f32.const 0)) (then
-          (i32.store offset=1168 (local.get $groups) (local.get $popIndex))
-          (return (i32.const 4))))
-        (local.set $limited (call $gpuGroupsExtent (local.get $groups) (local.get $index) (local.get $popIndex) (local.get $extent)))
-        (if (local.get $limited) (then
-          (call $gpuGroupsUsed (local.get $groups) (local.get $extent))
-          (if (call $gpuGroupsEmpty (local.get $extent)) (then
+      ;; A masked group's mask push looked its result up; another group
+      ;; looks it up here.
+      (if (i32.eq (i32.load offset=1212 (local.get $groups)) (i32.add (local.get $index) (i32.const 1)))
+        (then
+          (local.set $number (i32.load offset=1216 (local.get $groups)))
+          (i32.store offset=1212 (local.get $groups) (i32.const 0)))
+        (else
+          (local.set $number (call $gpuGroupsRetain (local.get $stream) (local.get $groups) (local.get $index) (local.get $index) (local.get $popIndex)))
+          (if (i32.lt_s (local.get $number) (i32.const 0)) (then
             (i32.store offset=1168 (local.get $groups) (local.get $popIndex))
-            (return (i32.const 4))))))))
+            (return (i32.const 4))))))
+      (local.set $limited (call $gpuGroupsLimit (local.get $groups) (local.get $index) (local.get $popIndex) (local.get $extent)))
+      ;; A group that keeps its result draws its whole extent.
+      (if (local.get $number) (then
+        (if (i32.eq (local.get $limited) (i32.const 2)) (then (local.set $number (i32.const 0))))
+        (if (local.get $number) (then
+          (local.set $entry (call $gpuGroupsResultEntry (local.get $groups) (local.get $number)))
+          (call $gpuGroupsRectangle (local.get $extent) (i32.load offset=16 (local.get $entry)) (i32.load offset=20 (local.get $entry))
+            (i32.add (i32.load offset=16 (local.get $entry)) (i32.load offset=24 (local.get $entry)))
+            (i32.add (i32.load offset=20 (local.get $entry)) (i32.load offset=28 (local.get $entry))))))))
+      (if (i32.eq (local.get $limited) (i32.const 2)) (then
+        (if (i32.and (i32.trunc_f32_u (f32.load offset=8 (local.get $payload))) (global.get $RASTER_PLAN_GROUP_FLAG_MASK)) (then
+          (drop (call $gpuGroupsPop (local.get $groups) (i32.const 76)))))
+        (i32.store offset=1168 (local.get $groups) (local.get $popIndex))
+        (return (i32.const 4))))
       (local.set $node (call $gpuGroupsPush (local.get $groups) (i32.const 64)))
       (i32.store offset=16 (local.get $node) (local.get $record))
+      (i32.store offset=28 (local.get $node) (local.get $number))
       (if (local.get $limited)
         (then
           (memory.copy (i32.add (local.get $node) (i32.const 48)) (local.get $extent) (i32.const 16))
@@ -794,6 +1207,13 @@
       (call $gpuGroupsFilterResultShift (local.get $groups) (local.get $data))
       (if (f32.ne (f32.load offset=208 (local.get $data)) (f32.const 0)) (then
         (local.set $mask (i32.load offset=4 (call $gpuGroupsPop (local.get $groups) (i32.const 76))))))
+      (if (i32.load offset=28 (local.get $node)) (then
+        ;; A suspended pass keeps the frame's encoder open: the copies
+        ;; take the group's encoder.
+        (call $gpuGroupsResultKeep (local.get $stream) (local.get $groups)
+          (select (i32.load offset=8 (local.get $groups)) (i32.load offset=4 (local.get $groups)) (i32.load offset=12 (local.get $node)))
+          (i32.load offset=28 (local.get $node))
+          (local.get $texture) (local.get $mask))))
       (local.set $backdrop (local.get $texture))
       (if (call $gpuGroupsReadsBackdrop (local.get $groups) (local.get $record)) (then
         (local.set $backdrop (call $gpuGroupsSnapshot (local.get $stream)))))
@@ -835,8 +1255,22 @@
       (call $gpuGroupsComposite (local.get $stream) (i32.const 10) (local.get $texture) (local.get $backdrop) (i32.const 0))
       (return (i32.const 0))))
     (if (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_PUSH_MASK)) (then
+      (local.set $push (call $gpuGroupsMaskedPush (local.get $groups) (local.get $index)))
+      (local.set $popIndex (call $gpuGroupsMatchingPopIndex (local.get $groups) (local.get $push)))
+      (local.set $number (call $gpuGroupsRetain (local.get $stream) (local.get $groups) (local.get $index) (local.get $push) (local.get $popIndex)))
+      (if (i32.lt_s (local.get $number) (i32.const 0)) (then
+        (i32.store offset=1168 (local.get $groups) (local.get $popIndex))
+        (return (i32.const 4))))
+      ;; The group's push takes the entry that its pop keeps the result in.
+      (i32.store offset=1212 (local.get $groups) (i32.add (local.get $push) (i32.const 1)))
+      (i32.store offset=1216 (local.get $groups) (local.get $number))
+      (if (i32.eq (call $gpuGroupsLimit (local.get $groups) (local.get $push)
+            (local.get $popIndex) (i32.add (local.get $groups) (i32.const 320))) (i32.const 2)) (then
+        (i32.store offset=1212 (local.get $groups) (i32.const 0))
+        (i32.store offset=1168 (local.get $groups) (local.get $popIndex))
+        (return (i32.const 4))))
       (call $gpuEndPass (local.get $stream) (i32.load offset=20 (local.get $groups)))
-      (local.set $texture (call $gpuGroupsFrameTexture (local.get $stream) (i32.const 20)))
+      (local.set $texture (call $gpuGroupsFrameTexture (local.get $stream) (i32.const 21)))
       (call $gpuEndPass (local.get $stream) (call $gpuGroupsPass (local.get $stream) (local.get $texture) (i32.const 0) (global.get $GPU_PASS_MASK)))
       (i32.store offset=4 (call $gpuGroupsPush (local.get $groups) (i32.const 76)) (local.get $texture))
       (call $gpuGroupsResume (local.get $stream) (i32.const 1)) (return (i32.const 0))))
@@ -855,6 +1289,38 @@
       (call $gpuGroupsFilterDraw (local.get $stream) (call $gpuGroupsPass (local.get $stream) (local.get $mask) (i32.const 1) (global.get $GPU_PASS_MASK))
         (local.get $pipeline) (local.get $bind) (i32.const 1))
       (call $gpuGroupsResume (local.get $stream) (i32.const 1)) (return (i32.const 0))))
+    ;; A pattern's tile draws in the corner of a frame texture of its own
+    ;; (the push payload holds its texel width and height, no larger than
+    ;; the frame); its pop copies the tile to a texture of the tile's size
+    ;; and returns 5, which draws that texture repeated (gpu-frame.watpart,
+    ;; $gpuFrameDrawEntry).
+    (if (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_PUSH_PATTERN)) (then
+      (call $gpuEndPass (local.get $stream) (i32.load offset=20 (local.get $groups)))
+      (local.set $node (call $gpuGroupsPush (local.get $groups) (i32.const 72)))
+      (i32.store offset=20 (local.get $node) (i32.trunc_f32_u (f32.load (local.get $payload))))
+      (i32.store offset=24 (local.get $node) (i32.trunc_f32_u (f32.load offset=4 (local.get $payload))))
+      (if (i32.or (i32.gt_u (i32.load offset=20 (local.get $node)) (i32.load offset=12 (call $gpuScene (local.get $stream))))
+            (i32.gt_u (i32.load offset=24 (local.get $node)) (i32.load offset=16 (call $gpuScene (local.get $stream)))))
+        (then (unreachable)))
+      (local.set $texture (call $gpuGroupsFrameTexture (local.get $stream) (i32.const 21)))
+      (i32.store offset=4 (local.get $node) (local.get $texture))
+      (i32.store offset=16 (local.get $groups) (local.get $texture))
+      (call $gpuGroupsRectangle (i32.add (local.get $groups) (i32.const 1152)) (i32.const 0) (i32.const 0)
+        (i32.load offset=20 (local.get $node)) (i32.load offset=24 (local.get $node)))
+      (call $gpuGroupsResume (local.get $stream) (i32.const 0)) (return (i32.const 0))))
+    (if (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_POP_PATTERN)) (then
+      (call $gpuEndPass (local.get $stream) (i32.load offset=20 (local.get $groups)))
+      (local.set $node (call $gpuGroupsPop (local.get $groups) (i32.const 72)))
+      (i32.store offset=16 (local.get $groups) (i32.load offset=8 (local.get $node)))
+      (memory.copy (i32.add (local.get $groups) (i32.const 1152)) (i32.add (local.get $node) (i32.const 32)) (i32.const 16))
+      (local.set $texture (call $gpuGroupsTexture (local.get $stream)
+        (i32.load offset=20 (local.get $node)) (i32.load offset=24 (local.get $node)) (i32.const 6)))
+      (call $gpuTextureRegionCopy (local.get $stream) (i32.load offset=4 (local.get $groups))
+        (i32.load offset=4 (local.get $node)) (local.get $texture) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+        (i32.load offset=20 (local.get $node)) (i32.load offset=24 (local.get $node)))
+      (i32.store offset=1220 (local.get $groups) (local.get $texture))
+      (call $gpuGroupsResume (local.get $stream) (i32.const 1))
+      (return (i32.const 5))))
     (if (i32.eq (local.get $kind) (global.get $renderer_engine_CMD_PUSH_BACKDROP_FILTER)) (then
       (call $gpuEndPass (local.get $stream) (i32.load offset=20 (local.get $groups)))
       (local.set $texture (call $gpuGroupsFilters (local.get $stream) (call $gpuGroupsSnapshot (local.get $stream)) (local.get $payload)
@@ -865,7 +1331,7 @@
       (call $gpuGroupsComposite (local.get $stream) (i32.const 10) (local.get $texture) (local.get $texture) (i32.const 0))
       (return (i32.const 0))))
     (i32.or (i32.const 65536) (local.get $kind)))
-  (func (export "gpu_groups_finish") (param $stream i32)
+  (func $gpuGroupsFinish (export "gpu_groups_finish") (param $stream i32)
     (local $groups i32) (local $offset i32)
     (local.set $groups (call $gpuGroups (local.get $stream)))
     (local.set $offset (i32.const 64))

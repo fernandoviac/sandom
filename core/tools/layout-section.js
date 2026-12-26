@@ -2,22 +2,31 @@
 // "sandom.layout" (docs/specifications/logic-placement.md, "One source for
 // each format constant"). A host reads the section by name.
 
+// A layout constant that a host reads carries the marker `(; host ;)` right
+// after its global: `(global $NAME i32 (i32.const 4)) (; host ;)`.
+const LAYOUT_GLOBAL =
+  /\(global \$([A-Z][A-Za-z0-9_]*)\s+(?:\(mut i32\)|i32)\s+\(i32\.const (-?(?:0x[0-9A-Fa-f]+|\d+))\)\)([ \t]*\(; host ;\))?/g;
+
 // Each i32 global with a constant initializer and a name that starts
-// upper-case in the components `records` ({ component, text }), by name. A
+// upper-case in the components `records` ({ component, text }), by name:
+// `rows` holds every one, which WAT names in offsets and other constants;
+// `hostRows` holds those with the host marker, which the section carries. A
 // name that two components define fails the build.
 export function layoutRows(records) {
   const rows = new Map();
+  const hostRows = new Map();
   const owners = new Map();
   for (const { component, text } of records) {
-    for (const match of text.matchAll(/\(global \$([A-Z][A-Za-z0-9_]*)\s+(?:\(mut i32\)|i32)\s+\(i32\.const (-?(?:0x[0-9A-Fa-f]+|\d+))\)\)/g)) {
+    for (const match of text.matchAll(LAYOUT_GLOBAL)) {
       if (owners.has(match[1])) {
         throw new Error(`The layout constant ${match[1]} is defined in ${owners.get(match[1])} and ${component}; keep one`);
       }
       owners.set(match[1], component);
       rows.set(match[1], Number(match[2]));
+      if (match[3] !== undefined) hostRows.set(match[1], Number(match[2]));
     }
   }
-  return rows;
+  return { rows, hostRows };
 }
 
 // A load or store may name its static offset with a layout constant,

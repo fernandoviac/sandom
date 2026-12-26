@@ -178,7 +178,27 @@ function invalidState(message) {
   return new DOMException(message, "InvalidStateError");
 }
 
+// The readyState values of the core (session-history.watpart
+// DOCUMENT_READY_*), in their order.
+const READY_STATES = ["complete", "loading", "interactive"];
+
 class DocumentScripts {
+  // The document's readyState and currentScript live in the core, which
+  // every host reads them from.
+  get readyState() {
+    return this.document._domCore.string("document_ready_state", this.document._coreHandle);
+  }
+  set readyState(state) {
+    const index = READY_STATES.indexOf(state);
+    if (index < 0) throw new TypeError(`DocumentScripts: the ready state ${state} is none of ${READY_STATES.join(", ")}`);
+    this.document._domCore.status("document_ready_state_set", this.document._coreHandle, index);
+  }
+  get currentScript() {
+    return this.document._domCore.wrapperFor(this.document._domCore.handle("document_current_script", this.document._coreHandle));
+  }
+  set currentScript(element) {
+    this.document._domCore.status("document_current_script_set", this.document._coreHandle, element?._coreHandle ?? 0n);
+  }
   constructor(document) {
     this.document = document;
     this.scripting = document._resources.scriptingEnabled && document._enterRealm !== null;
@@ -258,12 +278,16 @@ class DocumentScripts {
     return this.enqueue(task);
   }
 
+  // A queued task is page work until it has run (script_page_work): the
+  // core counts it, and the document's resources hold its promise, which
+  // settles when it has run.
   enqueue(task) {
     if (this.released) return Promise.resolve();
-    return new Promise((resolve) => {
+    this.document._domCore.status("script_task_queued", this.document._coreHandle);
+    return this.document._resources.holdTask(new Promise((resolve) => {
       this.tasks.push({ task, resolve });
       this.runTasks();
-    });
+    }));
   }
 
   async runTasks() {
@@ -274,15 +298,53 @@ class DocumentScripts {
         await microtaskCheckpoint();
         if (this.taskDepth > 0 || this.released || this.tasks.length === 0) break;
         const { task, resolve } = this.tasks.shift();
+        let ran;
         try {
-          this.runTask(task);
+          // A task may return its end, which runs after the task's
+          // microtask checkpoint, still within the task (a timer's nesting
+          // level, document-timers.js).
+          const end = this.runTask(task);
+          if (typeof end === "function") {
+            await microtaskCheckpoint();
+            end();
+          }
         } finally {
+          ran = this.document._domCore.status("script_task_ran", this.document._coreHandle);
           resolve();
         }
+        if (ran !== 1) throw new Error(`A task of ${this.document.URL} ran that the core did not count as queued`);
       }
     } finally {
       this.runningTasks = false;
       this.settleIdleWaiters();
+    }
+  }
+
+  // Holds host effect `work` (a promise) as the document's host work
+  // (document-resources.js) until it settles, and returns it.
+  trackHostWork(work) {
+    return this.document._resources.trackHostWork(work);
+  }
+
+  // The document's page work (script_page_work): the host effects in
+  // flight and the queued tasks that have not run.
+  pageWork() {
+    return this.document._domCore.status("script_page_work", this.document._coreHandle, this.document._resources.hostWorkInFlight);
+  }
+
+  // Settles once the document has no page work, and the microtasks that the
+  // end of the last of it queued (page code after an awaited fetch or
+  // import) have run without starting more: a host that drives the
+  // document's frames on a virtual clock waits for it before it takes the
+  // page for idle.
+  async whenHostWorkSettled() {
+    while (!this.released && this.pageWork() > 0) {
+      const held = this.document._resources.heldWork();
+      if (held.length === 0) {
+        throw new Error(`${this.document.URL} has the page work ${this.pageWork()} and holds no host effect or task of it to wait for`);
+      }
+      await Promise.allSettled(held);
+      await microtaskCheckpoint();
     }
   }
 
@@ -297,6 +359,22 @@ class DocumentScripts {
     });
   }
 
+  // Settles once no task is queued and no timer is due at the document's
+  // time now: the timers due by now run, then the queued tasks, and so do
+  // the timers that those tasks set that are due by now. A host that drives
+  // the document on a virtual clock calls this after each step, so a timer
+  // that a task sets at the current time runs at that time in every run,
+  // whatever order the host delivers its macrotasks in.
+  async runDueTasks() {
+    for (;;) {
+      const due = this.timers?.advance() ?? null;
+      if (due !== null) await due;
+      await this.whenTasksIdle();
+      const busy = this.runningTasks || this.tasks.length > 0 || (this.timers?.hasDue() ?? false);
+      if (this.released || !busy) return;
+    }
+  }
+
   // A drain that runs later tasks settles the waiters when it ends.
   settleIdleWaiters() {
     const busy = () => !this.released && (this.runningTasks || this.tasks.length > 0);
@@ -307,12 +385,14 @@ class DocumentScripts {
     });
   }
 
+  // Runs `task` and returns what it returns.
   runTask(task) {
     this.enterTask();
     try {
-      task();
+      return task();
     } catch (error) {
       this.reportException(error, this.document.URL);
+      return undefined;
     } finally {
       this.leaveTask();
     }
@@ -334,6 +414,7 @@ class DocumentScripts {
       this.document,
       (globalObject) => this.installTimers(globalObject),
       (reason, promise) => this.reportUnhandledRejection(reason, promise),
+      (error) => this.reportException(error, this.document.URL),
     ) ?? null;
     if (realm === null) {
       throw invalidState(`The host ${this.document._resources.backend} evaluates no classic script`);
@@ -341,11 +422,15 @@ class DocumentScripts {
     return realm;
   }
 
-  // The task sources of the document realm: the window timers, and a
-  // microtask that reports the exception it throws, as every callback does.
+  // The task sources of the document realm: the window timers, a microtask
+  // that reports the exception it throws, as every callback does, and
+  // reportError(e), which reports e for the window (HTML
+  // "WindowOrWorkerGlobalScope"). The realm's own reportError would report
+  // it to the caller's process instead.
   installTimers(globalObject) {
     const hostQueueMicrotask = globalObject.queueMicrotask ?? globalThis.queueMicrotask;
     this.installWindowTimers(globalObject);
+    const scripts = this;
     Object.defineProperties(globalObject, {
       queueMicrotask: {
         configurable: true,
@@ -365,6 +450,19 @@ class DocumentScripts {
             }
           }]);
         },
+      },
+      reportError: {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: {
+          reportError(e) {
+            if (arguments.length < 1) {
+              throw new TypeError("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.");
+            }
+            scripts.reportException(e, scripts.document.URL);
+          },
+        }.reportError,
       },
     });
   }
@@ -387,26 +485,31 @@ class DocumentScripts {
     const timers = this.documentTimers();
     // The handler argument is a Function or, converted when the timer is
     // set, a string of script source.
+    // A timer's function runs as the document's code (component-code.js):
+    // what it starts, and an exception that the realm reports for it, are
+    // the document's.
     const timerCallback = (handler, parameters) => {
       if (typeof handler === "function") {
-        if (callbackError === null) return () => Reflect.apply(handler, globalObject, parameters);
-        return () => {
-          try {
-            Reflect.apply(handler, globalObject, parameters);
-          } catch (error) {
-            callbackError(error);
-          }
-        };
+        const run = callbackError === null
+          ? () => Reflect.apply(handler, globalObject, parameters)
+          : () => {
+            try {
+              Reflect.apply(handler, globalObject, parameters);
+            } catch (error) {
+              callbackError(error);
+            }
+          };
+        return () => enterComponentCode(this.document, run, undefined, []);
       }
       const source = `${handler}`;
       return () => this.runClassicSource(source, this.document.URL, 1);
     };
     const bindings = {
       setTimeout(handler, timeout = 0, ...parameters) {
-        return timers.setTimer(timerCallback(handler, parameters), timeout, false);
+        return timers.setTimer(timerCallback(handler, parameters), timeout, false, handler);
       },
       setInterval(handler, timeout = 0, ...parameters) {
-        return timers.setTimer(timerCallback(handler, parameters), timeout, true);
+        return timers.setTimer(timerCallback(handler, parameters), timeout, true, handler);
       },
       clearTimeout(id = 0) {
         timers.clear(id);
@@ -475,6 +578,7 @@ class DocumentScripts {
         lineno: location.lineno,
         colno: location.colno,
       });
+      this.document._hostReportException?.(error);
     }
   }
 
@@ -500,6 +604,7 @@ class DocumentScripts {
       lineno: location.lineno,
       colno: location.colno,
     });
+    this.document._hostReportException?.(reason);
   }
 
   // "Run a classic script", as the document's code (component-code.js): a
@@ -601,7 +706,7 @@ class DocumentScripts {
     const crossOrigin = element.getAttribute("crossorigin");
     const corsMode = crossOrigin === null ? null : crossOrigin.toLowerCase() === "use-credentials" ? "include" : "same-origin";
     const charset = element.getAttribute("charset");
-    this.document._resources.resolveResource({
+    this.trackHostWork(this.document._resources.resolveResource({
       requestedURL: reference,
       authoredURL: reference,
       baseURL: this.document.baseURI,
@@ -629,8 +734,9 @@ class DocumentScripts {
         resource: Object.freeze({ kind: "classic-script", reference }),
         cause: Object.freeze({ name: error?.name ?? "Error", code: error?.code ?? null, message: error?.message ?? String(error) }),
       });
+      this.document._hostReportException?.(error);
       this.markReady(element, null);
-    });
+    }));
   }
 
   // "Execute the script element" (script_execute). A module script
@@ -699,6 +805,9 @@ class DocumentScripts {
         realm,
       }]);
     } catch (error) {
+      // A graph that fails after the document's release reports nothing
+      // and fires no event: no page code runs in a released document.
+      if (this.released) return;
       const { reference, baseURL } = record.result.module;
       const url = external ? new URL(reference, baseURL).href : this.document.URL;
       if (error?.code === "module-evaluation-failure") {
@@ -715,6 +824,7 @@ class DocumentScripts {
           message: `Module script ${url} is unavailable: ${error?.message ?? String(error)}`,
           cause: error,
         });
+        this.document._hostReportException?.(error);
         this.fire(element, "error");
         return;
       }
@@ -764,6 +874,9 @@ class DocumentScripts {
 
   setReadyState(state) {
     this.readyState = state;
+    // A document that stops loading may stop being pending on the
+    // environment for its fonts (font-face-set.js).
+    this.document._styleSystem?.fontSet?._update();
     this.fire(this.document, "readystatechange");
   }
 
@@ -885,7 +998,9 @@ class DocumentScripts {
       await this.outsideTask(() => this.document._styleSystem.sheetsAndFontsSettled());
       if (this.released || this.parser !== null) return;
       const execution = this.executeScriptElement(this.document._domCore.wrapperFor(handle));
-      if (execution) await execution;
+      // A module's top-level await waits outside the task: its awaited
+      // completions (a fetch's response) arrive in tasks of this queue.
+      if (execution) await this.outsideTask(() => execution);
       this.document._domCore.status("script_list_remove", handle);
       await microtaskCheckpoint();
     }
@@ -926,7 +1041,9 @@ class DocumentScripts {
     this.executeModule = executeModule;
     if (this.scripting) {
       this.document._styleSystem.enableScripting();
-      this.document._reportException ??= (error) => this.reportException(error, this.document.URL);
+      // The document's exceptions take the page's reporting, which then
+      // tells the host (_hostReportException).
+      this.document._reportException = (error) => this.reportException(error, this.document.URL);
     }
     this.parser = beginHTMLDocumentParse(this.document, { scripting: this.scripting });
     this.readyState = "loading";
@@ -1150,6 +1267,13 @@ class DocumentScripts {
   }
 }
 
+// Settles once `document` has no queued task and no timer due at its time
+// now (DocumentScripts.runDueTasks): for a host that drives the document on
+// a virtual clock.
+export function runDueDocumentTasks(document) {
+  return documentScripts(document).runDueTasks();
+}
+
 // The script processing of `document`, created on first use.
 export function documentScripts(document) {
   document._scriptProcessing ??= new DocumentScripts(document);
@@ -1190,7 +1314,7 @@ export function documentClose(document) {
 }
 
 export function documentReadyState(document) {
-  return document._scriptProcessing?.readyState ?? "complete";
+  return document._domCore.string("document_ready_state", document._coreHandle);
 }
 
 export function documentCompletelyLoaded(document) {
@@ -1198,5 +1322,5 @@ export function documentCompletelyLoaded(document) {
 }
 
 export function documentCurrentScript(document) {
-  return document._scriptProcessing?.currentScript ?? null;
+  return document._domCore.wrapperFor(document._domCore.handle("document_current_script", document._coreHandle));
 }

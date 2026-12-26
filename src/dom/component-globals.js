@@ -1,5 +1,8 @@
+import { messageChannelInterfaces } from "./message-channel.js";
+import { installRealmHostCompletions, settleInDocumentTask } from "./realm-host-completions.js";
+import { installRealmDefaultLocale } from "./realm-locale.js";
 import { hostClearTimeout, hostSetTimeout } from "../host-clock.js";
-import { fixDocumentClock } from "./document-clock.js";
+import { documentTimelineInterface, fixDocumentClock } from "./document-clock.js";
 import { installPageClock } from "./page-clock.js";
 import { SVGMatrix, SVGRect } from "./svg-geometry.js";
 import {
@@ -120,6 +123,7 @@ import {
   Screen,
   ScreenOrientation,
 } from "./component-environment.js";
+import { Clipboard, ClipboardItem } from "./clipboard.js";
 import { scrollRead } from "./scroll-core.js";
 import { scheduleFocusFixup } from "./input-activation.js";
 import { installWindowEventHandlers } from "./event-handlers.js";
@@ -127,9 +131,11 @@ import {
   componentCodeClosed,
   componentCodeDocument,
   enterComponentCode,
+  recordComponentRelease,
   recordComponentTask,
 } from "./component-code.js";
-import { Animation, CSSAnimation, CSSTransition } from "./animation.js";
+import { Animation, CSSAnimation, CSSTransition, effectInterfaces } from "./animation.js";
+import { ScrollTimeline, ViewTimeline } from "./scroll-timeline.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
 const SCROLL_ACCEPTED_LEFT = layoutConstant("SCROLL_ACCEPTED_LEFT");
@@ -140,12 +146,12 @@ const SCROLL_ACCEPTED_TOP = layoutConstant("SCROLL_ACCEPTED_TOP");
 // interface's constructor, 0 for an interface without a constructor
 // (Web IDL, "interface object", and the pinned Chrome).
 const INTERFACE_OBJECT_LENGTHS = Object.freeze({
-  Animation: 0, CSSAnimation: 0, CSSTransition: 0, CSSConditionRule: 0, CSSFontFaceRule: 0, CSSGroupingRule: 0,
+  Animation: 0, CSSAnimation: 0, CSSTransition: 0, DocumentTimeline: 0, ScrollTimeline: 0, ViewTimeline: 1, CSSConditionRule: 0, CSSFontFaceRule: 0, CSSGroupingRule: 0,
   CSSKeyframeRule: 0, CSSNestedDeclarations: 0, CSSRule: 0, CSSStyleDeclaration: 0, CSSStyleRule: 0, CanvasPattern: 0,
   CanvasRenderingContext2D: 0, CustomStateSet: 0, Element: 0, ElementInternals: 0,
   GPUCanvasContext: 0, HTMLElement: 0, History: 0, ImageBitmap: 0, ImageData: 2,
   Location: 0, MediaQueryList: 0, MutationRecord: 0, Navigator: 0, Node: 0,
-  SVGElement: 0, Screen: 0, ScreenOrientation: 0, Selection: 0, Text: 0,
+  SVGElement: 0, Screen: 0, ScreenOrientation: 0, Selection: 0, Text: 0, Clipboard: 0,
   CharacterData: 0, HTMLAnchorElement: 0,
 });
 
@@ -411,7 +417,22 @@ export function installComponentGlobals(
       );
     }
   }
+  // The Window interface (HTML, "The Window object"): no script constructs
+  // it, and the realm's global is its one instance (`window instanceof
+  // Window`).
+  const windowInterface = function Window() {
+    throw new TypeError("Illegal constructor");
+  };
+  Object.defineProperty(windowInterface, Symbol.hasInstance, {
+    configurable: true,
+    value: (value) => value === target,
+  });
+  windowInterface.prototype = Object.create(SDEventTarget.prototype, {
+    constructor: { value: windowInterface, configurable: true, writable: true },
+    [Symbol.toStringTag]: { value: "Window", configurable: true },
+  });
   const constructors = {
+    Window: windowInterface,
     ...additionalElementInterfaces,
     ...gpuFacadeInterfaces,
     SVGMatrix,
@@ -538,15 +559,28 @@ export function installComponentGlobals(
     Navigator,
     Screen,
     ScreenOrientation,
+    Clipboard,
+    ClipboardItem,
     PopStateEvent,
     HashChangeEvent,
     Animation,
+    ...effectInterfaces(document),
     CSSAnimation,
     CSSTransition,
+    DocumentTimeline: documentTimelineInterface(document),
+    ScrollTimeline,
+    ViewTimeline,
   };
+  // An interface object that is one of Sandom's own classes (named SD…)
+  // takes the interface's identifier as its name (Web IDL §3.7).
+  for (const [name, constructor] of Object.entries(constructors)) {
+    if (typeof constructor === "function" && constructor.name !== name && constructor.name.startsWith("SD")) {
+      Object.defineProperty(constructor, "name", { value: name, configurable: true });
+    }
+  }
   // These interface objects are the window's own classes; each prototype
   // has its own class string, the interface's name (Web IDL §3.7.3).
-  for (const name of ["DOMParser", "CustomElementRegistry", "CSSStyleSheet"]) {
+  for (const name of ["DOMParser", "CustomElementRegistry", "CSSStyleSheet", "AnimationEffect", "KeyframeEffect"]) {
     Object.defineProperty(constructors[name].prototype, Symbol.toStringTag, { value: name, configurable: true });
   }
   constructors.NodeFilter = Object.freeze({
@@ -573,6 +607,17 @@ export function installComponentGlobals(
       writable: true,
       value: constructor,
     });
+  }
+  // A document's realm queues its posted messages and the completions of
+  // the host operations it exposes on the document's task queue
+  // (docs/specifications/host-boundary.md, "Classic-script session"). A window that is the host's own
+  // global object keeps the host's: its tasks are the host's.
+  if (target !== globalThis) {
+    for (const [name, constructor] of Object.entries(messageChannelInterfaces(document))) {
+      Object.defineProperty(target, name, { configurable: true, writable: true, value: constructor });
+    }
+    installRealmHostCompletions(target, document);
+    installRealmDefaultLocale(target, componentEnvironment.language);
   }
   // Window.createImageBitmap (src/dom/canvas-image-bitmap.js).
   Object.defineProperty(target, "createImageBitmap", {
@@ -634,6 +679,10 @@ export function installComponentGlobals(
   // Only authored callback identity and host timer/surface cancellation handles
   // live here. Native registrations decide whether a callback remains pending.
   const animationFrameCallbacks = new Map();
+  // The callbacks that wait for an animation frame, in the order of their
+  // requests, for a tool that shows them (time-work.js timeWorkOf).
+  document._pendingAnimationFrameCallbacks = () =>
+    [...animationFrameCallbacks].map(([identifier, record]) => Object.freeze({ identifier, callback: record.callback }));
   const mediaQueryLists = new Set();
   const visualViewport = new SDEventTarget();
   Object.defineProperties(visualViewport, {
@@ -997,6 +1046,30 @@ export function installComponentGlobals(
   // The realm's own functions keep running every timer, and the descriptors
   // keep their attributes. A realm whose function is non-configurable keeps
   // it as it is.
+  // Installs `value` under `name` with the attributes of the realm's
+  // property `descriptor`: a data property stays one, and an accessor (Deno
+  // 2.9 defines its timer functions as accessors) gets a getter, and a
+  // setter that replaces the value when the realm's property has one.
+  const defineAsRealm = (name, descriptor, value) => {
+    if (descriptor === undefined || Object.hasOwn(descriptor, "value")) {
+      Object.defineProperty(target, name, {
+        configurable: true,
+        enumerable: descriptor?.enumerable ?? true,
+        writable: descriptor?.writable ?? true,
+        value,
+      });
+      return;
+    }
+    let current = value;
+    Object.defineProperty(target, name, {
+      configurable: true,
+      enumerable: descriptor.enumerable,
+      get: () => current,
+      set: descriptor.set === undefined ? undefined : (next) => {
+        current = next;
+      },
+    });
+  };
   const pendingTimers = new Map();
   const pendingImmediates = new Map();
   for (const [setName, clearName, pending, repeats] of [
@@ -1011,11 +1084,8 @@ export function installComponentGlobals(
     const setDescriptor = Object.getOwnPropertyDescriptor(target, setName);
     const clearDescriptor = Object.getOwnPropertyDescriptor(target, clearName);
     if (setDescriptor?.configurable === false || clearDescriptor?.configurable === false) continue;
-    Object.defineProperty(target, setName, {
-      configurable: true,
-      enumerable: setDescriptor?.enumerable ?? true,
-      writable: setDescriptor?.writable ?? true,
-      value(handler, ...arguments_) {
+    defineAsRealm(setName, setDescriptor, {
+      [setName](handler, ...arguments_) {
         if (componentCodeDocument() !== document) {
           return Reflect.apply(realmSet, target, [handler, ...arguments_]);
         }
@@ -1041,23 +1111,23 @@ export function installComponentGlobals(
         pending.set(handle, forget);
         return handle;
       },
-    });
-    Object.defineProperty(target, clearName, {
-      configurable: true,
-      enumerable: clearDescriptor?.enumerable ?? true,
-      writable: clearDescriptor?.writable ?? true,
-      value(...arguments_) {
+    }[setName]);
+    defineAsRealm(clearName, clearDescriptor, {
+      [clearName](...arguments_) {
         pending.get(arguments_[0])?.();
         return Reflect.apply(realmClear, target, arguments_);
       },
-    });
+    }[clearName]);
   }
-  // The ports of a message channel that component code creates close when
-  // the component code closes, as the ports of a closed page do: a message
-  // that has not arrived does not arrive. A runtime can still deliver the
-  // message that it already received (Deno does), so the first listener of
-  // each port stops a message of a closed page. The window holds the ports
-  // weakly: a port that the runtime collects has no listener left to run.
+  // The ports of a message channel that component code creates deliver no
+  // message once the component code closes, as the ports of a closed page
+  // do: a message that has not arrived does not arrive. The first listener
+  // of each port stops a message of a closed page, also one that the
+  // runtime already received (Deno delivers it). The ports close when the
+  // session releases the page's resources, after it restores the realm's
+  // globals (component-code.js, recordComponentRelease). The window holds
+  // the ports weakly: a port that the runtime collects has no listener left
+  // to run.
   const RealmMessageChannel = target.MessageChannel;
   const messageChannelDescriptor = Object.getOwnPropertyDescriptor(target, "MessageChannel");
   if (typeof RealmMessageChannel === "function" && messageChannelDescriptor?.configurable !== false) {
@@ -1065,11 +1135,7 @@ export function installComponentGlobals(
     const stopClosedPageMessage = (event) => {
       if (componentCodeClosed(document)) event.stopImmediatePropagation();
     };
-    Object.defineProperty(target, "MessageChannel", {
-      configurable: true,
-      enumerable: messageChannelDescriptor?.enumerable ?? false,
-      writable: messageChannelDescriptor?.writable ?? true,
-      value: new Proxy(RealmMessageChannel, {
+    defineAsRealm("MessageChannel", messageChannelDescriptor, new Proxy(RealmMessageChannel, {
         construct(Channel, argumentsList, newTarget) {
           const channel = Reflect.construct(Channel, argumentsList, newTarget);
           if (componentCodeDocument() !== document) return channel;
@@ -1080,12 +1146,11 @@ export function installComponentGlobals(
             }
             port.addEventListener("message", stopClosedPageMessage);
             const reference = new WeakRef(port);
-            forgetCollectedPort.register(port, recordComponentTask(document, () => reference.deref()?.close()));
+            forgetCollectedPort.register(port, recordComponentRelease(document, () => reference.deref()?.close()));
           }
           return channel;
         },
-      }),
-    });
+      }));
   }
   // queueMicrotask is the realm's own, or the host's for a window without
   // one: a microtask cannot be cancelled. One that component code queued runs
@@ -1111,7 +1176,10 @@ export function installComponentGlobals(
       value(input, init) {
         const requestedURL = String(input?.url ?? input);
         try {
-          const result = providedFetch(input, init);
+          let result = providedFetch(input, init);
+          // A document's realm takes the completion in a task of the
+          // document's task queue (realm-host-completions.js).
+          if (target !== globalThis && result && typeof result.then === "function") result = settleInDocumentTask(document, result);
           if (result && typeof result.then === "function") {
             return result.catch((error) => {
               componentEnvironment.observe("Window", "fetch", "caller", true, {
@@ -1228,15 +1296,23 @@ export function installComponentGlobals(
   installWindowEventHandlers(target);
   target.window = target;
   if (target.self !== target) target.self = target;
-  // window.frames is the window itself (HTML "frames", [Replaceable]); a
-  // realm whose global already has one keeps it.
-  if (!("frames" in target)) {
-    Object.defineProperty(target, "frames", {
+  // window.frames and window.parent are the window itself (HTML "frames"
+  // and "parent", [Replaceable]): the document is a top-level traversable,
+  // so it is its own parent. A realm whose global already has one keeps
+  // it. window.top is the window too, without a setter
+  // ([LegacyUnforgeable]); it stays configurable, since a document realm
+  // removes the globals it installs when it ends (document-realm.js).
+  for (const name of ["frames", "parent"]) {
+    if (name in target) continue;
+    Object.defineProperty(target, name, {
       configurable: true,
       enumerable: true,
       get: () => target,
-      set: (value) => Object.defineProperty(target, "frames", { value, writable: true, enumerable: true, configurable: true }),
+      set: (value) => Object.defineProperty(target, name, { value, writable: true, enumerable: true, configurable: true }),
     });
+  }
+  if (!("top" in target)) {
+    Object.defineProperty(target, "top", { configurable: true, enumerable: true, get: () => target });
   }
   if (
     target.globalThis !== target &&

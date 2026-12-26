@@ -20,6 +20,7 @@
 import { createGpuFacade, gpuThreadError, gpuThreadResource } from "./dom/webgpu-facade.js";
 import { gpuWriteBufferArguments, encodeGpuValue } from "./gpu-thread-codec.js";
 import { layoutConstant } from "./wasm/layout-table.js";
+import { reportGpuDeviceCapabilities } from "./gpu-capabilities.js";
 import { instantiateRendererCore } from "./wasm/renderer-core-binary.js";
 
 const BINDINGS = "@sandom/gpu-host/bindings/mod.js";
@@ -465,6 +466,7 @@ export function createNativeGpuBinding(core, device, effects = {}) {
     pipelines,
     unpremultiplyTable: effects.unpremultiplyTable ? object(effects.unpremultiplyTable(), "the unpremultiply table") : 0,
   });
+  reportGpuDeviceCapabilities(native.core, native.stream, device);
   // The facade object of each handle that left the stream, while it lives.
   const exported = new Map();
   const unexported = new FinalizationRegistry((handle) => {
@@ -475,12 +477,18 @@ export function createNativeGpuBinding(core, device, effects = {}) {
     stream: native.stream,
     execute: native.execute,
     close: native.close,
+    // The host keeps its device's objects across the loss of a logical
+    // device and executes the stream's destroy records itself.
+    abandon: native.close,
     completion: native.completion,
     readback: native.readback,
     beginFrame: native.beginFrame,
     input: native.input,
     destroy: native.destroy,
     get closed() { return native.closed; },
+    // Whether an operation of the stream waits for its completion: close()
+    // throws then, and destroy() waits for it.
+    get busy() { return !native.closed && native.core.gpu_stream_outstanding(native.stream) !== 0; },
     importResource(resource) {
       return resource === null ? 0 : native.importObject(object(resource, "an import"));
     },

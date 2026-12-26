@@ -36,12 +36,16 @@
   (func $gpuCanvasFlushCommandGroup (param $flush i32) (param $uniform i32) (param $commands i32)
     (param $geometry i32) (param $clips i32) (param $paints i32) (result i32)
     (local $record i32)
+    (local $kind i32) (local $range i32)
+    ;; A storage buffer, or a data texture of a GLSL stream.
+    (local.set $kind (call $gpuCanvasFlushGlsl (local.get $flush)))
+    (local.set $range (i32.sub (i32.const 0) (local.get $kind)))
     (local.set $record (call $gpuCanvasFlushGroup (local.get $flush) (i32.const 24) (i32.const 5)))
     (call $gpuGroupEntry (i32.add (local.get $record) (i32.const 24)) (i32.const 0) (i32.const 0) (local.get $uniform) (i32.const 0))
-    (call $gpuGroupEntry (i32.add (local.get $record) (i32.const 40)) (i32.const 1) (i32.const 0) (local.get $commands) (i32.const 0))
-    (call $gpuGroupEntry (i32.add (local.get $record) (i32.const 56)) (i32.const 2) (i32.const 0) (local.get $geometry) (i32.const 0))
-    (call $gpuGroupEntry (i32.add (local.get $record) (i32.const 72)) (i32.const 3) (i32.const 0) (local.get $clips) (i32.const 0))
-    (call $gpuGroupEntry (i32.add (local.get $record) (i32.const 88)) (i32.const 4) (i32.const 0) (local.get $paints) (i32.const 0))
+    (call $gpuGroupEntry (i32.add (local.get $record) (i32.const 40)) (i32.const 1) (local.get $kind) (local.get $commands) (local.get $range))
+    (call $gpuGroupEntry (i32.add (local.get $record) (i32.const 56)) (i32.const 2) (local.get $kind) (local.get $geometry) (local.get $range))
+    (call $gpuGroupEntry (i32.add (local.get $record) (i32.const 72)) (i32.const 3) (local.get $kind) (local.get $clips) (local.get $range))
+    (call $gpuGroupEntry (i32.add (local.get $record) (i32.const 88)) (i32.const 4) (local.get $kind) (local.get $paints) (local.get $range))
     (i32.load offset=8 (local.get $record)))
 
   (func $gpuCanvasFlushTexture (param $flush i32) (param $width i32) (param $height i32) (param $format i32)
@@ -150,6 +154,9 @@
     (local $pass i32) (local $width i32) (local $height i32) (local $any i32)
     (local.set $list (i32.load offset=4 (local.get $job)))
     (local.set $textures (call $gpuCanvasFlushBytes (local.get $flush) (i32.shl (i32.add (local.get $count) (i32.const 1)) (i32.const 2))))
+    ;; A GLSL stream draws the clip masks into the stencil of each pass
+    ;; ($gpuCanvasPassStencilMask).
+    (if (call $gpuCanvasFlushGlsl (local.get $flush)) (then (return (local.get $textures))))
     (local.set $id (i32.const 1))
     (block $found (loop $search
       (br_if $found (i32.gt_u (local.get $id) (local.get $count)))
@@ -159,10 +166,10 @@
     (local.set $width (i32.load offset=12 (local.get $job)))
     (local.set $height (i32.load offset=16 (local.get $job)))
     (local.set $geometry (call $gpuCanvasFlushStorage (local.get $flush) (i32.load offset=36 (local.get $list))
-      (i32.load offset=32 (local.get $list)) (i32.load offset=36 (local.get $list))))
-    (local.set $commands (call $gpuCanvasFlushStorage (local.get $flush) (i32.const 128) (i32.const 0) (i32.const 0)))
-    (local.set $clips (call $gpuCanvasFlushStorage (local.get $flush) (i32.const 32) (i32.const 0) (i32.const 0)))
-    (local.set $paints (call $gpuCanvasFlushStorage (local.get $flush) (i32.const 16) (i32.const 0) (i32.const 0)))
+      (i32.load offset=32 (local.get $list)) (i32.load offset=36 (local.get $list)) (i32.const 0)))
+    (local.set $commands (call $gpuCanvasFlushStorage (local.get $flush) (i32.const 128) (i32.const 0) (i32.const 0) (i32.const 1)))
+    (local.set $clips (call $gpuCanvasFlushStorage (local.get $flush) (i32.const 32) (i32.const 0) (i32.const 0) (i32.const 1)))
+    (local.set $paints (call $gpuCanvasFlushStorage (local.get $flush) (i32.const 16) (i32.const 0) (i32.const 0) (i32.const 0)))
     (local.set $stencil (call $gpuCanvasFlushTexture (local.get $flush) (local.get $width) (local.get $height) (i32.const 6) (i32.const 20) (i32.const 4)))
     (local.set $id (i32.const 1))
     (block $done (loop $masks
@@ -198,7 +205,8 @@
   ;; Pass (160 bytes): flush0, job4, pass8, samples12, destination group16,
   ;; bound destination20, bound mask24, group cache28, run key32..55,
   ;; run start56, run pipeline60, run image64, run mask68, run vertices72,
-  ;; run operation76, key scratch80..103, masks104, record key128..151.
+  ;; run operation76, key scratch80..103, masks104, record key128..151,
+  ;; stencil mask group152 and command group156 (GLSL streams).
   ;; Group cache entry (36 bytes): next0, key4..27, group28.
   (func $gpuCanvasPassCached (param $state i32) (param $key i32) (result i32)
     (local $entry i32)
@@ -291,6 +299,9 @@
     (if (i32.eq (local.get $mask) (i32.load offset=24 (local.get $state))) (then (return)))
     (i32.store offset=24 (local.get $state) (local.get $mask))
     (local.set $flush (i32.load (local.get $state)))
+    (if (call $gpuCanvasFlushGlsl (local.get $flush)) (then
+      (if (local.get $mask) (then (call $gpuCanvasPassStencilMask (local.get $state) (local.get $mask))))
+      (return)))
     (if (i32.eqz (local.get $mask)) (then
       (call $gpuCanvasFlushBind (local.get $flush) (i32.load offset=8 (local.get $state)) (i32.const 2)
         (i32.load offset=92 (i32.load offset=4 (local.get $flush))))
@@ -302,6 +313,59 @@
         (call $gpuCanvasFlushTextureGroup (local.get $flush) (i32.const 32)
           (i32.load (i32.add (i32.load offset=104 (local.get $state)) (i32.shl (local.get $mask) (i32.const 2)))))))))
     (call $gpuCanvasFlushBind (local.get $flush) (i32.load offset=8 (local.get $state)) (i32.const 2) (local.get $group)))
+
+  ;; A GLSL stream's clip mask: the clip bit (0x80) of the pass's stencil,
+  ;; drawn from the root of the mask's chain to the mask. Each path of the
+  ;; chain fills the path stencil (0x7f); the root sets the clip bit inside
+  ;; it, each other mask clears the clip bit outside it, and the path
+  ;; stencil is cleared after each. The mask paths' geometry binds in a
+  ;; command group of its own.
+  (func $gpuCanvasPassStencilMask (param $state i32) (param $mask i32)
+    (local $flush i32) (local $job i32) (local $list i32) (local $pass i32) (local $samples i32) (local $format i32)
+    (local $group i32) (local $chain i32) (local $depth i32) (local $id i32) (local $record i32)
+    (local.set $flush (i32.load (local.get $state)))
+    (local.set $job (i32.load offset=4 (local.get $state)))
+    (local.set $list (i32.load offset=4 (local.get $job)))
+    (local.set $pass (i32.load offset=8 (local.get $state)))
+    (local.set $samples (i32.load offset=12 (local.get $state)))
+    (local.set $format (i32.load offset=40 (local.get $job)))
+    (local.set $group (i32.load offset=152 (local.get $state)))
+    (if (i32.eqz (local.get $group)) (then
+      (local.set $group (call $gpuCanvasFlushCommandGroup (local.get $flush)
+        (call $gpuCanvasFlushUniform (local.get $flush) (local.get $job) (f32.const 0) (i32.load offset=108 (local.get $list)))
+        (i32.load offset=32 (local.get $flush))
+        (call $gpuCanvasFlushStorage (local.get $flush) (i32.load offset=36 (local.get $list))
+          (i32.load offset=32 (local.get $list)) (i32.load offset=36 (local.get $list)) (i32.const 0))
+        (i32.load offset=116 (local.get $list)) (i32.load offset=120 (local.get $list))))
+      (i32.store offset=152 (local.get $state) (local.get $group))))
+    ;; The chain from the mask to its root.
+    (local.set $chain (call $gpuCanvasFlushBytes (local.get $flush)
+      (i32.shl (i32.add (i32.shr_u (i32.load offset=28 (local.get $list)) (i32.const 5)) (i32.const 1)) (i32.const 2))))
+    (local.set $id (local.get $mask))
+    (block $rooted (loop $parents
+      (br_if $rooted (i32.eqz (local.get $id)))
+      (i32.store (i32.add (local.get $chain) (i32.shl (local.get $depth) (i32.const 2))) (local.get $id))
+      (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+      (local.set $id (i32.load (call $gpuCanvasFlushMask (local.get $list) (local.get $id)))) (br $parents)))
+    (call $gpuCanvasFlushBind (local.get $flush) (local.get $pass) (i32.const 0) (local.get $group))
+    (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (i32.const 22) (local.get $samples) (i32.const 0) (i32.const 0) (local.get $format))
+    (call $gpuCanvasFlushDraw (local.get $flush) (local.get $pass) (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 0))
+    (block $drawn (loop $masks
+      (br_if $drawn (i32.eqz (local.get $depth)))
+      (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+      (local.set $record (call $gpuCanvasFlushMask (local.get $list)
+        (i32.load (i32.add (local.get $chain) (i32.shl (local.get $depth) (i32.const 2))))))
+      (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (i32.const 17) (local.get $samples) (i32.const 0)
+        (i32.eq (i32.load offset=4 (local.get $record)) (i32.const 1)) (local.get $format))
+      (call $gpuCanvasFlushDraw (local.get $flush) (local.get $pass) (i32.load offset=12 (local.get $record)) (i32.const 1)
+        (i32.load offset=8 (local.get $record)) (i32.const 0))
+      (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (select (i32.const 23) (i32.const 24) (i32.eqz (i32.load (local.get $record))))
+        (local.get $samples) (i32.const 0) (i32.const 0) (local.get $format))
+      (call $gpuCanvasFlushDraw (local.get $flush) (local.get $pass) (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 0))
+      (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (i32.const 25) (local.get $samples) (i32.const 0) (i32.const 0) (local.get $format))
+      (call $gpuCanvasFlushDraw (local.get $flush) (local.get $pass) (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 0))
+      (br $masks)))
+    (call $gpuCanvasFlushBind (local.get $flush) (local.get $pass) (i32.const 0) (i32.load offset=156 (local.get $state))))
 
   ;; The destination copy binds for a command that reads it; every other
   ;; pipeline takes the blank destination.
@@ -318,11 +382,13 @@
     (local $flush i32) (local $image i32)
     (if (i32.eqz (i32.load offset=32 (local.get $state))) (then (return)))
     (local.set $flush (i32.load (local.get $state)))
+    ;; The mask first: a GLSL stream draws it into the stencil with
+    ;; pipelines of its own.
+    (call $gpuCanvasPassMask (local.get $state) (i32.load offset=68 (local.get $state)))
     (call $gpuPipeline (i32.load (local.get $flush)) (i32.load offset=8 (local.get $state)) (i32.load offset=60 (local.get $state)))
     (local.set $image (i32.load offset=64 (local.get $state)))
     (if (i32.eqz (local.get $image)) (then (local.set $image (i32.load offset=88 (i32.load offset=4 (local.get $flush))))))
     (call $gpuCanvasFlushBind (local.get $flush) (i32.load offset=8 (local.get $state)) (i32.const 1) (local.get $image))
-    (call $gpuCanvasPassMask (local.get $state) (i32.load offset=68 (local.get $state)))
     (call $gpuCanvasPassDestination (local.get $state) (i32.load offset=76 (local.get $state)))
     (call $gpuCanvasFlushDraw (local.get $flush) (i32.load offset=8 (local.get $state)) (i32.load offset=72 (local.get $state))
       (i32.sub (local.get $end) (i32.load offset=56 (local.get $state))) (i32.const 0)
@@ -348,6 +414,7 @@
     (local $operation i32) (local $mask i32) (local $pattern i32) (local $key i32) (local $draw i32) (local $layer i32)
     (local $painted i32) (local $rule i32) (local $sampling i32) (local $payload i32) (local $texture i32) (local $block i32)
     (local $table i32) (local $width i32) (local $pipeline i32) (local $image i32) (local $vertices i32) (local $target i32)
+    (local $clipRule i32)
     (local.set $list (i32.load offset=4 (local.get $job)))
     (local.set $raster (i32.load offset=4 (local.get $flush)))
     (local.set $format (i32.load offset=40 (local.get $job)))
@@ -355,6 +422,7 @@
     (local.set $target (i32.load offset=8 (local.get $job)))
     (local.set $state (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 160)))
     (local.set $pattern (call $gpuCanvasFlushBytes (local.get $flush) (i32.const 16)))
+    (i32.store offset=156 (local.get $state) (local.get $group))
     (i32.store (local.get $state) (local.get $flush))
     (i32.store offset=4 (local.get $state) (local.get $job))
     (i32.store offset=12 (local.get $state) (local.get $samples))
@@ -387,6 +455,8 @@
       (local.set $reference (i32.load offset=4 (local.get $record)))
       (local.set $operation (i32.load offset=84 (local.get $record)))
       (local.set $mask (call $gpuCanvasFlushRecordMask (local.get $list) (local.get $record)))
+      ;; A GLSL stream clips a draw under a mask with the stencil's clip bit.
+      (local.set $clipRule (i32.and (call $gpuCanvasFlushGlsl (local.get $flush)) (i32.ne (local.get $mask) (i32.const 0))))
       (block $next
         ;; A path fills the stencil, covers it, and resets it under a mask.
         (if (i32.eq (local.get $kind) (i32.const 6)) (then
@@ -397,6 +467,11 @@
           (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (i32.const 17) (i32.const 4) (i32.const 0) (local.get $rule) (local.get $format))
           (call $gpuCanvasPassDestination (local.get $state) (i32.const 0))
           (call $gpuCanvasFlushDraw (local.get $flush) (local.get $pass) (i32.load offset=64 (local.get $record)) (i32.const 1) (local.get $reference) (i32.const 0))
+          ;; A GLSL stream's cover passes where the path stencil is set: the
+          ;; path stencil outside the clip bit clears first.
+          (if (local.get $clipRule) (then
+            (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (i32.const 26) (i32.const 4) (i32.const 0) (i32.const 0) (local.get $format))
+            (call $gpuCanvasFlushDraw (local.get $flush) (local.get $pass) (i32.const 3) (i32.const 1) (i32.const 0) (i32.const 0))))
           (local.set $painted (i32.ne (i32.load offset=80 (local.get $record)) (i32.const 0)))
           (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (select (i32.const 19) (i32.const 18) (local.get $painted))
             (i32.const 4) (local.get $operation) (local.get $rule) (local.get $format))
@@ -422,7 +497,7 @@
           (if (i32.eqz (local.get $image)) (then (local.set $image (i32.load offset=88 (local.get $raster)))))
           (call $gpuCanvasFlushBind (local.get $flush) (local.get $pass) (i32.const 1) (local.get $image))
           (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (select (i32.const 3) (i32.const 4) (i32.eq (local.get $kind) (i32.const 8)))
-            (local.get $samples) (local.get $operation) (i32.const 0) (local.get $format))
+            (local.get $samples) (local.get $operation) (local.get $clipRule) (local.get $format))
           (call $gpuCanvasPassDestination (local.get $state) (local.get $operation))
           (local.set $vertices (i32.load offset=68 (local.get $record)))
           (if (i32.eq (local.get $kind) (i32.const 8)) (then (local.set $vertices (i32.shl (local.get $vertices) (i32.const 1)))))
@@ -438,7 +513,7 @@
           (drop (call $gpuCanvasPassPattern (local.get $state) (local.get $record) (local.get $pattern)))
           (call $gpuCanvasFlushBind (local.get $flush) (local.get $pass) (i32.const 1)
             (call $gpuCanvasPassGlyphGroup (local.get $state) (local.get $pattern) (i32.load offset=12 (local.get $draw))))
-          (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (i32.const 5) (local.get $samples) (local.get $operation) (i32.const 0) (local.get $format))
+          (call $gpuCanvasFlushPipeline (local.get $flush) (local.get $pass) (i32.const 5) (local.get $samples) (local.get $operation) (local.get $clipRule) (local.get $format))
           (call $gpuCanvasPassDestination (local.get $state) (local.get $operation))
           (call $gpuVertex (i32.load (local.get $flush)) (local.get $pass) (i32.const 0) (i32.load offset=124 (local.get $list)) (i32.const 0) (i32.const 0))
           (call $gpuCanvasFlushDraw (local.get $flush) (local.get $pass) (i32.const 6) (i32.load offset=8 (local.get $draw))
@@ -500,13 +575,13 @@
         (local.set $vertices (i32.const 6))
         (if (i32.eq (local.get $kind) (i32.const 3)) (then
           (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 6) (local.get $samples)
-            (i32.load offset=20 (local.get $job)) (i32.const 0) (local.get $format)))
+            (i32.load offset=20 (local.get $job)) (local.get $clipRule) (local.get $format)))
           (local.set $vertices (i32.const 69))))
         (if (i32.eq (local.get $kind) (i32.const 16)) (then
-          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 7) (local.get $samples) (i32.const 0) (i32.const 0) (local.get $format)))
+          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 7) (local.get $samples) (i32.const 0) (local.get $clipRule) (local.get $format)))
           (local.set $vertices (i32.const 69))))
         (if (i32.eq (local.get $kind) (i32.const 5)) (then
-          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 10) (local.get $samples) (local.get $operation) (i32.const 0) (local.get $format)))
+          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 10) (local.get $samples) (local.get $operation) (local.get $clipRule) (local.get $format)))
           (i32.store offset=64 (local.get $state) (call $gpuCanvasPassImage (local.get $state) (local.get $reference)
             (i32.eq (local.get $sampling) (i32.const 1)) (i32.const 0)))
           (local.set $vertices (i32.const 29))))
@@ -529,12 +604,12 @@
             (local.set $pipeline (select (i32.const 14) (i32.const 13) (i32.load offset=24 (local.get $layer))))))
           (if (i32.eq (i32.load offset=12 (local.get $layer)) (i32.const 2)) (then (local.set $pipeline (i32.const 15))))
           (if (i32.eq (i32.load offset=12 (local.get $layer)) (i32.const 3)) (then (local.set $pipeline (i32.const 16))))
-          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (local.get $pipeline) (local.get $samples) (local.get $operation) (i32.const 0) (local.get $format)))
+          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (local.get $pipeline) (local.get $samples) (local.get $operation) (local.get $clipRule) (local.get $format)))
           (local.set $texture (i32.load offset=16 (local.get $layer)))
           (if (i32.eqz (local.get $texture)) (then (local.set $texture (i32.load offset=8 (local.get $layer)))))
           (i32.store offset=64 (local.get $state) (call $gpuCanvasFlushImageGroup (local.get $flush) (local.get $texture) (i32.load offset=64 (local.get $raster))))))
         (if (i32.eq (local.get $kind) (i32.const 15)) (then
-          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 12) (local.get $samples) (local.get $operation) (i32.const 0) (local.get $format)))
+          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 12) (local.get $samples) (local.get $operation) (local.get $clipRule) (local.get $format)))
           (if (i32.eqz (local.get $table))
             (then (local.set $texture (call $gpuCanvasBlurTable (i32.load offset=8 (local.get $flush)) (i32.load offset=16 (local.get $flush)) (i32.const 0)
               (i32.trunc_sat_f32_s (call $gpuCanvasFlushGeometry (local.get $list) (i32.add (local.get $block) (i32.const 17)))) (f64.const 0) (f64.const 0))))
@@ -547,13 +622,13 @@
           (i32.store offset=64 (local.get $state) (call $gpuCanvasFlushImageGroup (local.get $flush) (local.get $texture)
             (i32.load (i32.add (local.get $raster) (select (i32.const 64) (i32.const 68) (i32.eqz (local.get $table)))))))))
         (if (i32.eq (local.get $kind) (i32.const 1)) (then
-          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 1) (local.get $samples) (local.get $operation) (i32.const 0) (local.get $format)))
+          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 1) (local.get $samples) (local.get $operation) (local.get $clipRule) (local.get $format)))
           (local.set $vertices (i32.const 69))))
         (if (i32.eq (local.get $kind) (i32.const 9)) (then
-          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 2) (local.get $samples) (local.get $operation) (i32.const 0) (local.get $format)))
+          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 2) (local.get $samples) (local.get $operation) (local.get $clipRule) (local.get $format)))
           (local.set $vertices (i32.const 18))))
         (if (i32.eq (local.get $kind) (i32.const 7)) (then
-          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 0) (local.get $samples) (local.get $operation) (i32.const 0) (local.get $format)))))
+          (local.set $pipeline (call $gpuCanvasRasterPipeline (local.get $raster) (i32.const 0) (local.get $samples) (local.get $operation) (local.get $clipRule) (local.get $format)))))
         (i32.store offset=60 (local.get $state) (local.get $pipeline))
         (i32.store offset=72 (local.get $state) (local.get $vertices)))
       (br $commands)))

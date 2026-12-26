@@ -185,7 +185,7 @@ export class GlyphResourceManager {
 
   _backend(backend) {
     if (backend === null) return { kind: -1, device: 0 };
-    const kind = this._native.glyph_backend_kind(...this._text(backend?.kind), backend?.device ? 1 : 0);
+    const kind = this._native.glyph_backend_kind(...this._text(backend?.kind), backend?.device ? 1 : 0, backend?.capabilities ?? 0);
     if (kind < 0) throw this._error(GLYPH_CODE.MESSAGE_BACKEND);
     let device = 0;
     if (backend.device) {
@@ -358,6 +358,13 @@ export class GlyphResourceManager {
       this._atlas(effect.source, effect.font), this._resourceRows(effect.resources, effect.count, false));
     if (!result.texture) throw this._failure(GLYPH_CODE.MESSAGE_COPY_TEXTURE, effect.operation);
     completion.phases.directAtlasCopyMilliseconds += result.copyMilliseconds;
+  }
+
+  // Destroys the atlases of the records that the core retired (the records
+  // of a font whose last registration was released), now rather than at
+  // the next operation.
+  disposeRetired() {
+    this._dispose();
   }
 
   _dispose() {
@@ -661,6 +668,11 @@ export class GlyphResourceManager {
   acquire(requests, options = {}) { return this._submit(requests, options); }
   prewarm(requests, options = {}) { return this._submit(requests, options, true); }
 
+  // The glyph atlases of the fonts that the manager draws.
+  atlases() {
+    return [...this._atlases.values()];
+  }
+
   snapshot() {
     const pointer = this._native.glyph_manager_snapshot(this._handle);
     const view = this._view();
@@ -669,6 +681,10 @@ export class GlyphResourceManager {
       entryCount: view.getUint32(pointer + GLYPH.MANAGER_ENTRY_COUNT, true),
       byteLength: view.getUint32(pointer + GLYPH.MANAGER_BYTE_LENGTH, true),
       fontContentCount: view.getUint32(pointer + GLYPH.MANAGER_FONT_CONTENT_COUNT, true),
+      // The font records (glyph_manager_font_count) and the atlases this
+      // host holds for them.
+      fontRecordCount: this._native.glyph_manager_font_count(this._handle),
+      atlasCount: this._atlases.size,
       pinnedRevisionCount: view.getUint32(pointer + GLYPH.MANAGER_PINNED_REVISION_COUNT, true),
       shutDown: view.getUint32(pointer + GLYPH.MANAGER_STATE, true) === GLYPH.MANAGER_SHUT_DOWN,
       ...Object.fromEntries(counters.map((field, index) =>
