@@ -177,7 +177,7 @@ export function domCoreForWrapper(wrapper) {
 // stack) carries the state of its call under this key: the export, its
 // arguments, the memory size and the allocator's state. A fault that does
 // not repeat can then be diagnosed from its one report; the test runner
-// writes the record into the test result (scripts/test-runner-execution.js).
+// writes the record into the test result (the test runner of Sandom Development Tools).
 export const WASM_EXPORT_FAILURE = Symbol.for("sandom.wasmExportFailure");
 
 function failureArgument(value) {

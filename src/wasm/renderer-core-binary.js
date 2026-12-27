@@ -62,6 +62,10 @@ if (seededCoreBytes !== undefined && seededUrlParserBytes !== undefined) {
   ]);
 }
 
+// The bytes that the realm seeded and this module compiled, or null when
+// it compiled the file of its specifier (src/renderer-core.js).
+export const seededRendererCoreBytes = seededCoreBytes !== undefined && seededUrlParserBytes !== undefined ? seededCoreBytes : null;
+
 export function getRendererCoreModule() {
   return compiledModule;
 }

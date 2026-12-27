@@ -4,7 +4,8 @@ import {
   installComponentGlobals,
 } from "./component-globals.js";
 import { parseHTMLDocument } from "./html.js";
-import { loadHTMLDocument, reportScriptingDisabled } from "./scripts.js";
+import { documentScripts, loadHTMLDocument, reportScriptingDisabled } from "./scripts.js";
+import { installDocumentFetch } from "./document-realm.js";
 import { parseXMLDocument } from "./xml.js";
 import { exceedsInputBound } from "./interaction.js";
 import { SDDocument } from "./node.js";
@@ -562,9 +563,16 @@ export function selectPreprocessor(registry, inputURL, explicitName) {
 
 // A window object for code that binds the page's globals itself (an
 // injected realm). It starts with the realm's Date, so that a document on
-// an injected clock gives it the page's Date (installPageClock).
+// an injected clock gives it the page's Date (installPageClock). Its fetch
+// is the document's: the host answers it. The document's module scripts run
+// with this window's globals, so a page that the caller writes with
+// document.open(), document.write() and document.close() runs its module
+// scripts as a loaded page does.
 export function createInputWindow(document) {
-  return installComponentGlobals({ Date: globalThis.Date }, document);
+  const window = installComponentGlobals({ Date: globalThis.Date }, document);
+  installDocumentFetch(window, document);
+  documentScripts(document).bindModuleExecutor(createModuleExecutor(document, window));
+  return window;
 }
 
 export function createModuleExecutor(document, window, signal) {

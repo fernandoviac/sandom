@@ -89,6 +89,10 @@ import {
   createDocumentStyleSystem,
   setAdoptedStyleSheets,
 } from "./stylesheet.js";
+// The constructor of a constructable stylesheet for a document without a
+// window (createDocument, DOMParser). A document with a window has it as
+// window.CSSStyleSheet.
+export { CSSStyleSheet } from "./stylesheet.js";
 import {
   CustomElementRegistry,
   customElementState,

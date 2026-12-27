@@ -393,7 +393,8 @@ defaults, and cross-document navigation are not implemented.
   `GlyphResourceManager`, `DEFAULT_GLYPH_RESOURCE_LIMITS`,
   `releaseRenderContexts`, `createDocumentSession`, `DocumentSession`,
   `SandomDocument`, `evaluateComponentModule`, `renderComponent`,
-  `renderInput`, `renderInBrowserWorker`,
+  `renderInput`, `renderInBrowserWorker`, `prepareRenderInput`,
+  `renderPreparedInput`, `startPreparedRenderSurface`, `attachPreparedInput`,
   `recommendMotionCapture`, `RenderPlanningError`, `loadFont`,
   `createCanvasPresenter`, `createTexturePresenter`, `bindProjectedInput`,
   `projectOntoRectangle`, `createGpuCompositor`, `encodeImage`,
@@ -428,7 +429,6 @@ defaults, and cross-document navigation are not implemented.
 - `sandom/gpu` — runtime-conditional `navigator.gpu` mounting.
 - `sandom/dom/node` — `DOMParser` and document helpers for `@sandom/adapters`.
 - `sandom/dom-wasm/core` — the shared DOM core for `@sandom/adapters`.
-- `sandom/src/*.js` — direct module access, identical to the CDN layout.
 
 ## Project status
 

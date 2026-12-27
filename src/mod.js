@@ -48,7 +48,8 @@ export {
   createTexturePresenter,
   projectOntoRectangle,
 } from "./dom/projected-surface.js";
-export { bindWorkerInput } from "./dom/worker-input.js";
+export { bindWorkerInput, serveWorkerInput } from "./dom/worker-input.js";
+export { createWebgl2Device, isWebgl2Device } from "./webgl2-device.js";
 // The time of live documents: hold, release and step its kinds.
 export { createTimeControl, TIME_KINDS } from "./dom/time-control.js";
 export { timeWorkOf } from "./dom/time-work.js";
@@ -60,4 +61,12 @@ export {
   validateOutputRequest,
 } from "./output/image.js";
 export { createGifRecorder } from "./output/gif.js";
+// A document prepared from input bytes, for a host that renders it, starts
+// a surface over it or attaches it to a target.
+export {
+  attachPreparedInput,
+  prepareRenderInput,
+  renderPreparedInput,
+  startPreparedRenderSurface,
+} from "./dom/render-animation.js";
 export { quantizeWorkingPixels } from "./output/color-transform.js";

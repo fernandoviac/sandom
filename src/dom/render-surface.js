@@ -1,4 +1,5 @@
 import { elementTransform, publishScene, sceneOfPublication, serializeToScene } from "./serialize.js";
+import { buildAccessibilitySnapshot } from "./accessibility.js";
 import { defineHostSlots } from "./host-slots.js";
 import { Webgl2ContextLostError } from "../webgl2-device.js";
 import { SandomHostError } from "../host/contract.js";
@@ -1939,6 +1940,37 @@ class DOMRenderSurface {
   // is null until the first frame delivers.
   get presentedFrame() {
     return this._presentedFrame;
+  }
+
+  // The handles of this surface in the renderer core, for a call of an
+  // export of a product's part of the core (the entry `sandom/paint`):
+  // `root` is the handle of the root node, `geometry` the handle of the
+  // presented frame's geometry, 0n before the first frame.
+  paintHandles() {
+    return Object.freeze({ root: this._root._coreHandle, geometry: this._presentedFrame?.geometryHandle ?? 0n });
+  }
+
+  // The accessibility snapshot of the presented frame: the semantic nodes
+  // of the surface's root with their roles, names, states and bounds
+  // (design/interaction.md). `identify(node)` names each DOM node of the
+  // snapshot; a part of a node has the node's name and a suffix. The
+  // revisions of the snapshot are those of a document session, and 0 here.
+  accessibilitySnapshot({ identify } = {}) {
+    if (typeof identify !== "function") {
+      throw new TypeError(`surface.accessibilitySnapshot needs identify(node), a function that names a DOM node; received ${typeof identify}`);
+    }
+    if (this._presentedFrame === null) {
+      throw new Error("surface.accessibilitySnapshot reads the presented frame, and the surface has delivered no frame: render a frame first");
+    }
+    return buildAccessibilitySnapshot({
+      root: this._root,
+      presentedFrame: this._presentedFrame,
+      identify,
+      documentRevision: 0,
+      interactionRevision: 0,
+      presentationRevision: 0,
+      accessibilityRevision: 0,
+    }).snapshot;
   }
 
   // Adds one render's work (scene-renderer's performance.preparation and

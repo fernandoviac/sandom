@@ -303,6 +303,28 @@ export async function installBundledSystemFonts() {
   globalThis[BUNDLED_SYSTEM_FONTS_SYMBOL] = await loadBundledSystemFonts();
 }
 
+// Gives the default font registry of this realm a resolver of system font
+// families: `resolver(name)` answers a family as the option
+// `resolveSystemFontFamily` of createSandomRuntime does, or null for a name
+// that it does not know. A host with its own faces (a shell, a test
+// environment) installs one; `null` removes it. Returns the resolver that
+// was there before, or null.
+const SYSTEM_FONT_RESOLVER_SYMBOL = Symbol.for("sandom.resolveSystemFontFamily");
+export function installSystemFontResolver(resolver) {
+  if (resolver !== null && typeof resolver !== "function") {
+    throw new TypeError(`installSystemFontResolver takes a function (name) => family, or null; received ${typeof resolver}`);
+  }
+  const previous = globalThis[SYSTEM_FONT_RESOLVER_SYMBOL] ?? null;
+  if (resolver === null) delete globalThis[SYSTEM_FONT_RESOLVER_SYMBOL];
+  else globalThis[SYSTEM_FONT_RESOLVER_SYMBOL] = resolver;
+  return previous;
+}
+
+// The resolver of system font families of this realm, or null.
+export function systemFontResolver() {
+  return globalThis[SYSTEM_FONT_RESOLVER_SYMBOL] ?? null;
+}
+
 // Enables the fallback families of the font set, without its generic
 // faces, for the default font registry of this realm. Returns once the
 // coverage index is read.

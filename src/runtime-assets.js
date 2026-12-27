@@ -1,6 +1,6 @@
 import { readPackageAsset } from "./package-assets.js";
 
-const RUNTIME_OPTION_KEYS = new Set(["assets", "resolveSystemFontFamily", "bundledSystemFonts"]);
+const RUNTIME_OPTION_KEYS = new Set(["assets", "resolveSystemFontFamily", "bundledSystemFonts", "graphicsDevice"]);
 const ASSET_KEYS = new Set(["harfbuzz", "msdfgen", "codecs"]);
 const CODEC_KEYS = new Set(["png", "jpeg", "webp", "jpegXl"]);
 
@@ -72,6 +72,12 @@ export async function prepareSandomRuntimeOptions(options = {}) {
       `bundledSystemFonts must be the result of loadBundledSystemFonts(); it is ${options.bundledSystemFonts}`,
     );
   }
+  // The device that the runtime renders on: a GPUDevice, or a WebGL 2
+  // device (src/webgl2-device.js). Without it the runtime takes a device
+  // from the realm's GPU at its first frame, or from useGraphicsDevice().
+  if (options.graphicsDevice !== undefined && (options.graphicsDevice === null || typeof options.graphicsDevice !== "object")) {
+    throw new TypeError(`graphicsDevice must be a GPUDevice or a WebGL 2 device; it is ${options.graphicsDevice}`);
+  }
   const explicitAssets = options.assets !== undefined;
   let harfbuzzSource = null;
   let msdfgenSource = null;
@@ -120,6 +126,7 @@ export async function prepareSandomRuntimeOptions(options = {}) {
     explicitAssets,
     resolveSystemFontFamily: options.resolveSystemFontFamily ?? null,
     bundledSystemFonts: options.bundledSystemFonts ?? null,
+    graphicsDevice: options.graphicsDevice ?? null,
     harfbuzzSource,
     msdfgenSource,
     codecSources: Object.freeze(codecSources),

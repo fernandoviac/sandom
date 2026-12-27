@@ -6345,6 +6345,7 @@ export async function __createSandomRuntimeFromPrepared(prepared) {
     explicitAssets,
     resolveSystemFontFamily,
     bundledSystemFonts,
+    graphicsDevice,
     harfbuzzSource,
     msdfgenSource,
     codecSources,
@@ -6381,6 +6382,7 @@ export async function __createSandomRuntimeFromPrepared(prepared) {
     msdfgenBytes,
     resolveSystemFontFamily,
     bundledSystemFonts,
+    graphicsDevice,
     codecRuntime,
   });
   const domModule = await import("./dom/dom.js");
@@ -6405,6 +6407,12 @@ export async function __createSandomRuntimeFromPrepared(prepared) {
       });
     },
     createSandomDOM: createRuntimeDOM,
+    // The runtime's own DOM core (its WebAssembly memory), for a recorder
+    // that reads the runtime's documents; its font registry; and the counts
+    // of the resources that it holds.
+    core: sceneRendererRuntime.core,
+    fontRegistry: sceneRendererRuntime.fontRegistry,
+    resourceCounts: sceneRendererRuntime.resourceCounts,
     loadFont: (...arguments_) =>
       sceneRendererRuntime.fontRegistry.loadFont(...arguments_),
     createSceneRenderer: sceneRendererRuntime.createSceneRenderer,

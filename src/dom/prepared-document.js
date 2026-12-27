@@ -1,6 +1,7 @@
 import { validateSandomHost } from "../host/contract.js";
 import { installComponentGlobals } from "./component-globals.js";
 import { enterDocumentRealm, installDocumentFetch } from "./document-realm.js";
+import { releaseDocument } from "./document-release.js";
 import { SDDocument } from "./node.js";
 
 function normalizeStylesheets(stylesheets, documentURL) {
@@ -136,39 +137,7 @@ function preparedDocument({
     async release() {
       if (released) return;
       released = true;
-      const errors = [];
-      // The document's scripts stop, and its window bindings leave the
-      // realm that holds them.
-      try {
-        document._scriptProcessing?.release();
-      } catch (error) {
-        errors.push(...(error instanceof AggregateError ? error.errors : [error]));
-      }
-      try {
-        document._styleSystem.releaseFonts();
-      } catch (error) {
-        errors.push(error);
-      }
-      try {
-        await resources.release();
-      } catch (error) {
-        errors.push(...(error instanceof AggregateError ? error.errors : [error]));
-      }
-      // Each canvas context gives back its resource, so the image index
-      // the canvas holds returns to the table.
-      try {
-        await document._shutdownCanvasContexts();
-      } catch (error) {
-        errors.push(error);
-      }
-      // The document's nodes give back the resources they bind now, rather
-      // than when the garbage collector finalizes the document, so a
-      // long-lived renderer can reclaim their image indices at once.
-      try {
-        document._domCore.releaseDocumentResourceBindings(document._coreHandle);
-      } catch (error) {
-        errors.push(error);
-      }
+      const errors = await releaseDocument(document);
       if (errors.length > 0) {
         throw new AggregateError(
           errors,

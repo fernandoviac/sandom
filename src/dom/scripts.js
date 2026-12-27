@@ -1039,19 +1039,35 @@ class DocumentScripts {
   async load(text, { inputURL, executeModule }) {
     this.inputURL = new URL(inputURL).href;
     this.executeModule = executeModule;
+    this.startLoad();
+    this.parser = beginHTMLDocumentParse(this.document, { scripting: this.scripting });
+    this.readyState = "loading";
+    this.parser.append(text);
+    this.parser.end();
+    this.loading = this.runParser();
+    await this.loading;
+  }
+
+  // The start of a load, from the document's input or from
+  // document.open(): the document's scripts run, its exceptions take the
+  // page's reporting, and the document is not completely loaded until the
+  // end of the load fires the window's load event.
+  startLoad() {
     if (this.scripting) {
       this.document._styleSystem.enableScripting();
       // The document's exceptions take the page's reporting, which then
       // tells the host (_hostReportException).
       this.document._reportException = (error) => this.reportException(error, this.document.URL);
     }
-    this.parser = beginHTMLDocumentParse(this.document, { scripting: this.scripting });
-    this.readyState = "loading";
     this.completelyLoaded = false;
-    this.parser.append(text);
-    this.parser.end();
-    this.loading = this.runParser();
-    await this.loading;
+  }
+
+  // The module executor of the document's window
+  // (input-preprocessors.js, createInputWindow): a module script of markup
+  // that document.write() inserts runs with it, as one of the document's
+  // input does.
+  bindModuleExecutor(executeModule) {
+    this.executeModule = executeModule;
   }
 
   // document.open() (8.4.1, "document open steps").
@@ -1072,6 +1088,7 @@ class DocumentScripts {
       eraseEventListenersAndHandlers(window, document._domCore);
     }
     document.replaceChildren();
+    this.startLoad();
     this.parser = beginHTMLDocumentParse(document, { scripting: this.scripting });
     this.parser.scriptCreated = true;
     this.parser.markInsertionPoint();

@@ -3,6 +3,7 @@
 // session and the component renderer import it from here, so neither
 // imports the facade that re-exports them (test/dom-core/module_graph_test.js).
 import { validateClosedRecord } from "../closed-record.js";
+import { releaseDocument } from "./document-release.js";
 import { SDDocument } from "./node.js";
 import { enterDocumentRealm } from "./document-realm.js";
 import * as layoutGetters from "./layout-getters.js";
@@ -165,10 +166,21 @@ export function createSandomDOM(options = {}) {
   // The text editor of Document.execCommand (src/dom/editing-commands.js).
   document._editingCommands = input;
 
+  let released = false;
   return {
     ...input,
     viewport,
     document,
+    // Releases what the document holds: its scripts and their realm
+    // bindings, its fonts, the sessions and resources of its host, its
+    // canvas contexts, and the resources that its nodes bind. Shut down the
+    // document's surfaces first. A document has no later use.
+    async release() {
+      if (released) return;
+      released = true;
+      const errors = await releaseDocument(document);
+      if (errors.length > 0) throw new AggregateError(errors, `${errors.length} document resource release(s) failed`);
+    },
     createElement(tag) {
       const element = document.createElement(tag);
       element._layoutOptions = layoutOptions;

@@ -35,6 +35,50 @@ map can name another build of the core, such as Glint's player core, even
 outside the Sandom package. The Rust host embeds
 `build/renderer-core.wasm` directly.
 
+## The core of another product
+
+A product composes a renderer core of its own from Sandom's sources and its
+own components with `buildRendererCore` of `core/tools/build-dom-wasm.js`.
+This is the entry `sandom/core-build`. It is an entry of the source
+checkout: the npm package and the library set do not hold the core
+sources, so a product builds its core beside a checkout of Sandom. The
+import map of the product resolves the specifier to that checkout.
+
+```javascript
+import { buildRendererCore } from "sandom/core/tools/build-dom-wasm.js";
+
+await buildRendererCore({ extension: new URL("./core/product-core.manifest.json", import.meta.url), check: false });
+```
+
+The extension manifest names the build and the components of the product,
+which lie beside the manifest:
+
+```json
+{
+  "kind": "sandom/renderer-core-extension-manifest",
+  "version": 1,
+  "module": "product-core",
+  "components": ["product-records.watpart", "product-stream.watpart"]
+}
+```
+
+The components follow the components of Sandom's renderer core in the
+module, and they name Sandom's globals and functions as a component of
+Sandom does. A component name that Sandom also has fails the build. The
+build writes three files into `build/` beside the manifest, and no file of
+Sandom:
+
+| File | Content |
+| --- | --- |
+| `<module>.wasm` | The core: Sandom's renderer core with the product's components. |
+| `<module>.digests.json` | The digests of the sources and of the composed text. |
+| `<module>.constants.js` | `constants`, a frozen object of each constant that a component of the product defines and marks `(; host ;)`. The product's JavaScript reads its constants from it. |
+
+With `check: true` the build writes nothing and fails when one of the three
+files, or a generated file of Sandom, differs from a new build. A process
+uses the core through [`sandom/renderer-core`](../README.md#another-build-of-the-renderer-core),
+and a page through its import map.
+
 ## The boundary
 
 A core file imports and reads only core files, `vendor/` and remote
