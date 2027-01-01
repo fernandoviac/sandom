@@ -46,7 +46,7 @@ export const DEFAULT_VIEWPORT_HEIGHT = 720;
 // geometry store of every laid-out text node (layoutTextGeometrySync,
 // geometry_text_store_of_query; the caller releases it), and
 // it neither takes nor gives the layout a live surface holds: that layout
-// has no text geometry. On a paged surface the text is the page shown's;
+// has no text geometry, but it can keep one that has (computeTextLayout). On a paged surface the text is the page shown's;
 // `withText` may be a function (paging, indexOf) that names the other
 // pages whose text the question reads (pagesOfNodes, pageOfPoint): each is
 // laid out and its text joins at its page's place, and the page shown is
@@ -112,6 +112,11 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
         : surface._peekSyncPageLayout?.(style, viewport, resource, scroll, page.rulesKey);
       if (held) return held;
     }
+    if (surfaceViewport !== undefined) releaseHeldLayout(document);
+    else if (!withText && root === nodeMember(document, "documentElement")) {
+      const held = peekHeldLayout(document, style, resource, scroll, viewport);
+      if (held !== null) return held;
+    }
     // Animated ::before and ::after content takes its text at the
     // surface's time, as the layout samples the tracks there. The
     // transition planning just above serialized the same tree; its
@@ -167,15 +172,18 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
       if (others.length > 0) {
         releaseBoxSnapshot(laidOut.boxes);
         if (textCapture !== 0) core.status("geometry_text_release", textCapture);
-        textCapture = 0;
+        // The text joins in page order, which is its order in the content.
+        let textBefore = 0;
+        let textAfter = 0;
         for (const other of others) {
           const otherLayout = runtimeLayout(scene, { ...layoutOptions, page: { ...page, index: other },
             textOffset: pageAreaOffset(paging.pages, paging.index, other) });
           releaseBoxSnapshot(otherLayout.boxes);
-          textCapture = joinTextCaptures(core, textCapture, otherLayout.textCapture);
+          if (other < paging.index) textBefore = joinTextCaptures(core, textBefore, otherLayout.textCapture);
+          else textAfter = joinTextCaptures(core, textAfter, otherLayout.textCapture);
         }
         laidOut = runtimeLayout(scene, { ...layoutOptions, page });
-        textCapture = joinTextCaptures(core, textCapture, laidOut.textCapture);
+        textCapture = joinTextCaptures(core, joinTextCaptures(core, textBefore, laidOut.textCapture), textAfter);
       }
     }
     const textStore = textCapture === 0 ? 0 : core.status("geometry_text_store_of_query", textCapture);
@@ -216,7 +224,7 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
       continue;
     }
     const layout = { boxes, indexOf: serialized.indexOf, root, viewport,
-      viewportIndex: serialized.viewportIndex, publication: serialized.publication, serialized, ownedBySurface: false,
+      viewportIndex: serialized.viewportIndex, publication: serialized.publication, serialized, ownedBySurface: false, ownedByDocument: false, ownedByLayout: false,
       textStore, paging, pageRulesKey: page?.rulesKey ?? null };
     // A live surface takes the serialization: its next frame reuses it
     // instead of serializing the same tree again (the "scrollTop =
@@ -227,8 +235,69 @@ export function computeLayoutBoxes(node, { viewportW, viewportH } = {}, withText
       : root._renderSurface?._offerSyncPageLayout?.(layout, revisions.document, resource, scroll))) {
       layout.ownedBySurface = true;
     }
+    // Without a surface the document holds the layout.
+    if (surfaceViewport === undefined && !withText && root === nodeMember(document, "documentElement")) {
+      layout.ownedByDocument = true;
+      heldLayouts.set(document, { layout, style: revisions.document, resource, scroll });
+    }
     return layout;
   }
+}
+
+// The layout that the last getter made of each document without a surface:
+// the getters that follow answer from it while the document, its resources,
+// its scroll positions and its viewport are unchanged, as they answer from
+// the layout that a surface holds. A page that measures each of its boxes
+// otherwise lays the whole document out once per box.
+const heldLayouts = new WeakMap();
+
+function peekHeldLayout(document, style, resource, scroll, viewport) {
+  const held = heldLayouts.get(document);
+  if (held === undefined) return null;
+  if (held.style === style && held.resource === resource && held.scroll === scroll &&
+    held.layout.viewport.width === viewport.width && held.layout.viewport.height === viewport.height) return held.layout;
+  releaseHeldLayout(document);
+  return null;
+}
+
+// Releases the layout that `document` holds: a changed document's, one whose
+// document takes a surface, and a released document's (document-release.js).
+export function releaseHeldLayout(document) {
+  const held = heldLayouts.get(document);
+  if (held === undefined) return;
+  heldLayouts.delete(document);
+  held.layout.retainedGeometry?.release();
+  releaseTextLayout(document._domCore, held.layout);
+  releaseLayout(document._domCore, held.layout);
+}
+
+// The layout with text geometry for a getter over glyphs. The layout that
+// the surface or the document holds keeps it for the getters that follow,
+// as long as it answers itself: a page that hit-tests many points or reads
+// the rectangles of many ranges otherwise lays the document out once per
+// call. A question that names other pages takes a layout of its own.
+function computeTextLayout(node, options, withText) {
+  const surface = layoutRootOf(node)._renderSurface ?? null;
+  if (typeof withText === "function" && (surface?.page ?? null) !== null) return computeLayoutBoxes(node, options, withText);
+  const holder = computeLayoutBoxes(node, options);
+  if (!holder.ownedBySurface && !holder.ownedByDocument) {
+    releaseLayout(nodeMember(node, "ownerDocument")._domCore, holder);
+    return computeLayoutBoxes(node, options, true);
+  }
+  if (holder.textLayout === undefined) {
+    holder.textLayout = computeLayoutBoxes(node, options, true);
+    holder.textLayout.ownedByLayout = true;
+  }
+  return holder.textLayout;
+}
+
+// Releases the text layout that the held `layout` keeps, if it has one.
+export function releaseTextLayout(core, layout) {
+  const text = layout.textLayout;
+  if (text === undefined) return;
+  layout.textLayout = undefined;
+  text.retainedGeometry?.release();
+  releaseLayout(core, text);
 }
 
 // One text geometry capture of `first` then `second` (either may be 0, an
@@ -261,7 +330,8 @@ export function pagesOfNodes(paging, indexOf, nodes) {
 // boxes of the page laid out (`paging.index`), and for each node with a
 // fragment on another page, or none on that page, the union of its
 // fragments where their pages lie (pageAreaOffset), broken into one
-// fragment per page when there are two or more. A fragment on the page
+// fragment per page, or per line or column of a page, when there are two or
+// more. A fragment on the page
 // laid out is the engine's box, or the engine's fragments of a box it broke
 // there (columns, lines).
 function stackPageBoxes(boxes, paging) {
@@ -286,7 +356,9 @@ function stackPageBoxes(boxes, paging) {
         continue;
       }
       const offset = pageAreaOffset(pages, shown, fragment.page);
-      borders.push({ x: fragment.rect.x + offset.x, y: fragment.rect.y + offset.y, w: fragment.rect.width, h: fragment.rect.height });
+      for (const rect of fragment.parts ?? [fragment.rect]) {
+        borders.push({ x: rect.x + offset.x, y: rect.y + offset.y, w: rect.width, h: rect.height });
+      }
       contents.push({ x: fragment.content.x + offset.x, y: fragment.content.y + offset.y, w: fragment.content.width, h: fragment.content.height });
     }
     if (borders.length === 0) continue;
@@ -331,6 +403,11 @@ export function layOutForSurface(root) {
   if (!layout.ownedBySurface) releaseLayout(root._domCore, layout);
 }
 
+// Whether a surface, a document or a held layout owns `layout`.
+function held(layout) {
+  return layout.ownedBySurface || layout.ownedByDocument || layout.ownedByLayout;
+}
+
 // `callback` gets the geometry and the layout it is of ({ publication,
 // boxes, ... } of computeLayoutBoxes).
 export function withLiveGeometry(node, options, callback, withText = false) {
@@ -341,10 +418,10 @@ export function withLiveGeometry(node, options, callback, withText = false) {
   let layout = null;
   try {
     const token = core.status("geometry_live_token", request);
-    layout = computeLayoutBoxes(node, options, withText);
-    // A surface-held layout keeps its geometry for the next getter; the
-    // surface releases both together.
-    geometry = layout.ownedBySurface
+    layout = withText ? computeTextLayout(node, options, withText) : computeLayoutBoxes(node, options);
+    // A held layout keeps its geometry for the next getter; its owner
+    // releases both together.
+    geometry = held(layout)
       ? (layout.retainedGeometry ??= buildGeometry(layout))
       : buildGeometry(layout);
     core.status("geometry_live_ack", request, token, geometry.handle);
@@ -353,7 +430,7 @@ export function withLiveGeometry(node, options, callback, withText = false) {
     // A synchronous getter's own publication, box snapshot and geometry are
     // this call's alone: release them here, not at collection (a getter
     // per frame on a text page held megabytes per call until the next GC).
-    if (layout !== null && !layout.ownedBySurface) {
+    if (layout !== null && !held(layout)) {
       geometry?.release();
       releaseLayout(core, layout);
     }

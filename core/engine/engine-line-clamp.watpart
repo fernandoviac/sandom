@@ -1,0 +1,501 @@
+  ;; ==========================================================================
+  ;; Line clamp: a -webkit-box that clamps its lines (-webkit-line-clamp,
+  ;; NODE_LINE_CLAMP).
+  ;;
+  ;; $layoutBlock sets the count of lines that the clamping box keeps, and
+  ;; each inline formatting context of its block flow takes its lines from
+  ;; it in order. The lines of an independent formatting context, a float or
+  ;; an absolute box in it are not counted ($lineClampEnter).
+  ;;
+  ;; The box is cut when content follows the last line it keeps: a further
+  ;; line, or a further in-flow block, an empty one too. A cut box ends at
+  ;; the bottom of that line, and a marker, U+2026, follows the line's
+  ;; content (Blink's LineTruncator). The marker has the style of the
+  ;; line's block container and no decoration. A box that is not cut has its
+  ;; whole height and no marker. text-overflow has no part in it.
+  ;; ==========================================================================
+
+  ;; The lines that remain: -1 is no clamp, 0 a count already reached.
+  (global $lineClampRemaining (mut i32) (i32.const -1))
+  ;; Once the count is reached: the absolute bottom of the last kept line,
+  ;; the node of its inline formatting context, and its one-based index in
+  ;; it.
+  (global $lineClampBottom (mut f32) (f32.const -inf))
+  (global $lineClampNode (mut i32) (i32.const 0))
+  (global $lineClampLine (mut i32) (i32.const 0))
+  ;; Whether content follows that line.
+  (global $lineClampIsCut (mut i32) (i32.const 0))
+
+  (func $lineClampSet (param $remaining i32) (param $bottom f32) (param $node i32) (param $line i32) (param $cut i32)
+    (global.set $lineClampRemaining (local.get $remaining))
+    (global.set $lineClampBottom (local.get $bottom))
+    (global.set $lineClampNode (local.get $node))
+    (global.set $lineClampLine (local.get $line))
+    (global.set $lineClampIsCut (local.get $cut)))
+
+  ;; The clamp state in the layout of box $nodeIndex. A clamping box starts
+  ;; its own count; a box whose lines the enclosing count leaves out has
+  ;; none. $layoutBlock restores the enclosing state after either (result
+  ;; 1).
+  (func $lineClampEnter (param $nodeIndex i32) (result i32)
+    (local $nodePtr i32) (local $lines i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $lines (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_LINE_CLAMP))))
+    (if (i32.eqz (local.get $lines))
+      (then
+        (if (i32.lt_s (global.get $lineClampRemaining) (i32.const 0)) (then (return (i32.const 0))))
+        (if (i32.eqz (i32.or
+              (i32.or (i32.eq (local.get $nodeIndex) (global.get $itemFCNodeIndex))
+                (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FLOAT))) (i32.const 0)))
+              (i32.or (i32.ge_u (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_POSITION))) (global.get $POS_ABSOLUTE))
+                (call $establishesIndependentFormattingContext (local.get $nodePtr)))))
+          (then (return (i32.const 0))))
+        (local.set $lines (i32.const -1))))
+    (call $lineClampSet (local.get $lines) (f32.const -inf) (i32.const 0) (i32.const 0) (i32.const 0))
+    (i32.const 1))
+
+  ;; Content follows the last kept line, when the count is reached: the box
+  ;; is cut there, and the line has the marker (FLOW_CLAMPED_LINE).
+  (func $lineClampFollow
+    (if (global.get $lineClampRemaining) (then (return)))
+    (global.set $lineClampIsCut (i32.const 1))
+    (i32.store (i32.add (call $flowRecordOf (global.get $lineClampNode)) (global.get $FLOW_CLAMPED_LINE))
+      (global.get $lineClampLine)))
+  ;; $lineClampFollow for a block after the line, whose layout is complete.
+  (func $lineClampFollowBlock
+    (local $marked i32)
+    (if (global.get $lineClampRemaining) (then (return)))
+    (local.set $marked (global.get $lineClampIsCut))
+    (call $lineClampFollow)
+    (if (i32.eqz (local.get $marked)) (then (call $lineTruncationHide (global.get $lineClampNode)))))
+
+  ;; The content height of inline formatting context $nodeIndex of $numLines
+  ;; lines from $lineBase, $height tall, at $contentY: when the count ends
+  ;; before its last line, the top of its first line past the count (the
+  ;; bottom of the last kept line), else $height.
+  (func $lineClampContentHeight (param $nodeIndex i32) (param $lineBase i32) (param $numLines i32) (param $height f32)
+    (param $contentY f32) (result f32)
+    (i32.store (i32.add (call $flowRecordOf (local.get $nodeIndex)) (global.get $FLOW_CLAMPED_LINE)) (i32.const 0))
+    (if (i32.le_s (global.get $lineClampRemaining) (i32.const 0)) (then (return (local.get $height))))
+    (if (i32.lt_u (local.get $numLines) (global.get $lineClampRemaining))
+      (then
+        (global.set $lineClampRemaining (i32.sub (global.get $lineClampRemaining) (local.get $numLines)))
+        (return (local.get $height))))
+    (global.set $lineClampNode (local.get $nodeIndex))
+    (global.set $lineClampLine (global.get $lineClampRemaining))
+    (global.set $lineClampRemaining (i32.const 0))
+    (if (i32.gt_u (local.get $numLines) (global.get $lineClampLine))
+      (then
+        (local.set $height (f32.load (i32.add
+          (i32.add (local.get $lineBase) (i32.mul (global.get $lineClampLine) (global.get $TEXT_LINE_ENTRY_SIZE)))
+          (global.get $TEXT_LINE_OFFSET_Y))))
+        (call $lineClampFollow)))
+    (global.set $lineClampBottom (f32.add (local.get $contentY) (local.get $height)))
+    (local.get $height))
+
+  ;; ---- The marker ----
+  ;; Whether the line at $lineRec of the inline formatting context
+  ;; $nodeIndex has the marker.
+  (func $lineClampMarks (param $nodeIndex i32) (param $lineRec i32) (result i32)
+    (local $line i32)
+    (local.set $line (i32.load (i32.add (call $flowRecordOf (local.get $nodeIndex)) (global.get $FLOW_CLAMPED_LINE))))
+    (if (i32.eqz (local.get $line)) (then (return (i32.const 0))))
+    (i32.eq (local.get $lineRec)
+      (call $textLineRec
+        (i32.load (i32.add (call $textRunPtrOf (local.get $nodeIndex)) (global.get $TEXT_RUN_OFFSET_LINE_OFFSET)))
+        (i32.sub (local.get $line) (i32.const 1)))))
+
+  ;; The marker shaped in the style of $nodePtr, as a shape list that the
+  ;; caller frees: the primary face, then the later faces of the font stack
+  ;; when it has no glyph for U+2026 (its UTF-8 bytes at 0x03602750).
+  (func $lineClampMarkerShape (param $nodePtr i32) (result i32)
+    (call $lineMarkerShape (local.get $nodePtr) (i32.const 0x03602750) (i32.const 3)))
+
+  ;; The marker of an overflowing line of inline formatting context
+  ;; $nodePtr: the text-overflow string of its block container, which for
+  ;; an anonymous run is the container's own, else the ellipsis. An empty string is a marker without glyphs.
+  (func $lineOverflowMarkerShape (param $nodePtr i32) (result i32)
+    (local $definition i32) (local $length i32)
+    (local.set $definition (i32.and (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_OVERFLOW_STRING)))
+      (i32.xor (global.get $TEXT_OVERFLOW_OF_CONTAINER) (i32.const -1))))
+    (if (i32.eqz (local.get $definition)) (then (return (call $lineClampMarkerShape (local.get $nodePtr)))))
+    (local.set $length (i32.sub (i32.load offset=4 (local.get $definition)) (i32.const 8)))
+    (if (i32.eqz (local.get $length)) (then (return (call $shapeListNew (i32.const 4)))))
+    (call $lineMarkerShape (local.get $nodePtr) (i32.add (local.get $definition) (i32.const 8)) (local.get $length)))
+
+  ;; The $length UTF-8 bytes at $text shaped in the style of $nodePtr.
+  (func $lineMarkerShape (param $nodePtr i32) (param $text i32) (param $length i32) (result i32)
+    (local $font i32) (local $levelByte i32)
+    (local.set $font (call $nodePrimaryFont (local.get $nodePtr)))
+    (local.set $levelByte (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INLINE_DIRECTION_RTL)))
+      (i32.const 0)))
+    (call $fontApplyVariations (call $fontTableEntry (local.get $font))
+      (f32.div (call $adjustedFontSize (local.get $nodePtr) (local.get $font)) (f32.convert_i32_s (global.get $deviceScale)))
+      (i32.const 0) (call $nodeShapeContext (local.get $nodePtr)))
+    (call $shapeFallback
+      (call $shapeRange (call $shapeListNew (i32.const 4)) (local.get $nodePtr)
+        (local.get $text) (local.get $length) (i32.const 0) (local.get $length) (local.get $levelByte) (local.get $font))
+      (local.get $nodePtr) (local.get $text) (local.get $length) (i32.const 0) (local.get $length) (local.get $levelByte)))
+
+  ;; The advance in px of glyph $index of the marker $list.
+  (func $lineClampMarkerAdvance (param $nodePtr i32) (param $list i32) (param $index i32) (result f32)
+    (local $entry i32) (local $font i32)
+    (local.set $entry (call $shapeListEntry (local.get $list) (local.get $index)))
+    (local.set $font (i32.load16_u offset=12 (local.get $entry)))
+    (f32.div
+      (f32.mul (f32.convert_i32_s (i32.load offset=8 (local.get $entry)))
+        (call $usedFontSizeForFace (local.get $nodePtr) (local.get $font)))
+      (f32.convert_i32_u (i32.load (i32.add (call $fontTableEntry (local.get $font)) (global.get $FONT_TABLE_OFFSET_UPEM))))))
+
+  ;; The marker's width, ceiled to a LayoutUnit (ShapeResult::SnappedWidth).
+  (func $lineClampMarkerWidth (param $nodePtr i32) (param $list i32) (result f32)
+    (local $index i32) (local $width f32)
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (i32.load (local.get $list))))
+      (local.set $width (f32.add (local.get $width)
+        (call $lineClampMarkerAdvance (local.get $nodePtr) (local.get $list) (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (call $luToPx (call $pxToLuCeil (local.get $width))))
+
+  ;; ---- Truncation ----
+  ;; The end of a line that has a marker, of the line clamp or of
+  ;; text-overflow: ellipsis (Blink's LineTruncator). From the line's end
+  ;; back, the marker follows the first text or atomic box that fits
+  ;; beside it, or the text that it cuts; a text shows a glyph at least. A
+  ;; text or an atomic box after that place is hidden, except the first of
+  ;; the line: when nothing fits, the marker follows it, and the overflow
+  ;; clip cuts both.
+  ;;
+  ;; $lineTruncate gives the place as the index of a line fragment, -1 for
+  ;; a line without a text and an atomic box. $lineTruncationX is where the
+  ;; marker starts, and $lineTruncationGlyphs the glyphs of that fragment
+  ;; that show in a left-to-right line, whose snapped width is
+  ;; $lineTruncationWidth. The x values are px from the line's start edge
+  ;; at which its fragments' x values start; $lineOffset is that edge's
+  ;; distance from the line box's left edge, which a right-to-left line
+  ;; truncates at. $marker is the marker's width and $avail the line box's.
+  (global $lineTruncationX (mut f32) (f32.const 0))
+  (global $lineTruncationWidth (mut f32) (f32.const 0))
+  (global $lineTruncationGlyphs (mut i32) (i32.const 0))
+  ;; The end of the line's glyphs.
+  (global $lineTruncationEnd (mut i32) (i32.const 0))
+  (func $lineTruncate (param $lineRec i32) (param $mapBase i32) (param $marker f32) (param $avail f32)
+    (param $rightToLeft i32) (param $lineOffset f32) (result i32)
+    (local $base i32) (local $count i32) (local $step i32) (local $index i32) (local $place i32) (local $kind i32)
+    (local $fragment i32) (local $left f32) (local $width f32) (local $glyphs i32)
+    (local.set $base (i32.add (global.get $LINE_FRAGMENT_POOL_BASE)
+      (i32.mul (i32.load (i32.add (local.get $lineRec) (global.get $TEXT_LINE_OFFSET_FIRST_GLYPH)))
+        (global.get $LINE_FRAGMENT_ENTRY_SIZE))))
+    (local.set $count (i32.load (i32.add (local.get $lineRec) (global.get $TEXT_LINE_OFFSET_GLYPH_COUNT))))
+    (call $bidiLineGlyphRange (local.get $base) (local.get $count))
+    (drop) (global.set $lineTruncationEnd) (drop)
+    (local.set $place (i32.const -1))
+    (local.set $index (select (i32.const 0) (i32.sub (local.get $count) (i32.const 1)) (local.get $rightToLeft)))
+    (local.set $step (select (i32.const 1) (i32.const -1) (local.get $rightToLeft)))
+    (block $none (loop $fragments
+      (br_if $none (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $fragment (i32.add (local.get $base) (i32.mul (local.get $index) (global.get $LINE_FRAGMENT_ENTRY_SIZE))))
+      (local.set $kind (call $lineFragmentKind (local.get $fragment)))
+      (if (i32.or (i32.eq (local.get $kind) (global.get $INLINE_ITEM_KIND_TEXT)) (i32.eq (local.get $kind) (global.get $INLINE_ITEM_KIND_ATOMIC)))
+        (then
+          (local.set $place (local.get $index))
+          (local.set $left (f32.add
+            (f32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_X)))
+            (f32.load (i32.add
+              (call $vGlyphEdgePtr (local.get $mapBase) (call $bidiFragmentLeftGlyph (local.get $fragment)))
+              (global.get $INLINE_EDGE_MAP_OFFSET_BEFORE)))))
+          (local.set $width (call $lineFragmentWidth (local.get $mapBase) (local.get $fragment) (local.get $kind)
+            (f32.const inf)))
+          (local.set $glyphs (global.get $lineTruncationGlyphs))
+          (if (local.get $rightToLeft)
+            (then
+              (global.set $lineTruncationX (f32.sub (local.get $left) (local.get $marker)))
+              (if (f32.ge (f32.add (local.get $lineOffset) (local.get $left)) (local.get $marker))
+                (then (return (local.get $place))))
+              ;; The last glyph shows when it starts right of the marker.
+              (if (i32.eq (local.get $kind) (global.get $INLINE_ITEM_KIND_TEXT))
+                (then
+                  (if (i32.lt_u (call $lineFragmentHiddenGlyphs (local.get $mapBase) (local.get $fragment)
+                        (f32.sub (local.get $marker) (f32.add (local.get $lineOffset) (local.get $left))))
+                        (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT))))
+                    (then (return (local.get $place)))))))
+            (else
+              (global.set $lineTruncationWidth (local.get $width))
+              (global.set $lineTruncationX (f32.add (local.get $left) (local.get $width)))
+              (if (f32.le (global.get $lineTruncationX) (f32.sub (local.get $avail) (local.get $marker)))
+                (then (return (local.get $place))))
+              (if (i32.and (i32.eq (local.get $kind) (global.get $INLINE_ITEM_KIND_TEXT)) (f32.lt (local.get $left) (local.get $avail)))
+                (then
+                  (local.set $width (call $lineFragmentWidth (local.get $mapBase) (local.get $fragment) (local.get $kind)
+                    (f32.sub (f32.sub (local.get $avail) (local.get $marker)) (local.get $left))))
+                  (if (i32.or (i32.ne (global.get $lineTruncationGlyphs) (i32.const 0))
+                        (i32.eqz (call $lineFragmentsBefore (local.get $base) (local.get $index))))
+                    (then
+                      ;; The first text of the line keeps its first glyph,
+                      ;; and the marks of its cluster.
+                      (if (i32.eqz (global.get $lineTruncationGlyphs))
+                        (then (local.set $width (call $lineFragmentWidth (local.get $mapBase) (local.get $fragment) (local.get $kind)
+                          (call $vGlyphTextAdvancePx (local.get $mapBase) (call $bidiFragmentGlyphAt (local.get $fragment) (i32.const 0)))))))
+                      (global.set $lineTruncationWidth (local.get $width))
+                      (global.set $lineTruncationX (f32.add (local.get $left) (local.get $width)))
+                      (return (local.get $place))))
+                  (global.set $lineTruncationGlyphs (local.get $glyphs))))))))
+      (local.set $index (i32.add (local.get $index) (local.get $step)))
+      (br $fragments)))
+    (local.get $place))
+
+  ;; The kind of the inline item of line fragment $fragment.
+  (func $lineFragmentKind (param $fragment i32) (result i32)
+    (i32.load8_u (i32.add
+      (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+        (i32.mul (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_ITEM_INDEX)))
+          (global.get $INLINE_ITEM_ENTRY_SIZE)))
+      (global.get $INLINE_ITEM_OFFSET_KIND))))
+
+  ;; Whether a text or an atomic box is among the $count fragments at
+  ;; $base.
+  (func $lineFragmentsBefore (param $base i32) (param $count i32) (result i32)
+    (local $kind i32)
+    (block $none (loop $fragments
+      (br_if $none (i32.eqz (local.get $count)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (local.set $kind (call $lineFragmentKind (i32.add (local.get $base) (i32.mul (local.get $count) (global.get $LINE_FRAGMENT_ENTRY_SIZE)))))
+      (if (i32.or (i32.eq (local.get $kind) (global.get $INLINE_ITEM_KIND_TEXT)) (i32.eq (local.get $kind) (global.get $INLINE_ITEM_KIND_ATOMIC)))
+        (then (return (i32.const 1))))
+      (br $fragments)))
+    (i32.const 0))
+
+  ;; The width of the glyphs of a fragment that end within $fit of its left
+  ;; edge, and their count in $lineTruncationGlyphs: an atomic box's
+  ;; advance; a text's width ceiled to a LayoutUnit (ShapeResult::
+  ;; SnappedWidth), less the collapsible space that ends the line.
+  (func $lineFragmentWidth (param $mapBase i32) (param $fragment i32) (param $kind i32) (param $fit f32) (result f32)
+    (local $count i32) (local $index i32) (local $glyph i32) (local $width f32) (local $advance f32)
+    (local.set $count (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT))))
+    (global.set $lineTruncationGlyphs (local.get $count))
+    (if (i32.ne (local.get $kind) (global.get $INLINE_ITEM_KIND_TEXT))
+      (then (return (call $vGlyphPaintAdvancePx (local.get $mapBase)
+        (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_START)))))))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $glyph (call $bidiFragmentGlyphAt (local.get $fragment) (local.get $index)))
+      (local.set $advance (call $vGlyphTextAdvancePx (local.get $mapBase) (local.get $glyph)))
+      (br_if $done (f32.gt (f32.add (local.get $width) (local.get $advance)) (local.get $fit)))
+      (if (i32.eqz (i32.and (call $vGlyphHanging (local.get $mapBase) (local.get $glyph))
+            (i32.eq (local.get $glyph) (i32.sub (global.get $lineTruncationEnd) (i32.const 1)))))
+        (then (local.set $width (f32.add (local.get $width) (local.get $advance)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (global.set $lineTruncationGlyphs (local.get $index))
+    (call $luToPx (call $pxToLuCeil (local.get $width))))
+
+  ;; The glyphs at the left of a text fragment that a right-to-left
+  ;; truncation hides, which starts $space right of the fragment's left
+  ;; edge: a glyph shows when it starts at or right of the text's width
+  ;; less the space for it (ShapeResult::OffsetToFit).
+  ;; $lineTruncationWidth is their width.
+  (func $lineFragmentHiddenGlyphs (param $mapBase i32) (param $fragment i32) (param $space f32) (result i32)
+    (local $count i32) (local $index i32) (local $total f32) (local $width f32)
+    (local.set $count (i32.load (i32.add (local.get $fragment) (global.get $LINE_FRAGMENT_OFFSET_GLYPH_COUNT))))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $total (f32.add (local.get $total)
+        (call $vGlyphTextAdvancePx (local.get $mapBase) (call $bidiFragmentGlyphAt (local.get $fragment) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (local.set $space (f32.add (local.get $space)
+      (f32.sub (local.get $total) (call $luToPx (call $pxToLuCeil (local.get $total))))))
+    (local.set $index (i32.const 0))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (br_if $done (f32.ge (local.get $width) (local.get $space)))
+      (local.set $width (f32.add (local.get $width)
+        (call $vGlyphTextAdvancePx (local.get $mapBase) (call $bidiFragmentGlyphAt (local.get $fragment) (local.get $index)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (global.set $lineTruncationWidth (local.get $width))
+    (local.get $index))
+
+  ;; $lineFragmentHiddenGlyphs of a fragment none of whose $count glyphs
+  ;; would show, for the first text of the line: its first glyph, the
+  ;; rightmost, and the marks of its cluster show.
+  (func $lineFragmentHiddenExceptFirst (param $mapBase i32) (param $fragment i32) (param $count i32) (result i32)
+    (local $advance f32) (local $shown i32)
+    (block $done (loop $glyphs
+      (br_if $done (i32.eqz (local.get $count)))
+      (local.set $advance (call $vGlyphTextAdvancePx (local.get $mapBase)
+        (call $bidiFragmentGlyphAt (local.get $fragment) (i32.sub (local.get $count) (i32.const 1)))))
+      (br_if $done (i32.and (local.get $shown) (f32.ne (local.get $advance) (f32.const 0))))
+      (if (f32.ne (local.get $advance) (f32.const 0)) (then (local.set $shown (i32.const 1))))
+      (global.set $lineTruncationWidth (f32.sub (global.get $lineTruncationWidth) (local.get $advance)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br $glyphs)))
+    (local.get $count))
+
+  ;; Whether a line of $width px in a line box of $avail px of inline
+  ;; formatting context $nodePtr overflows a box with text-overflow:
+  ;; ellipsis or a string: its own, or the container of an anonymous run.
+  (func $lineOverflowMarks (param $nodePtr i32) (param $width f32) (param $avail f32) (result i32)
+    (i32.and
+      (i32.and
+        (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_BEHAVIOR))) (global.get $TEXT_BEHAVIOR_ELLIPSIS))
+        (i32.or
+          (i32.ne (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))) (global.get $FLAG_CLIPS_OVERFLOW_X))
+            (i32.const 0))
+          (i32.and (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_OVERFLOW_STRING))) (global.get $TEXT_OVERFLOW_OF_CONTAINER))))
+      (f32.gt (local.get $width) (local.get $avail))))
+
+  ;; Whether a layout hid an atomic box: until then none of their records
+  ;; needs a look.
+  (global $lineTruncationHides (mut i32) (i32.const 0))
+  (func $lineTruncationHidden (param $nodePtr i32) (result i32)
+    (if (i32.eqz (global.get $lineTruncationHides)) (then (return (i32.const 0))))
+    (i32.load (i32.add
+      (call $flowRecordOf (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE)))
+      (global.get $FLOW_TRUNCATED))))
+
+  ;; Hides the atomic boxes past the end of each truncated line of inline
+  ;; formatting context $nodeIndex, whose lines are laid out
+  ;; (FLOW_TRUNCATED). Each layout starts the records at 0.
+  (func $lineTruncationHide (param $nodeIndex i32)
+    (local $nodePtr i32) (local $run i32) (local $line i32) (local $end i32) (local $marker i32) (local $width f32) (local $avail f32)
+    (local $mapBase i32) (local $place i32) (local $index i32) (local $count i32) (local $base i32) (local $rightToLeft i32)
+    (local $glyphStart i32) (local $glyphEnd i32) (local $markerWidth f32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (if (i32.eqz (i32.or
+          (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_BEHAVIOR))) (global.get $TEXT_BEHAVIOR_ELLIPSIS))
+          (i32.load (i32.add (call $flowRecordOf (local.get $nodeIndex)) (global.get $FLOW_CLAMPED_LINE)))))
+      (then (return)))
+    (local.set $run (call $textRunPtrOf (local.get $nodeIndex)))
+    (local.set $mapBase (i32.load (i32.add (local.get $run) (global.get $TEXT_RUN_OFFSET_ITEM_GLYPH_MAP_BASE))))
+    (local.set $line (call $textLineRec (i32.load (i32.add (local.get $run) (global.get $TEXT_RUN_OFFSET_LINE_OFFSET))) (i32.const 0)))
+    (local.set $end (i32.add (local.get $line)
+      (i32.mul (i32.load (i32.add (local.get $run) (global.get $TEXT_RUN_OFFSET_LINE_COUNT))) (global.get $TEXT_LINE_ENTRY_SIZE))))
+    (block $done (loop $lines
+      (br_if $done (i32.ge_u (local.get $line) (local.get $end)))
+      (local.set $width (f32.load (i32.add (local.get $line) (global.get $TEXT_LINE_OFFSET_WIDTH))))
+      (local.set $avail (f32.load (i32.add (local.get $line) (global.get $TEXT_LINE_OFFSET_AVAIL))))
+      (if (i32.or (call $lineOverflowMarks (local.get $nodePtr) (local.get $width) (local.get $avail))
+            (call $lineClampMarks (local.get $nodeIndex) (local.get $line)))
+        (then
+          (local.set $marker (if (result i32) (call $lineClampMarks (local.get $nodeIndex) (local.get $line))
+            (then (call $lineClampMarkerShape (local.get $nodePtr))) (else (call $lineOverflowMarkerShape (local.get $nodePtr)))))
+          (local.set $markerWidth (call $lineClampMarkerWidth (local.get $nodePtr) (local.get $marker)))
+          (call $hb_free (local.get $marker))
+          (local.set $count (i32.load (i32.add (local.get $line) (global.get $TEXT_LINE_OFFSET_GLYPH_COUNT))))
+          (local.set $base (i32.add (global.get $LINE_FRAGMENT_POOL_BASE)
+            (i32.mul (i32.load (i32.add (local.get $line) (global.get $TEXT_LINE_OFFSET_FIRST_GLYPH))) (global.get $LINE_FRAGMENT_ENTRY_SIZE))))
+          (call $bidiLineGlyphRange (local.get $base) (local.get $count))
+          (drop) (local.set $glyphEnd) (local.set $glyphStart)
+          (local.set $rightToLeft (call $bidiLineRightToLeft (local.get $nodePtr) (local.get $mapBase) (local.get $glyphStart) (local.get $glyphEnd)))
+          (local.set $place (call $lineTruncate (local.get $line) (local.get $mapBase) (local.get $markerWidth) (local.get $avail)
+            (local.get $rightToLeft)
+            (call $inlineLineAlignmentOffset (local.get $nodePtr) (local.get $rightToLeft)
+              (call $inlineLineLast (local.get $mapBase) (local.get $glyphEnd)
+                (i32.eq (i32.add (local.get $line) (global.get $TEXT_LINE_ENTRY_SIZE)) (local.get $end)))
+              (local.get $width) (local.get $avail))))
+          (if (i32.ge_s (local.get $place) (i32.const 0))
+            (then
+              (local.set $index (i32.const 0))
+              (block $marked (loop $fragments
+                (br_if $marked (i32.ge_u (local.get $index) (local.get $count)))
+                (if (i32.and
+                      (select (i32.lt_u (local.get $index) (local.get $place)) (i32.gt_u (local.get $index) (local.get $place)) (local.get $rightToLeft))
+                      (i32.eq (call $lineFragmentKind (local.get $base)) (global.get $INLINE_ITEM_KIND_ATOMIC)))
+                  (then
+                    (global.set $lineTruncationHides (i32.const 1))
+                    (i32.store (i32.add (call $flowRecordOf (i32.load (i32.add
+                        (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+                          (i32.mul (i32.load (i32.add (local.get $base) (global.get $LINE_FRAGMENT_OFFSET_ITEM_INDEX))) (global.get $INLINE_ITEM_ENTRY_SIZE)))
+                        (global.get $INLINE_ITEM_OFFSET_NODE_INDEX))))
+                      (global.get $FLOW_TRUNCATED)) (i32.const 1))))
+                (local.set $base (i32.add (local.get $base) (global.get $LINE_FRAGMENT_ENTRY_SIZE)))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                (br $fragments)))))))
+      (local.set $line (i32.add (local.get $line) (global.get $TEXT_LINE_ENTRY_SIZE)))
+      (br $lines))))
+
+  ;; Paints the marker $list of inline formatting context $nodeIndex from
+  ;; $x, its baseline at $baseline.
+  (func $lineClampMarkerEmit (param $nodeIndex i32) (param $list i32) (param $x f32) (param $baseline f32)
+    (local $nodePtr i32) (local $fontPtr i32) (local $upem i32) (local $lineHeight f32) (local $ascent f32)
+    (local $fontSize f32) (local $index i32) (local $count i32) (local $start i32) (local $glyph i32) (local $entry i32)
+    (local $pen f32) (local $advance f32) (local $stacked i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
+    (local.set $count (i32.load (local.get $list)))
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (call $retainedNoteReader (local.get $nodePtr) (global.get $RETAINED_FIELD_TEXT))
+    (call $textLineMetrics (local.get $nodePtr))
+    (local.set $ascent) (local.set $lineHeight) (local.set $upem) (local.set $fontPtr)
+    (local.set $fontSize (call $usedFontSize (local.get $nodePtr)))
+    (local.set $stacked (call $nodeHasGlyphFaces (local.get $nodePtr)))
+    (local.set $start (global.get $glyphCursor))
+    (local.set $glyph (local.get $start))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $index) (local.get $count)))
+      (local.set $entry (call $shapeListEntry (local.get $list) (local.get $index)))
+      (local.set $advance (call $lineClampMarkerAdvance (local.get $nodePtr) (local.get $list) (local.get $index)))
+      (call $glyphEnsure (local.get $glyph))
+      (i32.store16 (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_ID)) (i32.load (local.get $entry)))
+      (f32.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_OFFSET))
+        (call $glyphBufferUnitsFromPx (local.get $pen) (local.get $fontSize) (local.get $upem)))
+      (f32.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_ADVANCE))
+        (call $glyphBufferUnitsFromPx (local.get $advance) (local.get $fontSize) (local.get $upem)))
+      ;; Clusters [0, 0) name no source bytes.
+      (i32.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_START)) (i32.const 0))
+      (i32.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_END)) (i32.const 0))
+      (i64.store (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_INK_X)) (i64.const 0))
+      (if (local.get $stacked)
+        (then (call $glyphFontNote (local.get $index) (i32.load16_u offset=12 (local.get $entry)))))
+      (local.set $pen (f32.add (local.get $pen) (local.get $advance)))
+      (local.set $glyph (i32.add (local.get $glyph) (global.get $GLYPH_ENTRY_SIZE)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $glyphs)))
+    (call $emitSetNode (local.get $nodeIndex))
+    (call $emitGlyphRunCommand (local.get $nodePtr) (local.get $start) (local.get $count)
+      (local.get $x) (local.get $baseline)))
+
+  ;; One CMD_TEXT of the $count glyphs that the caller wrote at $start, the
+  ;; end of the glyph buffer, in the primary face, size and color of
+  ;; $nodePtr, its baseline origin at ($x, $baseline) px. When the node has
+  ;; a font stack, the caller noted each glyph's face ($glyphFontNote).
+  (func $emitGlyphRunCommand (param $nodePtr i32) (param $start i32) (param $count i32) (param $x f32) (param $baseline f32)
+    (local $fontPtr i32) (local $upem i32) (local $lineHeight f32) (local $ascent f32) (local $font i32) (local $command i32)
+    (call $textLineMetrics (local.get $nodePtr))
+    (local.set $ascent) (local.set $lineHeight) (local.set $upem) (local.set $fontPtr)
+    (local.set $font (call $nodePrimaryFont (local.get $nodePtr)))
+    (local.set $command (call $commandReserve (global.get $CMD_TEXT_SIZE_XFORM)))
+    (i32.store8 (local.get $command) (global.get $CMD_TEXT))
+    (i32.store8 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_FLAGS))
+      (select (global.get $CMD_TEXT_FLAG_TRANSFORM) (i32.const 0) (global.get $curXformActive)))
+    (i32.store16 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_GCOUNT)) (local.get $count))
+    (i32.store (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_GOFF))
+      (i32.sub (local.get $start) (global.get $GLYPH_BUFFER_BASE)))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_X)) (call $usx (local.get $x)))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_Y))
+      (call $usy (f32.sub (local.get $baseline) (local.get $ascent))))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_FSIZE))
+      (call $adjustedFontSize (local.get $nodePtr) (local.get $font)))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_LH)) (local.get $lineHeight))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_ASCENT)) (local.get $ascent))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_DESCENT))
+      (f32.sub (local.get $lineHeight) (local.get $ascent)))
+    (f32.store (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_BL)) (local.get $ascent))
+    (memory.copy (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_COLOR))
+      (call $textFillColor (local.get $nodePtr)) (i32.const 16))
+    (i32.store16 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_UPEM))
+      (i32.div_u (local.get $upem) (global.get $FONT_UNIT_SUBDIVISION)))
+    (i32.store16 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_FONT)) (local.get $font))
+    (call $textCommandSetWeightAndStyle (local.get $command) (local.get $nodePtr))
+    (call $textCommandSetInstance (local.get $command) (local.get $nodePtr) (local.get $font))
+    (if (global.get $curXformActive)
+      (then
+        (f32.store (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_XFORM)) (global.get $curXformA))
+        (f32.store offset=4 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_XFORM)) (global.get $curXformB))
+        (f32.store offset=8 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_XFORM)) (global.get $curXformC))
+        (f32.store offset=12 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_XFORM)) (global.get $curXformD))
+        (f32.store offset=16 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_XFORM)) (call $scrollAdjE (global.get $curXformE)))
+        (f32.store offset=20 (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_XFORM)) (call $scrollAdjF (global.get $curXformF)))))
+    (global.set $glyphCursor (i32.add (local.get $start) (i32.mul (local.get $count) (global.get $GLYPH_ENTRY_SIZE))))
+    (call $emitTextCommandParts (local.get $command) (local.get $nodePtr) (local.get $count)))

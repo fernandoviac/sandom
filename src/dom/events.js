@@ -1588,3 +1588,18 @@ export function eventIntrinsics(event) {
   }
   return intrinsics;
 }
+
+const pageTransitionEventState = new WeakMap();
+
+// A document that a page shows, or that goes (HTML, "PageTransitionEvent").
+export class PageTransitionEvent extends SDEvent {
+  constructor(type, init = {}) {
+    super(type, init);
+    pageTransitionEventState.set(this, Boolean(init.persisted));
+  }
+  get persisted() {
+    return pageTransitionEventState.get(this) ?? false;
+  }
+}
+Object.defineProperty(PageTransitionEvent.prototype, "persisted", { enumerable: true });
+Object.defineProperty(PageTransitionEvent.prototype, Symbol.toStringTag, { configurable: true, value: "PageTransitionEvent" });

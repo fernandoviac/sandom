@@ -27,6 +27,16 @@
   ;; I5: IFC roots do not generically recurse into inline descendants because
   ;; text min/max is one stream scan. Atomic descendants are the exception:
   ;; their ordinary block/replaced intrinsic size must exist before that scan.
+
+  ;; No intrinsic size of the first $nodeCount nodes stands.
+  (func $intrinsicSizesDrop (param $nodeCount i32)
+    (local $index i32)
+    (block $done (loop $nodes
+      (br_if $done (i32.ge_u (local.get $index) (local.get $nodeCount)))
+      (i32.store (i32.add (call $intrinsicPtrOf (local.get $index)) (global.get $INTRINSIC_VALID_GEN)) (i32.const 0))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $nodes))))
+
   ;; Max NODE_CHANGED_GEN across a node's whole subtree (own gen included).
   ;; IFC-root intrinsic caching needs the full inline subtree's max because
   ;; $computeIntrinsic never recurses into inline descendants (their min/max
@@ -89,7 +99,6 @@
 
   (func $computeIntrinsic (param $nodeIndex i32) (result i32)
     (local $nodePtr i32) (local $intrPtr i32)
-    (local $imageEntry i32)
     (local $widthTag i32) (local $boxSizing i32)
     (local $pl f32) (local $pr f32) (local $bl f32) (local $br f32) (local $edgesX f32)
     (local $childCount i32) (local $firstChild i32) (local $ci i32) (local $childPtr i32) (local $childIdx i32)
@@ -100,8 +109,8 @@
     ;; Flex-row intrinsic sizing (nested flex container as an item).
     (local $isFlexRow i32) (local $isWrap i32) (local $colGap f32) (local $inFlowCount i32)
     (local $cEdgesMain f32) (local $cBasisTag i32) (local $cGrow f32) (local $cShrink f32)
-    (local $cBase f32) (local $cHyp f32) (local $cIndefinite i32)
-    (local $itemMinC f32) (local $itemMaxC f32) (local $largestOuterMin f32)
+    (local $cBase f32) (local $cHyp f32) (local $cIndefinite i32) (local $cTransferred f32)
+    (local $itemMinC f32) (local $itemMaxC f32) (local $largestOuterMin f32) (local $childAlign i32)
     ;; Flex-COLUMN-WRAP intrinsic sizing (multiline column container). The
     ;; actual line-breaking lives in $columnWrapMaxContent (shared with
     ;; $layoutFlex's layout-time re-measurement) — this function only needs
@@ -360,13 +369,33 @@
           (if (i32.and (i32.lt_u (call $flowPosition (local.get $childPtr)) (global.get $POS_ABSOLUTE))
                 (i32.ne (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_NONE)))
             (then
-              (local.set $childMin (call $luToPx (i32.load (i32.add
-                (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MIN)))))
-              (local.set $childMax (call $luToPx (i32.load (i32.add
-                (call $intrinsicPtrOf (local.get $childIdx)) (global.get $INTRINSIC_MAX)))))
-              (call $intrinsicRatioContribution (local.get $childPtr) (local.get $ownHeightDef) (local.get $ownHeight)
-                (local.get $childMin) (local.get $childMax))
+              ;; A child's contribution honors its own min-width and max-width.
+              (call $intrinsicContributions (local.get $childIdx) (local.get $ownHeightDef) (local.get $ownHeight))
               (local.set $childMax) (local.set $childMin)
+              ;; An item that a single-line row of definite height stretches
+              ;; has a definite height (css-flexbox-1 §9.8), which gives its
+              ;; width through a ratio.
+              (if (i32.and
+                    (i32.and (i32.and (local.get $isFlexRow) (local.get $ownHeightDef))
+                      (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FLEX_WRAP)))))
+                    (i32.and
+                      (i32.and (i32.ne (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_ASPECT_RATIO_HAS))) (i32.const 0))
+                        (call $contributionWidthIsAutomatic (local.get $childPtr)))
+                      (i32.and (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_HEIGHT_TAG))) (global.get $TAG_AUTO))
+                        (i32.eqz (call $flexAutoMarginsCross (local.get $childPtr) (i32.const 1))))))
+                (then
+                  (local.set $childAlign (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_ALIGN_SELF))))
+                  (if (i32.eq (global.get $ALIGN_STRETCH)
+                        (select (i32.sub (local.get $childAlign) (i32.const 1))
+                          (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ALIGN_ITEMS))) (local.get $childAlign)))
+                    (then
+                      (local.set $childMin (call $stretchedRatioContribution (local.get $childIdx)
+                        (call $stretchedHeight (local.get $childPtr)
+                          (f32.sub (local.get $ownHeight) (f32.add
+                            (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_TOP))
+                            (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_BOTTOM))))
+                          (local.get $ownHeight) (call $intrinsicVerticalEdges (local.get $childPtr)) (f32.const -1))))
+                      (local.set $childMax (local.get $childMin))))))
               ;; Add the child's horizontal (main-axis) margins (auto → 0 here).
               (local.set $childMargins (f32.add
                 (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_LEFT))
@@ -394,27 +423,42 @@
                   ;; flex base (border-box). mainSize=0: percentage flex-basis is
                   ;; indefinite during intrinsic sizing → contributes 0 (same as
                   ;; percent width). isRow=1.
-                  ;; The container's cross size is indefinite here: a percentage
-                  ;; height gives no ratio base ($flexBaseMain).
+                  ;; The container's sizes are indefinite here: a percentage
+                  ;; height gives no ratio base ($flexRatioMain), and a
+                  ;; percentage min-width or max-width gives no limit.
+                  (local.set $cTransferred (call $flexRatioMain (local.get $childIdx) (local.get $childPtr) (i32.const 1)
+                    (i32.const 0) (f32.const 0) (f32.const -1)
+                    (local.get $cEdgesMain) (call $intrinsicVerticalEdges (local.get $childPtr))))
                   (local.set $cBase (call $flexBaseMain (local.get $childIdx) (local.get $childPtr)
-                    (i32.const 1) (local.get $cBasisTag) (f32.const 0) (local.get $cEdgesMain)
+                    (i32.const 1) (local.get $cBasisTag) (i32.const 0) (f32.const 0) (local.get $cEdgesMain)
                     (f32.const -1)   ;; measuredMain: column-only, n/a on this row path
-                    (i32.const 0) (f32.const 0) (call $intrinsicVerticalEdges (local.get $childPtr))))
+                    (local.get $cTransferred)))
                   ;; hypothetical = base clamped to used min/max main.
                   (local.set $cHyp (local.get $cBase))
-                  (local.set $w (call $flexMaxMain (local.get $childPtr) (i32.const 1) (local.get $cEdgesMain)))
+                  (local.set $w (call $flexMaxMain (local.get $childIdx) (local.get $childPtr) (i32.const 1)
+                    (local.get $cEdgesMain) (f32.const -1) (local.get $cTransferred)
+                    (i32.const 0) (f32.const 0) (f32.const inf)))
                   (if (i32.and (f32.ge (local.get $w) (f32.const 0)) (f32.gt (local.get $cHyp) (local.get $w)))
                     (then (local.set $cHyp (local.get $w))))
-                  (local.set $w (call $flexMinMain (local.get $childIdx) (local.get $childPtr)
-                    (i32.const 1) (local.get $cEdgesMain) (local.get $cBase)
-                    (f32.const -1) (i32.const 0) (f32.const 0) (call $intrinsicVerticalEdges (local.get $childPtr))))
+                  (local.set $w (call $flexMinMain (local.get $childIdx) (local.get $childPtr) (i32.const 1)
+                    (local.get $cEdgesMain) (f32.const -1) (local.get $cTransferred)
+                    (i32.const 0) (f32.const 0) (f32.const inf)))
                   (if (f32.lt (local.get $cHyp) (local.get $w)) (then (local.set $cHyp (local.get $w))))
-                  ;; used flex-basis indefinite? basis auto AND width auto → yes;
-                  ;; basis percent → yes (no definite container); else no.
+                  ;; used flex-basis indefinite? basis auto or content AND a width
+                  ;; that is auto or a percentage → yes; basis with a percentage → yes
+                  ;; (no definite container); else no.
                   (local.set $cIndefinite (i32.or
-                    (i32.eq (local.get $cBasisTag) (global.get $TAG_PERCENT))
-                    (i32.and (i32.eq (local.get $cBasisTag) (global.get $TAG_AUTO))
-                             (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_TAG))) (global.get $TAG_AUTO)))))
+                    (i32.and
+                      (i32.or (i32.eq (local.get $cBasisTag) (global.get $TAG_PERCENT)) (i32.eq (local.get $cBasisTag) (global.get $TAG_CALC_PAIR)))
+                      (i32.eqz (call $lengthPairIsDefinite (local.get $cBasisTag)
+                        (f32.load (i32.add (local.get $childPtr) (global.get $NODE_FLEX_BASIS_PERCENT))) (i32.const 0))))
+                    (i32.and (i32.or (i32.eq (local.get $cBasisTag) (global.get $TAG_AUTO)) (i32.eq (local.get $cBasisTag) (global.get $TAG_CONTENT)))
+                      (i32.or
+                        (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_TAG))) (global.get $TAG_AUTO))
+                        (i32.eqz (i32.or
+                          (call $sizeTagIsContentKeyword (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_TAG))))
+                          (call $lengthPairIsDefinite (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_TAG)))
+                            (f32.load (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_PERCENT))) (i32.const 0))))))))
                   ;; min contribution.
                   (if (i32.and
                         (i32.or (i32.and (f32.gt (local.get $childMin) (local.get $cBase)) (f32.eq (local.get $cGrow) (f32.const 0)))
@@ -438,13 +482,7 @@
                   (local.set $inFlowCount (i32.add (local.get $inFlowCount) (i32.const 1))))
                 (else
                   ;; Block flow (and column flex): children stack in the inline
-                  ;; axis → take the MAX child contribution for both. A
-                  ;; child's contribution honors its own fixed min/max-width.
-                  (local.set $childMin (call $intrinsicContributionPx (local.get $childIdx) (global.get $INTRINSIC_MIN)))
-                  (local.set $childMax (call $intrinsicContributionPx (local.get $childIdx) (global.get $INTRINSIC_MAX)))
-                  (call $intrinsicRatioContribution (local.get $childPtr) (local.get $ownHeightDef) (local.get $ownHeight)
-                    (local.get $childMin) (local.get $childMax))
-                  (local.set $childMax) (local.set $childMin)
+                  ;; axis → take the MAX child contribution for both.
                   ;;
                   ;; F1 floats (port of Blink BlockLayoutAlgorithm::
                   ;; ComputeMinMaxSizes' float handling): consecutive floats
@@ -1145,10 +1183,10 @@
             (local.set $iAdv (f32.add
               (call $intrinsicMargin (local.get $iItemNodePtr) (global.get $NODE_MARGIN_LEFT))
               (call $intrinsicMargin (local.get $iItemNodePtr) (global.get $NODE_MARGIN_RIGHT))))
-            (local.set $iFloatMin (f32.add (local.get $iAdv)
-              (call $intrinsicContributionPx (local.get $iFloatNode) (global.get $INTRINSIC_MIN))))
-            (local.set $iFloatMax (call $fmax (f32.const 0) (f32.add (local.get $iAdv)
-              (call $intrinsicContributionPx (local.get $iFloatNode) (global.get $INTRINSIC_MAX)))))
+            (call $intrinsicContributions (local.get $iFloatNode) (local.get $ownHeightDef) (local.get $ownHeight))
+            (local.set $childMax) (local.set $childMin)
+            (local.set $iFloatMin (f32.add (local.get $iAdv) (local.get $childMin)))
+            (local.set $iFloatMax (call $fmax (f32.const 0) (f32.add (local.get $iAdv) (local.get $childMax))))
             (local.set $iMinContent (call $fmax (local.get $iMinContent) (local.get $iFloatMin)))
             (local.set $iFloatClear (i32.load8_u (i32.add (local.get $iItemNodePtr) (global.get $NODE_CLEAR))))
             (if (i32.or
@@ -1194,14 +1232,21 @@
                 (f32.add
                   (f32.load (i32.add (local.get $iItemNodePtr) (global.get $NODE_MARGIN_LEFT)))
                   (f32.load (i32.add (local.get $iItemNodePtr) (global.get $NODE_MARGIN_RIGHT))))))
-              (local.set $iWordAdvance (f32.add (local.get $iWordAdvance)
-                (f32.add (local.get $iAdv) (call $intrinsicContributionPx
-                  (i32.load (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))
-                  (global.get $INTRINSIC_MIN)))))
-              (local.set $iRunAdvance (f32.add (local.get $iRunAdvance)
-                (f32.add (local.get $iAdv) (call $intrinsicContributionPx
-                  (i32.load (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))
-                  (global.get $INTRINSIC_MAX)))))
+              (call $intrinsicContributions (i32.load (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))
+                (local.get $ownHeightDef) (local.get $ownHeight))
+              (local.set $childMax) (local.set $childMin)
+              ;; The line before a block-level box ends, with its floats.
+              (if (call $vGlyphBlockLevel (local.get $iMapBase) (local.get $ii))
+                (then
+                  (local.set $iMaxLine (call $fmax (local.get $iMaxLine)
+                    (f32.add (f32.sub (local.get $iRunAdvance) (local.get $iTrailing))
+                      (call $fmax (local.get $iFloatGroup) (local.get $iFloatSum)))))
+                  (local.set $iFloatSum (f32.const 0))
+                  (local.set $iFloatGroup (f32.const 0))
+                  (local.set $iFloatType (i32.const 0))
+                  (local.set $iRunAdvance (f32.const 0))))
+              (local.set $iWordAdvance (f32.add (local.get $iWordAdvance) (f32.add (local.get $iAdv) (local.get $childMin))))
+              (local.set $iRunAdvance (f32.add (local.get $iRunAdvance) (f32.add (local.get $iAdv) (local.get $childMax))))
               (local.set $iTrailing (f32.const 0)))
             (else
               ;; A text glyph measures between the ceil'd LayoutUnit
@@ -1248,20 +1293,23 @@
               (local.set $iMinContent (call $fmax (local.get $iMinContent)
                 (if (result f32) (call $vGlyphHanging (local.get $iMapBase) (local.get $ii))
                   (then (f32.sub (local.get $iWordAdvance) (local.get $iAdv)))
-                  (else (local.get $iWordAdvance)))))
+                  (else (f32.add (local.get $iWordAdvance) (call $vGlyphSoftHyphenWordPx (local.get $iMapBase) (local.get $ii)))))))
               (local.set $iWordAdvance (f32.const 0))))
           ;; A FORCED break (preserve-mode "\n", <br>) ends the line even
           ;; for max-content: the stream's max-content is the widest
           ;; LINE, not the total advance (the scan's own top comment —
           ;; "forced breaks only" — now that <br> is a real inline
-          ;; forced break, this branch is load-bearing).
-          (if (i32.and
-                (i32.ne
-                  (i32.load8_u (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_KIND)))
-                  (global.get $INLINE_ITEM_KIND_ATOMIC))
-                (i32.ne (i32.and
-                  (call $vGlyphFlags (local.get $iMapBase) (local.get $ii))
-                  (global.get $SHAPED_GLYPH_FLAG_FORCED_BREAK)) (i32.const 0)))
+          ;; forced break, this branch is load-bearing). A line ends after
+          ;; a block-level box too ($inlineBlockLevelNode).
+          (if (i32.or
+                (call $vGlyphBlockLevel (local.get $iMapBase) (local.get $ii))
+                (i32.and
+                  (i32.ne
+                    (i32.load8_u (i32.add (local.get $iItemPtr) (global.get $INLINE_ITEM_OFFSET_KIND)))
+                    (global.get $INLINE_ITEM_KIND_ATOMIC))
+                  (i32.ne (i32.and
+                    (call $vGlyphFlags (local.get $iMapBase) (local.get $ii))
+                    (global.get $SHAPED_GLYPH_FLAG_FORCED_BREAK)) (i32.const 0))))
             (then
               (local.set $iMaxLine (call $fmax (local.get $iMaxLine)
                 (f32.add (f32.sub (local.get $iRunAdvance) (local.get $iTrailing))
@@ -1313,53 +1361,9 @@
             (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_IMAGE_INDEX)))
             (i32.const 0xFFFF))))
       (then
-        ;; IMAGE_TABLE stores the raw decoded PNG pixel size (1x), registered
-        ;; ONCE per source image and never re-registered per deviceScale —
-        ;; scale it to physical px here like every other length reaching this
-        ;; point (scaleNode in render-scene.js already prescaled box geometry
-        ;; before layout; without this multiply, auto-sized/objectFit:none
-        ;; images render at half size on deviceScale=2 — found via gallery
-        ;; visual inspection, fixed 2026-07-08).
-        (local.set $contentMin (f32.mul (f32.convert_i32_u (i32.load (i32.add
-          (i32.add (global.get $IMAGE_TABLE_BASE)
-            (i32.mul (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_IMAGE_INDEX))) (global.get $IMAGE_TABLE_ENTRY_SIZE)))
-          (global.get $IMAGE_TABLE_OFFSET_WIDTH)))) (f32.convert_i32_s (global.get $deviceScale))))
-        (local.set $contentMax (local.get $contentMin))
-        ;; A definite height, within length min-height and max-height, gives
-        ;; an auto width through the natural ratio (CSS Sizing 4 §5.1): the
-        ;; max-content size is the automatic size (CSS Sizing 3 §5.1), so
-        ;; both contributions take it. A percentage or content keyword bound
-        ;; keeps the natural width.
-        (if (i32.and
-              (i32.and
-                (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG))) (global.get $TAG_AUTO))
-                (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))) (global.get $TAG_LENGTH)))
-              (i32.and
-                (i32.le_u (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG))) (global.get $TAG_LENGTH))
-                (i32.le_u (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG))) (global.get $TAG_LENGTH))))
-          (then
-            (local.set $imageEntry (i32.add (global.get $IMAGE_TABLE_BASE)
-              (i32.mul (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_IMAGE_INDEX))) (global.get $IMAGE_TABLE_ENTRY_SIZE))))
-            (if (i32.and
-                  (i32.ne (i32.load (i32.add (local.get $imageEntry) (global.get $IMAGE_TABLE_OFFSET_WIDTH))) (i32.const 0))
-                  (i32.ne (i32.load (i32.add (local.get $imageEntry) (global.get $IMAGE_TABLE_OFFSET_HEIGHT))) (i32.const 0)))
-              (then
-                (local.set $contentMin (f32.div
-                  (f32.mul
-                    (call $clampSize
-                      (call $fmax (f32.const 0)
-                        (f32.sub (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))
-                          (select (local.get $edgesY) (f32.const 0) (i32.eq (local.get $boxSizing) (i32.const 1)))))
-                      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG)))
-                      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT)))
-                      (f32.const 0)
-                      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG)))
-                      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT)))
-                      (f32.const 0)
-                      (f32.const 0) (local.get $boxSizing) (local.get $edgesY) (f32.const 0))
-                    (f32.convert_i32_u (i32.load (i32.add (local.get $imageEntry) (global.get $IMAGE_TABLE_OFFSET_WIDTH)))))
-                  (f32.convert_i32_u (i32.load (i32.add (local.get $imageEntry) (global.get $IMAGE_TABLE_OFFSET_HEIGHT))))))
-                (local.set $contentMax (local.get $contentMin))))))))
+        (local.set $contentMin (call $replacedContributionWidth (local.get $nodePtr) (i32.const 0) (f32.const 0)
+          (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY)))
+        (local.set $contentMax (local.get $contentMin))))
 
     ;; Nested svg root (design/svg-rendering.md): a replaced element, same
     ;; never-shrinks-below-intrinsic contribution as DISPLAY_IMAGE. Intrinsic
@@ -1396,12 +1400,12 @@
           (else
             (local.set $contentMin (call $textControlIntrinsicWidth (local.get $nodePtr)))
             (local.set $contentMax (local.get $contentMin))))))
-    ;; Replaced content without natural dimensions contributes the width an
-    ;; auto width takes ($defaultObjectWidth); its children never size it.
+    ;; Replaced content without natural dimensions has the contributions of
+    ;; $defaultObjectContribution; its children never size it.
     (if (i32.and (i32.eqz (local.get $sizeContainedInline))
           (i32.ne (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))) (global.get $FLAG_DEFAULT_OBJECT_SIZE)) (i32.const 0)))
       (then
-        (local.set $contentMin (call $defaultObjectWidth (local.get $nodePtr) (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY)))
+        (local.set $contentMin (call $defaultObjectContribution (local.get $nodePtr) (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY)))
         (local.set $contentMax (local.get $contentMin))))
     ;; A select (FLAG_SELECT) is as wide as its widest option label (a
     ;; menulist's label boxes' or a list box's rows' widest line) rounded up
@@ -1580,6 +1584,31 @@
       (br $children)))
     (local.get $minimum) (local.get $maximum))
 
+  ;; The border-box height $height that a container gives an item to stretch
+  ;; it, no smaller than its edges $edges and within its min-height and
+  ;; max-height, whose percentages resolve against $basis. $natural is the
+  ;; item's content height, border-box, for a content keyword limit; -1
+  ;; leaves such a limit out.
+  (func $stretchedHeight (param $nodePtr i32) (param $height f32) (param $basis f32) (param $edges f32) (param $natural f32) (result f32)
+    (local $minTag i32) (local $maxTag i32) (local $known i32)
+    (local.set $known (f32.ge (local.get $natural) (f32.const 0)))
+    (local.set $minTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG))))
+    (local.set $maxTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG))))
+    (if (i32.and (call $sizeTagIsContentKeyword (local.get $minTag)) (i32.eqz (local.get $known)))
+      (then (local.set $minTag (global.get $TAG_AUTO))))
+    (if (i32.and (call $sizeTagIsContentKeyword (local.get $maxTag)) (i32.eqz (local.get $known)))
+      (then (local.set $maxTag (global.get $TAG_AUTO))))
+    (f32.add (local.get $edges) (call $clampSize
+      (call $fmax (f32.const 0) (f32.sub (local.get $height) (local.get $edges)))
+      (local.get $minTag)
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT)))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT)))
+      (local.get $maxTag)
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT)))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT)))
+      (local.get $basis) (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BOX_SIZING))) (local.get $edges)
+      (f32.sub (local.get $natural) (local.get $edges)))))
+
   ;; A margin for intrinsic purposes: auto margins contribute 0 (no available
   ;; space to distribute during measurement); percent margins also contribute 0
   ;; (no basis). Plain px margins contribute their value.
@@ -1593,10 +1622,15 @@
   ;; a percentage bound has no basis in an intrinsic query and does not
   ;; clamp.
   (func $intrinsicContributionPx (param $nodeIndex i32) (param $field i32) (result f32)
-    (local $nodePtr i32) (local $size f32) (local $edges f32) (local $bound f32)
+    (call $intrinsicContributionBound (local.get $nodeIndex) (local.get $field)
+      (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $nodeIndex)) (local.get $field))))))
+
+  ;; The border-box size $size of a box within the bounds of
+  ;; $intrinsicContributionPx.
+  (func $intrinsicContributionBound (param $nodeIndex i32) (param $field i32) (param $size f32) (result f32)
+    (local $nodePtr i32) (local $edges f32) (local $bound f32)
     (local $boxSizing i32)
     (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
-    (local.set $size (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $nodeIndex)) (local.get $field)))))
     (local.set $boxSizing (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BOX_SIZING))))
     (local.set $edges (f32.add
       (f32.add (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_LEFT))
@@ -1698,8 +1732,11 @@
           ;; recurse inside the intrinsic pass; revisit if a column-wrap +
           ;; text fuzz case ever diverges on it).
           (local.set $cBase (call $flexBaseMain (local.get $childIdx) (local.get $childPtr)
-            (i32.const 0) (local.get $cBasisTag) (f32.const 0) (local.get $cEdgesMain)
-            (f32.const -1) (i32.const 0) (f32.const 0) (call $intrinsicHorizontalEdges (local.get $childPtr))))
+            (i32.const 0) (local.get $cBasisTag) (i32.const 0) (f32.const 0) (local.get $cEdgesMain)
+            (f32.const -1)
+            (call $flexRatioMain (local.get $childIdx) (local.get $childPtr) (i32.const 0)
+              (i32.const 0) (f32.const 0) (f32.const -1)
+              (local.get $cEdgesMain) (call $intrinsicHorizontalEdges (local.get $childPtr)))))
           (local.set $cMarginMain (f32.add
             (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_TOP))
             (call $intrinsicMargin (local.get $childPtr) (global.get $NODE_MARGIN_BOTTOM))))
@@ -1906,36 +1943,183 @@
       (f32.add (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_LEFT))
         (call $usedFixedLength (local.get $nodePtr) (global.get $NODE_PAD_RIGHT)))))
 
-  ;; The min- and max-content contributions ($min, $max, border-box) of a
-  ;; child with a preferred aspect ratio, an auto width and a definite
-  ;; preferred height: the inline size its content height gives through
-  ;; the ratio (CSS Sizing 4 §5.1), its height resolved against its
-  ;; parent's content height ($heightDef, $height) as layout resolves it.
-  ;; Replaced content without natural dimensions takes that size alone;
-  ;; another box keeps its min-content size as its automatic minimum (CSS
-  ;; Sizing 4 §5.3). Replaced content with natural dimensions keeps its
-  ;; own contributions ($resolveReplacedSize sizes it), and so do other
-  ;; children.
-  (func $intrinsicRatioContribution (param $childPtr i32) (param $heightDef i32) (param $height f32)
-    (param $min f32) (param $max f32) (result f32 f32)
-    (local $edgesX f32) (local $w f32) (local $defaultObject i32)
-    (local.set $defaultObject (i32.ne (i32.and (i32.load16_u (i32.add (local.get $childPtr) (global.get $NODE_FLAGS)))
-      (global.get $FLAG_DEFAULT_OBJECT_SIZE)) (i32.const 0)))
-    (if (i32.or
-          (i32.or
-            (i32.ne (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_TAG))) (global.get $TAG_AUTO))
-            (i32.eqz (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_ASPECT_RATIO_HAS)))))
-          (i32.and (call $replacedContent (local.get $childPtr)) (i32.eqz (local.get $defaultObject))))
-      (then (return (local.get $min) (local.get $max))))
+  ;; The min-content and max-content contributions of a child, border-box,
+  ;; within its min-width and max-width. $heightDef and $height: its
+  ;; parent's content height, against which its percentage heights resolve
+  ;; as layout resolves them.
+  ;; A child with a preferred aspect ratio and an auto width, or a
+  ;; percentage that has no basis yet, takes them
+  ;; through the ratio (CSS Sizing 4 §5.1): a definite height gives both,
+  ;; and an auto height gives the limits of $ratioLimitedWidth. Replaced
+  ;; content takes the width of the height alone; another box keeps its
+  ;; min-content size as its automatic minimum, unless it scrolls or has
+  ;; a min-width (§5.3).
+  (func $intrinsicContributions (param $child i32) (param $heightDef i32) (param $height f32) (result f32 f32)
+    (local $childPtr i32) (local $min f32) (local $max f32) (local $edgesX f32) (local $edgesY f32) (local $w f32)
+    (local $boxSizing i32) (local $defaultObject i32)
+    (local.set $childPtr (call $nodePtrOf (local.get $child)))
+    (local.set $min (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $child)) (global.get $INTRINSIC_MIN)))))
+    (local.set $max (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $child)) (global.get $INTRINSIC_MAX)))))
+    (block $sized
+      (br_if $sized (i32.eqz (call $contributionWidthIsAutomatic (local.get $childPtr))))
+      (local.set $boxSizing (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_BOX_SIZING))))
+      (local.set $edgesX (call $intrinsicHorizontalEdges (local.get $childPtr)))
+      (local.set $edgesY (call $intrinsicVerticalEdges (local.get $childPtr)))
+      (local.set $defaultObject (i32.ne (i32.and (i32.load16_u (i32.add (local.get $childPtr) (global.get $NODE_FLAGS)))
+        (global.get $FLAG_DEFAULT_OBJECT_SIZE)) (i32.const 0)))
+      ;; Replaced content with natural dimensions: the intrinsic pass knew
+      ;; its lengths; a definite height of the parent gives the percentages.
+      (if (i32.and (call $replacedContent (local.get $childPtr)) (i32.eqz (local.get $defaultObject)))
+        (then
+          (br_if $sized (i32.or (i32.eqz (local.get $heightDef))
+            (i32.ne (i32.and (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_SIZE_CONTAINMENT))) (global.get $SIZE_CONTAINMENT_INLINE)) (i32.const 0))))
+          (local.set $min (f32.add (local.get $edgesX) (call $replacedContributionWidth (local.get $childPtr)
+            (local.get $heightDef) (local.get $height) (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY))))
+          (local.set $max (local.get $min))
+          (br $sized)))
+      (br_if $sized (i32.eqz (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_ASPECT_RATIO_HAS)))))
+      (local.set $w (call $gridRatioInlineSize (local.get $childPtr) (local.get $heightDef) (local.get $height)
+        (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY)))
+      (if (f32.ge (local.get $w) (f32.const 0))
+        (then
+          (local.set $w (f32.add (local.get $w) (local.get $edgesX)))
+          (if (i32.eqz (i32.or
+                (i32.or (local.get $defaultObject)
+                  (i32.ne (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_MIN_W_TAG))) (global.get $TAG_AUTO)))
+                (i32.ne (i32.and (i32.load16_u (i32.add (local.get $childPtr) (global.get $NODE_FLAGS)))
+                  (global.get $FLAG_SCROLLABLE_OVERFLOW_X)) (i32.const 0))))
+            (then (local.set $w (call $fmax (local.get $w) (local.get $min)))))
+          (local.set $min (local.get $w))
+          (local.set $max (local.get $w))))
+      (local.set $min (f32.add (local.get $edgesX) (call $ratioLimitedWidth (local.get $childPtr) (f32.sub (local.get $min) (local.get $edgesX))
+        (local.get $heightDef) (local.get $height) (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY))))
+      (local.set $max (f32.add (local.get $edgesX) (call $ratioLimitedWidth (local.get $childPtr) (f32.sub (local.get $max) (local.get $edgesX))
+        (local.get $heightDef) (local.get $height) (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY)))))
+    (call $intrinsicContributionBound (local.get $child) (global.get $INTRINSIC_MIN) (local.get $min))
+    (call $intrinsicContributionBound (local.get $child) (global.get $INTRINSIC_MAX) (local.get $max)))
+
+  ;; Whether the width of a child gives its contributions no size: auto, or
+  ;; a percentage.
+  (func $contributionWidthIsAutomatic (param $childPtr i32) (result i32)
+    (local $tag i32)
+    (local.set $tag (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_TAG))))
+    (i32.eqz (i32.or (call $sizeTagIsContentKeyword (local.get $tag))
+      (call $lengthPairIsDefinite (local.get $tag)
+        (f32.load (i32.add (local.get $childPtr) (global.get $NODE_WIDTH_PERCENT))) (i32.const 0)))))
+
+  ;; The min-content and max-content contribution, border-box, of a child
+  ;; with an aspect ratio whose border-box height is $height, the one that
+  ;; its container stretches it to ($intrinsicContributions).
+  (func $stretchedRatioContribution (param $child i32) (param $height f32) (result f32)
+    (local $childPtr i32) (local $edgesX f32) (local $edgesY f32) (local $w f32)
+    (local.set $childPtr (call $nodePtrOf (local.get $child)))
     (local.set $edgesX (call $intrinsicHorizontalEdges (local.get $childPtr)))
-    (local.set $w (call $gridRatioInlineSize (local.get $childPtr) (local.get $heightDef) (local.get $height)
-      (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_BOX_SIZING)))
-      (local.get $edgesX) (call $intrinsicVerticalEdges (local.get $childPtr))))
-    (if (f32.lt (local.get $w) (f32.const 0)) (then (return (local.get $min) (local.get $max))))
-    (local.set $w (f32.add (local.get $w) (local.get $edgesX)))
-    (if (local.get $defaultObject) (then (return (local.get $w) (local.get $w))))
-    (local.set $w (call $fmax (local.get $w) (local.get $min)))
-    (local.get $w) (local.get $w))
+    (local.set $edgesY (call $intrinsicVerticalEdges (local.get $childPtr)))
+    (local.set $w (f32.add (local.get $edgesX) (call $aspectRatioContentWidth (local.get $childPtr)
+      (call $fmax (f32.const 0) (f32.sub (local.get $height) (local.get $edgesY)))
+      (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_BOX_SIZING))) (local.get $edgesX) (local.get $edgesY))))
+    (if (i32.eqz (i32.or
+          (i32.or (call $replacedContent (local.get $childPtr))
+            (i32.ne (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_MIN_W_TAG))) (global.get $TAG_AUTO)))
+          (i32.ne (i32.and (i32.load16_u (i32.add (local.get $childPtr) (global.get $NODE_FLAGS)))
+            (global.get $FLAG_SCROLLABLE_OVERFLOW_X)) (i32.const 0))))
+      (then (local.set $w (call $fmax (local.get $w)
+        (call $luToPx (i32.load (i32.add (call $intrinsicPtrOf (local.get $child)) (global.get $INTRINSIC_MIN))))))))
+    (call $intrinsicContributionBound (local.get $child) (global.get $INTRINSIC_MAX) (local.get $w)))
+
+  ;; The content width $width of a box with a preferred aspect ratio and an
+  ;; auto width, within the widths that its min-height and max-height give
+  ;; through the ratio (CSS Sizing 4 §5.1; Blink's
+  ;; ComputeTransferredMinMaxInlineSizes). The box's own min-width and
+  ;; max-width, which win over them, are the caller's. $heightDef and
+  ;; $height are the percentage basis.
+  (func $ratioLimitedWidth (param $nodePtr i32) (param $width f32) (param $heightDef i32) (param $height f32)
+    (param $boxSizing i32) (param $edgesX f32) (param $edgesY f32) (result f32)
+    (local $tag i32) (local $limit f32)
+    (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_HAS)))) (then (return (local.get $width))))
+    (local.set $tag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG))))
+    (if (call $lengthPairIsDefinite (local.get $tag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT))) (local.get $heightDef))
+      (then
+        (local.set $limit (call $resolveLengthPair (local.get $tag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT))) (local.get $height)))
+        (if (i32.eq (local.get $boxSizing) (i32.const 1)) (then (local.set $limit (f32.sub (local.get $limit) (local.get $edgesY)))))
+        (local.set $width (call $fmin (local.get $width) (call $aspectRatioContentWidth (local.get $nodePtr)
+          (call $fmax (local.get $limit) (f32.const 0)) (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY))))))
+    (local.set $tag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG))))
+    (if (call $lengthPairIsDefinite (local.get $tag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT))) (local.get $heightDef))
+      (then
+        (local.set $limit (call $resolveLengthPair (local.get $tag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT)))
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT))) (local.get $height)))
+        (if (i32.eq (local.get $boxSizing) (i32.const 1)) (then (local.set $limit (f32.sub (local.get $limit) (local.get $edgesY)))))
+        (if (f32.gt (local.get $limit) (f32.const 0))
+          (then (local.set $width (call $fmax (local.get $width) (call $aspectRatioContentWidth (local.get $nodePtr)
+            (local.get $limit) (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY))))))))
+    (local.get $width))
+
+  ;; The min-content and max-content width of replaced content with natural
+  ;; dimensions, content box: the width that it takes with an auto width,
+  ;; without its min-width and max-width (Blink's ComputeReplacedSize that
+  ;; ignores the inline lengths). A definite height, or a min-height or
+  ;; max-height that changes the natural one, gives it through the ratio
+  ;; (CSS 2 §10.4; $resolveReplacedSize). $heightDef and $height are the
+  ;; percentage basis.
+  (func $replacedContributionWidth (param $nodePtr i32) (param $heightDef i32) (param $height f32)
+    (param $boxSizing i32) (param $edgesX f32) (param $edgesY f32) (result f32)
+    (local $image i32) (local $scale f32) (local $naturalWidth f32) (local $naturalHeight f32) (local $ratioWidth f32) (local $ratioHeight f32)
+    (local $preferred i32) (local $tag i32) (local $minTag i32) (local $maxTag i32) (local $automatic f32) (local $h f32) (local $specified i32)
+    ;; IMAGE_TABLE holds the decoded size in image pixels: a length of the
+    ;; engine is in physical px.
+    (local.set $image (i32.add (global.get $IMAGE_TABLE_BASE)
+      (i32.mul (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_IMAGE_INDEX))) (global.get $IMAGE_TABLE_ENTRY_SIZE))))
+    (local.set $scale (f32.convert_i32_s (global.get $deviceScale)))
+    (local.set $naturalWidth (f32.mul (local.get $scale)
+      (f32.convert_i32_u (i32.load (i32.add (local.get $image) (global.get $IMAGE_TABLE_OFFSET_WIDTH))))))
+    (local.set $naturalHeight (call $sizeContainedNatural (local.get $nodePtr) (global.get $SIZE_CONTAINMENT_BLOCK) (f32.mul (local.get $scale)
+      (f32.convert_i32_u (i32.load (i32.add (local.get $image) (global.get $IMAGE_TABLE_OFFSET_HEIGHT)))))))
+    (if (i32.ne (local.get $boxSizing) (i32.const 1))
+      (then (local.set $edgesX (f32.const 0)) (local.set $edgesY (f32.const 0))))
+    (local.set $preferred (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_HAS))) (i32.const 1)))
+    (local.set $ratioWidth (select (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_W))) (local.get $naturalWidth) (local.get $preferred)))
+    (local.set $ratioHeight (select (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_H))) (local.get $naturalHeight) (local.get $preferred)))
+    (if (i32.eqz (i32.and (f32.gt (local.get $ratioWidth) (f32.const 0)) (f32.gt (local.get $ratioHeight) (f32.const 0))))
+      (then (return (local.get $naturalWidth))))
+    (local.set $automatic (if (result f32) (local.get $preferred)
+      (then (call $replacedRatioHeight (local.get $naturalWidth) (local.get $ratioWidth) (local.get $ratioHeight)
+        (i32.const 1) (local.get $edgesX) (local.get $edgesY)))
+      (else (local.get $naturalHeight))))
+    (local.set $h (local.get $automatic))
+    (local.set $tag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))))
+    (if (call $lengthPairIsDefinite (local.get $tag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT))) (local.get $heightDef))
+      (then
+        (local.set $specified (i32.const 1))
+        (local.set $h (call $fmax (f32.const 0) (f32.sub
+          (call $resolveLengthPair (local.get $tag)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT))) (local.get $height))
+          (local.get $edgesY))))))
+    (local.set $minTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MIN_H_TAG))))
+    (local.set $maxTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MAX_H_TAG))))
+    (local.set $h (call $clampSize (local.get $h)
+      (select (local.get $minTag) (global.get $TAG_AUTO) (i32.or (call $sizeTagIsContentKeyword (local.get $minTag))
+        (call $lengthPairIsDefinite (local.get $minTag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT))) (local.get $heightDef))))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT)))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT)))
+      (select (local.get $maxTag) (global.get $TAG_AUTO) (i32.or (call $sizeTagIsContentKeyword (local.get $maxTag))
+        (call $lengthPairIsDefinite (local.get $maxTag)
+          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT))) (local.get $heightDef))))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT)))
+      (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT)))
+      (local.get $height) (local.get $boxSizing) (local.get $edgesY) (local.get $automatic)))
+    (if (i32.and (i32.eqz (local.get $specified)) (f32.eq (local.get $h) (local.get $automatic)))
+      (then (return (local.get $naturalWidth))))
+    (call $replacedRatioWidth (local.get $h) (local.get $ratioWidth) (local.get $ratioHeight)
+      (local.get $preferred) (local.get $edgesX) (local.get $edgesY)))
 
   ;; The box sizing a preferred aspect ratio relates (Blink's
   ;; BoxSizingForAspectRatio): box-sizing for a ratio alone (ASPECT_RATIO_HAS
@@ -1983,19 +2167,19 @@
 
   ;; Replaced content without natural dimensions (FLAG_DEFAULT_OBJECT_SIZE:
   ;; video, iframe, embed, object; CSS 2.1 §10.3.2, css-images-3 §4.3).
-  ;; The content width an auto width takes: a length height through the
-  ;; preferred aspect ratio ($aspectRatioContentWidth), else the default
-  ;; object size's 300px.
-  (func $defaultObjectWidth (param $nodePtr i32) (param $boxSizing i32) (param $edgesX f32) (param $edgesY f32) (result f32)
-    (local $contentH f32)
-    (if (i32.or
-          (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_HAS))))
-          (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))) (global.get $TAG_LENGTH)))
+  ;; The content width that it contributes: a length height through the
+  ;; preferred aspect ratio, 0 for a ratio without one, whose width is the
+  ;; space that it fills ($defaultObjectStretches; Blink's
+  ;; ComputeReplacedSize in an indefinite space), else, and with a
+  ;; percentage width, the default object size's 300px.
+  (func $defaultObjectContribution (param $nodePtr i32) (param $boxSizing i32) (param $edgesX f32) (param $edgesY f32) (result f32)
+    (local $tag i32)
+    (local.set $tag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG))))
+    (if (i32.or (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_HAS))))
+          (i32.or (i32.eq (local.get $tag) (global.get $TAG_PERCENT)) (i32.eq (local.get $tag) (global.get $TAG_CALC_PAIR))))
       (then (return (f32.mul (f32.const 300) (f32.convert_i32_s (global.get $deviceScale))))))
-    (local.set $contentH (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))))
-    (if (i32.eq (local.get $boxSizing) (i32.const 1))
-      (then (local.set $contentH (call $fmax (f32.sub (local.get $contentH) (local.get $edgesY)) (f32.const 0)))))
-    (call $aspectRatioContentWidth (local.get $nodePtr) (local.get $contentH)
+    (if (call $defaultObjectStretches (local.get $nodePtr)) (then (return (f32.const 0))))
+    (call $gridRatioInlineSize (local.get $nodePtr) (i32.const 0) (f32.const 0)
       (local.get $boxSizing) (local.get $edgesX) (local.get $edgesY)))
 
   ;; Whether an auto width of default-object-size content fills the
@@ -2047,22 +2231,30 @@
   ;; an auto height at its width, without min/max-height, which is its
   ;; min-content and max-content block size (CSS Sizing 3 §5.1) and so the
   ;; bound of a content keyword min-height or max-height.
+  ;;
+  ;; The natural sizes, their ratio and every size computed here are the
+  ;; content box's. $edgesX and $edgesY, the box's border and padding, are
+  ;; part of the specified sizes and of the lengths written to the node when
+  ;; its box-sizing is border-box ($boxSizing 1).
   (func $resolveReplacedSize
     (param $nodeIndex i32) (param $intrinsicW f32) (param $intrinsicH f32) (param $cbWidth f32)
     (param $cbHeightDef i32) (param $cbHeight f32)
+    (param $boxSizing i32) (param $edgesX f32) (param $edgesY f32)
     (result f32)
     (local $nodePtr i32) (local $widthTag i32) (local $heightTag i32)
     (local $ratioWidth f32) (local $ratioHeight f32) (local $preferredRatio i32)
     (local $w f32) (local $h f32)
     (local $minWTag i32) (local $minWVal f32) (local $maxWTag i32) (local $maxWVal f32)
     (local $minHTag i32) (local $minHVal f32) (local $maxHTag i32) (local $maxHVal f32)
-    (local $clampedW f32) (local $widthFollows i32)
+    (local $clampedW f32) (local $clampedH f32) (local $widthFollows i32)
     (local $automaticW f32) (local $automaticH f32)
 
     (local.set $nodePtr (i32.add (global.get $LAYOUT_BUFFER_BASE)
       (i32.mul (local.get $nodeIndex) (global.get $NODE_SIZE))))
     (local.set $widthTag  (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG))))
     (local.set $heightTag (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG))))
+    (if (i32.ne (local.get $boxSizing) (i32.const 1))
+      (then (local.set $edgesX (f32.const 0)) (local.set $edgesY (f32.const 0))))
 
     ;; A min-content, max-content or fit-content size of a replaced
     ;; element is its automatic size. Its intrinsic sizes are the size it
@@ -2088,6 +2280,8 @@
     ;; ratio (CSS Sizing 4 §5.1); auto && <ratio> (2) yields to it, and this
     ;; function only runs for content with a natural size. A size from the
     ;; ratio floors to the layout unit ($ratioBlockSize, $ratioInlineSize).
+    ;; A preferred ratio relates the box that box-sizing names, the natural
+    ;; one the content box ($replacedRatioHeight, $replacedRatioWidth).
     (local.set $preferredRatio (i32.eq
       (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ASPECT_RATIO_HAS))) (i32.const 1)))
     (if (local.get $preferredRatio)
@@ -2113,16 +2307,18 @@
     (local.set $automaticW
       (if (result f32) (i32.eq (local.get $widthTag) (global.get $TAG_AUTO))
         (then (local.get $intrinsicW))
-        (else (call $resolveLengthPair (local.get $widthTag)
-          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)))
-          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_PERCENT)))
-          (local.get $cbWidth)))))
+        (else (call $fmax (f32.const 0) (f32.sub
+          (call $resolveLengthPair (local.get $widthTag)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)))
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_PERCENT)))
+            (local.get $cbWidth))
+          (local.get $edgesX))))))
     (local.set $automaticW (call $clampSize (local.get $automaticW)
       (local.get $minWTag) (local.get $minWVal)
       (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_WIDTH_PERCENT)))
       (local.get $maxWTag) (local.get $maxWVal)
       (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_WIDTH_PERCENT)))
-      (local.get $cbWidth) (i32.const 0) (f32.const 0) (local.get $intrinsicW)))
+      (local.get $cbWidth) (local.get $boxSizing) (local.get $edgesX) (local.get $intrinsicW)))
     (local.set $automaticH
       (if (result f32)
         (i32.and
@@ -2130,7 +2326,8 @@
             (i32.or (i32.ne (local.get $widthTag) (global.get $TAG_AUTO)) (local.get $preferredRatio))
             (f32.ne (local.get $automaticW) (local.get $intrinsicW)))
           (i32.and (f32.gt (local.get $ratioWidth) (f32.const 0)) (f32.gt (local.get $ratioHeight) (f32.const 0))))
-        (then (call $ratioBlockSize (local.get $automaticW) (local.get $ratioWidth) (local.get $ratioHeight)))
+        (then (call $replacedRatioHeight (local.get $automaticW) (local.get $ratioWidth) (local.get $ratioHeight)
+          (local.get $preferredRatio) (local.get $edgesX) (local.get $edgesY)))
         (else (local.get $intrinsicH))))
 
     ;; Both already explicit (a length, a percentage or a calc() pair) —
@@ -2146,28 +2343,34 @@
     (if (i32.ne (local.get $widthTag) (global.get $TAG_AUTO))
       (then
         ;; width explicit, height auto → height = resolved-width / ratio.
-        (local.set $w (call $resolveLengthPair (local.get $widthTag)
-          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)))
-          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_PERCENT)))
-          (local.get $cbWidth)))
-        (local.set $h (call $ratioBlockSize (local.get $w) (local.get $ratioWidth) (local.get $ratioHeight)))
+        (local.set $w (call $fmax (f32.const 0) (f32.sub
+          (call $resolveLengthPair (local.get $widthTag)
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)))
+            (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_PERCENT)))
+            (local.get $cbWidth))
+          (local.get $edgesX))))
+        (local.set $h (call $replacedRatioHeight (local.get $w) (local.get $ratioWidth) (local.get $ratioHeight)
+          (local.get $preferredRatio) (local.get $edgesX) (local.get $edgesY)))
         (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG)) (global.get $TAG_LENGTH))
-        (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)) (local.get $h)))
+        (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)) (f32.add (local.get $h) (local.get $edgesY))))
       (else
         (if (i32.ne (local.get $heightTag) (global.get $TAG_AUTO))
           (then
             ;; height explicit, width auto → width = resolved-height * ratio;
             ;; a percentage height resolves against the containing block's
             ;; definite height.
-            (local.set $h (call $resolveLengthPair (local.get $heightTag)
-              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))
-              (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT)))
-              (local.get $cbHeight)))
-            (local.set $w (call $ratioInlineSize (local.get $h) (local.get $ratioWidth) (local.get $ratioHeight)))
+            (local.set $h (call $fmax (f32.const 0) (f32.sub
+              (call $resolveLengthPair (local.get $heightTag)
+                (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))
+                (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_PERCENT)))
+                (local.get $cbHeight))
+              (local.get $edgesY))))
+            (local.set $w (call $replacedRatioWidth (local.get $h) (local.get $ratioWidth) (local.get $ratioHeight)
+              (local.get $preferredRatio) (local.get $edgesX) (local.get $edgesY)))
             (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG)) (global.get $TAG_LENGTH))
-            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (local.get $w))
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (f32.add (local.get $w) (local.get $edgesX)))
             (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG)) (global.get $TAG_LENGTH))
-            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)) (local.get $h))
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)) (f32.add (local.get $h) (local.get $edgesY)))
             (local.set $widthTag (global.get $TAG_LENGTH))
             (local.set $widthFollows (i32.const 1)))
           (else
@@ -2175,12 +2378,13 @@
             ;; height, or under a preferred aspect ratio the height that
             ;; ratio gives that width (CSS Sizing 4 §5.1).
             (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH_TAG)) (global.get $TAG_LENGTH))
-            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (local.get $intrinsicW))
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (f32.add (local.get $intrinsicW) (local.get $edgesX)))
             (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT_TAG)) (global.get $TAG_LENGTH))
-            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)) (f32.add (local.get $edgesY)
               (if (result f32) (local.get $preferredRatio)
-                (then (call $ratioBlockSize (local.get $intrinsicW) (local.get $ratioWidth) (local.get $ratioHeight)))
-                (else (local.get $intrinsicH))))
+                (then (call $replacedRatioHeight (local.get $intrinsicW) (local.get $ratioWidth) (local.get $ratioHeight)
+                  (local.get $preferredRatio) (local.get $edgesX) (local.get $edgesY)))
+                (else (local.get $intrinsicH)))))
             (local.set $widthTag (global.get $TAG_LENGTH))
             (local.set $widthFollows (i32.const 1))))))
 
@@ -2192,21 +2396,24 @@
     ;; too, and its clamped width gives the height as well.
     (if (i32.eq (local.get $widthTag) (global.get $TAG_LENGTH))
       (then
+        (local.set $w (call $fmax (f32.const 0)
+          (f32.sub (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH))) (local.get $edgesX))))
         (local.set $clampedW (call $clampSize
-          (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)))
+          (local.get $w)
           (local.get $minWTag) (local.get $minWVal)
           (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_WIDTH_PERCENT)))
           (local.get $maxWTag) (local.get $maxWVal)
           (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_WIDTH_PERCENT)))
-          (local.get $cbWidth) (i32.const 0) (f32.const 0)
+          (local.get $cbWidth) (local.get $boxSizing) (local.get $edgesX)
           (local.get $intrinsicW)))
-        (if (f32.ne (local.get $clampedW) (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH))))
+        (if (f32.ne (local.get $clampedW) (local.get $w))
           (then
-            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (local.get $clampedW))
+            (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (f32.add (local.get $clampedW) (local.get $edgesX)))
             (if (i32.eq (local.get $heightTag) (global.get $TAG_AUTO))
               (then
-                (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))
-                  (call $ratioBlockSize (local.get $clampedW) (local.get $ratioWidth) (local.get $ratioHeight)))))))))
+                (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)) (f32.add (local.get $edgesY)
+                  (call $replacedRatioHeight (local.get $clampedW) (local.get $ratioWidth) (local.get $ratioHeight)
+                    (local.get $preferredRatio) (local.get $edgesX) (local.get $edgesY))))))))))
 
     ;; Height min/max clamp, against the containing block's height. A
     ;; min-content, max-content or fit-content bound is the automatic
@@ -2228,154 +2435,107 @@
             (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT)))
             (local.get $cbHeightDef))))
       (then (local.set $maxHTag (global.get $TAG_AUTO))))
-    (local.set $h (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))))
-    (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))
+    (local.set $h (call $fmax (f32.const 0)
+      (f32.sub (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))) (local.get $edgesY))))
+    (local.set $clampedH
       (call $clampSize
         (local.get $h)
         (local.get $minHTag) (local.get $minHVal)
         (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_HEIGHT_PERCENT)))
         (local.get $maxHTag) (local.get $maxHVal)
         (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_HEIGHT_PERCENT)))
-        (local.get $cbHeight) (i32.const 0) (f32.const 0)
+        (local.get $cbHeight) (local.get $boxSizing) (local.get $edgesY)
         (local.get $automaticH)))
+    (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)) (f32.add (local.get $clampedH) (local.get $edgesY)))
     ;; An auto width follows a height that its min/max changed through the
     ;; ratio (CSS 2 §10.4, the constraint table for replaced elements),
     ;; within its own min/max.
     (if (i32.and
           (i32.and (local.get $widthFollows)
-            (f32.ne (local.get $h) (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT)))))
+            (f32.ne (local.get $h) (local.get $clampedH)))
           (i32.and (f32.gt (local.get $ratioWidth) (f32.const 0)) (f32.gt (local.get $ratioHeight) (f32.const 0))))
       (then
-        (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH))
+        (f32.store (i32.add (local.get $nodePtr) (global.get $NODE_WIDTH)) (f32.add (local.get $edgesX)
           (call $clampSize
-            (f32.div (f32.mul (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_HEIGHT))) (local.get $ratioWidth))
-              (local.get $ratioHeight))
+            (if (result f32) (local.get $preferredRatio)
+              (then (call $replacedRatioWidth (local.get $clampedH) (local.get $ratioWidth) (local.get $ratioHeight)
+                (local.get $preferredRatio) (local.get $edgesX) (local.get $edgesY)))
+              (else (f32.div (f32.mul (local.get $clampedH) (local.get $ratioWidth)) (local.get $ratioHeight))))
             (local.get $minWTag) (local.get $minWVal)
             (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MIN_WIDTH_PERCENT)))
             (local.get $maxWTag) (local.get $maxWVal)
             (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_MAX_WIDTH_PERCENT)))
-            (local.get $cbWidth) (i32.const 0) (f32.const 0)
-            (local.get $intrinsicW)))))
+            (local.get $cbWidth) (local.get $boxSizing) (local.get $edgesX)
+            (local.get $intrinsicW))))))
     (local.get $automaticH))
 
-  ;; object-fit/object-position (P5b, css-images-3 §3): computes the
-  ;; "concrete object size" for $fitMode, positions it within the content
-  ;; box via object-position, then derives BOTH the dest sub-rect (for
-  ;; letterboxing — contain/none/scale-down can leave empty space the
-  ;; image doesn't cover, which is a SMALLER dest rect within the box, not
-  ;; a UV change) and the UV crop rect (for cover/none/scale-down, which
-  ;; can show only part of the source — a NARROWER UV rect, not a dest
-  ;; change). fill and cover always use the full box as dest; contain and
-  ;; none/scale-down-as-contain always use the full source as UV.
-  ;;
-  ;; Params: $boxW/$boxH (content box, px), $intrinsicW/$intrinsicH (source
-  ;; px), $fitMode (OBJECT_FIT_* enum), $posXTag/$posXVal/$posYTag/$posYVal
-  ;; (object-position, TAG_LENGTH px or TAG_PERCENT 0..100).
-  ;; Returns (destOffsetX, destOffsetY, destW, destH,   -- px, relative to box origin
-  ;;          uvX, uvY, uvW, uvH).                       -- 0..1 fraction of source
+  ;; The content height that the content width $width of replaced content
+  ;; gives through its ratio. A preferred aspect ratio ($preferred) relates
+  ;; the border boxes of a border-box element, whose edges $edgesX and
+  ;; $edgesY are then not 0; the natural ratio relates the content boxes.
+  (func $replacedRatioHeight (param $width f32) (param $ratioWidth f32) (param $ratioHeight f32)
+    (param $preferred i32) (param $edgesX f32) (param $edgesY f32) (result f32)
+    (if (i32.eqz (local.get $preferred))
+      (then (return (call $ratioBlockSize (local.get $width) (local.get $ratioWidth) (local.get $ratioHeight)))))
+    (call $fmax (f32.const 0) (f32.sub
+      (call $ratioBlockSize (f32.add (local.get $width) (local.get $edgesX)) (local.get $ratioWidth) (local.get $ratioHeight))
+      (local.get $edgesY))))
+  ;; The content width that the content height $height gives, likewise.
+  (func $replacedRatioWidth (param $height f32) (param $ratioWidth f32) (param $ratioHeight f32)
+    (param $preferred i32) (param $edgesX f32) (param $edgesY f32) (result f32)
+    (if (i32.eqz (local.get $preferred))
+      (then (return (call $ratioInlineSize (local.get $height) (local.get $ratioWidth) (local.get $ratioHeight)))))
+    (call $fmax (f32.const 0) (f32.sub
+      (call $ratioInlineSize (f32.add (local.get $height) (local.get $edgesY)) (local.get $ratioWidth) (local.get $ratioHeight))
+      (local.get $edgesX))))
+
+  ;; Replaced content in its box (CSS Images 3 §5.5 and §5.6): object-fit
+  ;; gives the concrete object size, object-position its place. $boxW and
+  ;; $boxH are the content box, and $intrinsicW and $intrinsicH the natural
+  ;; size, in px. $fitMode is OBJECT_FIT_*. A position tag is TAG_LENGTH
+  ;; (px), TAG_PERCENT (0 to 100) or TAG_CALC_PAIR (px and the fraction that
+  ;; adds to it). Returns the place in the box and the size of the object;
+  ;; what is outside the box does not show.
   (func $computeObjectFitRect
     (param $boxW f32) (param $boxH f32)
     (param $intrinsicW f32) (param $intrinsicH f32)
     (param $fitMode i32)
-    (param $posXTag i32) (param $posXVal f32) (param $posYTag i32) (param $posYVal f32)
-    (result f32 f32 f32 f32 f32 f32 f32 f32)
-    (local $ratio f32) (local $boxRatio f32)
-    (local $destW f32) (local $destH f32)
-    (local $scaleContain f32) (local $scaleCover f32)
-    (local $offsetX f32) (local $offsetY f32)
-    (local $uvX f32) (local $uvY f32) (local $uvW f32) (local $uvH f32)
-
-    (local.set $ratio (f32.div (local.get $intrinsicW) (local.get $intrinsicH)))
-    (local.set $boxRatio (f32.div (local.get $boxW) (local.get $boxH)))
-
-    (if (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_FILL))
+    (param $posXTag i32) (param $posXVal f32) (param $posXFraction f32)
+    (param $posYTag i32) (param $posYVal f32) (param $posYFraction f32)
+    (result f32 f32 f32 f32)
+    (local $wide i32) (local $scale f32) (local $width f32) (local $height f32)
+    (local.set $width (local.get $boxW))
+    (local.set $height (local.get $boxH))
+    (if (i32.ne (local.get $fitMode) (global.get $OBJECT_FIT_FILL))
       (then
-        (local.set $destW (local.get $boxW)) (local.set $destH (local.get $boxH))
-        (local.set $uvX (f32.const 0)) (local.set $uvY (f32.const 0))
-        (local.set $uvW (f32.const 1)) (local.set $uvH (f32.const 1)))
-      (else
-        ;; contain: scale so the WHOLE image fits inside the box (the
-        ;; tighter-fitting axis determines the scale — narrower box ratio
-        ;; than the image means width is the constraint, else height is).
-        (local.set $scaleContain
-          (if (result f32) (f32.gt (local.get $boxRatio) (local.get $ratio))
-            (then (f32.div (local.get $boxH) (local.get $intrinsicH)))
-            (else (f32.div (local.get $boxW) (local.get $intrinsicW)))))
-        ;; cover: scale so the image fully COVERS the box (the opposite
-        ;; axis choice from contain).
-        (local.set $scaleCover
-          (if (result f32) (f32.gt (local.get $boxRatio) (local.get $ratio))
-            (then (f32.div (local.get $boxW) (local.get $intrinsicW)))
-            (else (f32.div (local.get $boxH) (local.get $intrinsicH)))))
-
-        (if (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_COVER))
+        ;; contain takes the scale of the tighter axis, cover that of the
+        ;; other. That axis has the size of the box itself.
+        (local.set $wide (f32.gt (f32.div (local.get $boxW) (local.get $boxH)) (f32.div (local.get $intrinsicW) (local.get $intrinsicH))))
+        (if (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_COVER)) (then (local.set $wide (i32.eqz (local.get $wide)))))
+        (local.set $scale (if (result f32) (local.get $wide)
+          (then (f32.div (local.get $boxH) (local.get $intrinsicH)))
+          (else (f32.div (local.get $boxW) (local.get $intrinsicW)))))
+        (if (i32.or (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_NONE))
+              (i32.and (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_SCALE_DOWN)) (f32.ge (local.get $scale) (f32.const 1))))
           (then
-            (local.set $destW (local.get $boxW)) (local.set $destH (local.get $boxH))
-            ;; UV crop: the box, expressed as a fraction of the SCALED source,
-            ;; converted back to source-fraction (0..1) by dividing by scale.
-            (local.set $uvW (f32.div (f32.div (local.get $boxW) (local.get $scaleCover)) (local.get $intrinsicW)))
-            (local.set $uvH (f32.div (f32.div (local.get $boxH) (local.get $scaleCover)) (local.get $intrinsicH)))
-            (local.set $uvX (f32.mul (f32.sub (f32.const 1) (local.get $uvW)) (call $objectPositionFraction (local.get $posXTag) (local.get $posXVal))))
-            (local.set $uvY (f32.mul (f32.sub (f32.const 1) (local.get $uvH)) (call $objectPositionFraction (local.get $posYTag) (local.get $posYVal)))))
+            (local.set $width (local.get $intrinsicW))
+            (local.set $height (local.get $intrinsicH)))
           (else
-            ;; none / contain / scale-down: full source (UV 0..1), concrete
-            ;; size may be smaller (or, for none with a too-big image,
-            ;; larger — cropped via UV below) than the box.
-            (local.set $uvX (f32.const 0)) (local.set $uvY (f32.const 0))
-            (local.set $uvW (f32.const 1)) (local.set $uvH (f32.const 1))
-            (if (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_CONTAIN))
-              (then
-                (local.set $destW (f32.mul (local.get $intrinsicW) (local.get $scaleContain)))
-                (local.set $destH (f32.mul (local.get $intrinsicH) (local.get $scaleContain))))
-              (else
-                ;; none, or scale-down when it resolves to none: natural
-                ;; size — but if that OVERFLOWS the box, crop via UV
-                ;; instead of letterboxing (the visible dest is clamped to
-                ;; the box; the source fraction actually shown shrinks).
-                (local.set $destW (local.get $intrinsicW)) (local.set $destH (local.get $intrinsicH))
-                (if (i32.eq (local.get $fitMode) (global.get $OBJECT_FIT_SCALE_DOWN))
-                  (then
-                    (if (f32.lt (local.get $scaleContain) (f32.const 1))
-                      (then
-                        (local.set $destW (f32.mul (local.get $intrinsicW) (local.get $scaleContain)))
-                        (local.set $destH (f32.mul (local.get $intrinsicH) (local.get $scaleContain)))))))
-                (if (f32.gt (local.get $destW) (local.get $boxW))
-                  (then
-                    (local.set $uvW (f32.div (local.get $boxW) (local.get $destW)))
-                    (local.set $uvX (f32.mul (f32.sub (f32.const 1) (local.get $uvW)) (call $objectPositionFraction (local.get $posXTag) (local.get $posXVal))))
-                    (local.set $destW (local.get $boxW))))
-                (if (f32.gt (local.get $destH) (local.get $boxH))
-                  (then
-                    (local.set $uvH (f32.div (local.get $boxH) (local.get $destH)))
-                    (local.set $uvY (f32.mul (f32.sub (f32.const 1) (local.get $uvH)) (call $objectPositionFraction (local.get $posYTag) (local.get $posYVal))))
-                    (local.set $destH (local.get $boxH))))))))))
+            (if (local.get $wide)
+              (then (local.set $width (f32.mul (local.get $intrinsicW) (local.get $scale))))
+              (else (local.set $height (f32.mul (local.get $intrinsicH) (local.get $scale)))))))))
+    (call $objectPositionOffset (local.get $posXTag) (local.get $posXVal) (local.get $posXFraction) (f32.sub (local.get $boxW) (local.get $width)))
+    (call $objectPositionOffset (local.get $posYTag) (local.get $posYVal) (local.get $posYFraction) (f32.sub (local.get $boxH) (local.get $height)))
+    (local.get $width) (local.get $height))
 
-    ;; object-position places the (possibly smaller) dest rect within the
-    ;; box using leftover-space semantics: 0% = start edge, 100% = the
-    ;; dest's far edge touches the box's far edge, using (box - dest) as
-    ;; the percent basis (NOT the box size itself) — a length value is a
-    ;; plain offset from the start edge, not leftover-space-scaled.
-    (local.set $offsetX (call $resolveLength (local.get $posXTag) (local.get $posXVal) (f32.sub (local.get $boxW) (local.get $destW))))
-    (local.set $offsetY (call $resolveLength (local.get $posYTag) (local.get $posYVal) (f32.sub (local.get $boxH) (local.get $destH))))
-
-    (local.get $offsetX) (local.get $offsetY) (local.get $destW) (local.get $destH)
-    (local.get $uvX) (local.get $uvY) (local.get $uvW) (local.get $uvH))
-
-  ;; object-position tag/value -> 0..1 fraction (0%=0, 50%=0.5, 100%=1),
-  ;; used ONLY to place a UV crop window (cover / oversized none/scale-down)
-  ;; where a LENGTH value has no natural 0..1 meaning — Blink/css-images-3
-  ;; treat a length object-position as a fixed px offset for the DEST
-  ;; placement (see $computeObjectFitRect's offsetX/Y, which use
-  ;; $resolveLength directly) but the UV-crop window still needs a
-  ;; fraction; a length here falls back to 0 (start-aligned crop), which
-  ;; matches the common case (percent keywords/values) exactly and is a
-  ;; documented approximation for the length case, not a bug — the crop
-  ;; window's OWN position rarely matters visually once cover/none already
-  ;; forces full box coverage on at least one axis.
-  (func $objectPositionFraction (param $tag i32) (param $val f32) (result f32)
-    (if (result f32) (i32.eq (local.get $tag) (global.get $TAG_PERCENT))
-      (then (f32.div (local.get $val) (f32.const 100)))
-      (else (f32.const 0))))
+  ;; A position on one axis in px. A percentage is one of the free space
+  ;; $free, which is negative for an object larger than its box.
+  (func $objectPositionOffset (param $tag i32) (param $value f32) (param $fraction f32) (param $free f32) (result f32)
+    (if (i32.eq (local.get $tag) (global.get $TAG_PERCENT))
+      (then (return (f32.mul (local.get $free) (f32.div (local.get $value) (f32.const 100))))))
+    (if (i32.eq (local.get $tag) (global.get $TAG_CALC_PAIR))
+      (then (return (f32.add (local.get $value) (f32.mul (local.get $free) (local.get $fraction))))))
+    (local.get $value))
 
   ;; background-size resolution (css-backgrounds-3 §3.9). $areaW/$areaH is
   ;; the background positioning area (border box, background-clip:

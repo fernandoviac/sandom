@@ -6,6 +6,7 @@ import { isWebgl2Device } from './webgl2-device.js';
 import { reportGpuDeviceCapabilities } from './gpu-capabilities.js';
 // WebGPU's constants, which a server runtime without WebGPU lacks as globals.
 import { GPUMapMode } from './dom/webgpu-facade.js';
+import { leaveComponentCode } from './dom/component-code.js';
 
 // The record contract is docs/specifications/gpu-command-stream.md.
 // This binding performs native effects; renderer-core writes every record.
@@ -112,7 +113,7 @@ export function createGpuBinding(core, device, effects = {}) {
       return;
     }
     const buffer = requireResource(bufferHandle);
-    const mapped = buffer.mapAsync(GPUMapMode.READ);
+    const mapped = leaveComponentCode(() => buffer.mapAsync(GPUMapMode.READ));
     const copied = mapped.then(() => {
       try {
         requireSpan(pointer, length);
@@ -143,7 +144,7 @@ export function createGpuBinding(core, device, effects = {}) {
   // token means that the frame operation is settled.
   function awaitFrameFence() {
     const token = frameToken;
-    const completion = device.queue.onSubmittedWorkDone().then(() => {
+    const completion = leaveComponentCode(() => device.queue.onSubmittedWorkDone()).then(() => {
       pending.delete(completion);
       if (frameToken !== 0 && frameToken !== token) {
         awaitFrameFence();
@@ -363,7 +364,7 @@ export function createGpuBinding(core, device, effects = {}) {
             if (second !== 0) {
               mapReadback(second, third, fourth, fifth);
             } else {
-              const completion = device.queue.onSubmittedWorkDone().then(
+              const completion = leaveComponentCode(() => device.queue.onSubmittedWorkDone()).then(
                 () => {
                   pending.delete(completion);
                   completeReadback(fifth, 0);

@@ -4,7 +4,7 @@
 // imports the facade that re-exports them (test/dom-core/module_graph_test.js).
 import { validateClosedRecord } from "../closed-record.js";
 import { releaseDocument } from "./document-release.js";
-import { SDDocument } from "./node.js";
+import { moveSequentialFocus, SDDocument } from "./node.js";
 import { enterDocumentRealm } from "./document-realm.js";
 import * as layoutGetters from "./layout-getters.js";
 import { DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH } from "./live-geometry.js";
@@ -16,9 +16,12 @@ import { createInputController, hostDoubleClickInterval, hostEditingPlatform } f
 import { setDocumentSpellchecker } from "./spellcheck.js";
 import { setDocumentContextMenu } from "./field-menu.js";
 import { setDocumentEyeDropper } from "./eyedropper.js";
-import { setDocumentPickers } from "./host-picker.js";
+import { selectFiles, setDocumentPickers } from "./host-picker.js";
 import { assertTimeZone } from "./local-time.js";
 import { attachDocument } from "./attach.js";
+import { openFrameContent } from "./frame-content.js";
+import { changeDocumentEnvironment, normalizeComponentEnvironmentOptions } from "./component-environment.js";
+import { documentScripts } from "./scripts.js";
 
 // The layout-getter family, keyed by the EXACT property names swarm.js
 // routes through getProperty (swarm.js:153-172) — a plain lookup table
@@ -50,6 +53,8 @@ const DOM_OPTION_NAMES = new Set([
   "doubleClickInterval",
   "host",
   "url",
+  "baseURL",
+  "environment",
   "now",
   "requestFrame",
   "cancelFrame",
@@ -64,7 +69,11 @@ const PREFERENCE_VALUES = Object.freeze({
   colorScheme: ["light", "dark"],
   reducedMotion: ["no-preference", "reduce"],
   forcedColors: ["none", "light", "dark"],
+  hover: ["hover", "none"],
+  pointer: ["fine", "coarse", "none"],
 });
+// The fields of the style environment that do not have the preference's name.
+const PREFERENCE_FIELDS = Object.freeze({ hover: "hoverCapability", pointer: "pointerAccuracy" });
 const PREFERENCE_NAMES = new Set(Object.keys(PREFERENCE_VALUES));
 
 export function createSandomDOM(options = {}) {
@@ -84,6 +93,13 @@ export function createSandomDOM(options = {}) {
     doubleClickInterval = hostDoubleClickInterval(editingPlatform),
     host,
     url,
+    // The base URL of an about:blank or about:srcdoc document: the one of
+    // the document that made it (HTML, "fallback base URL").
+    baseURL,
+    // The page's environment, with the fields of renderComponent's
+    // (docs/specifications/component-environment.md): `navigation` hears
+    // each navigation that the page starts.
+    environment,
     // The IANA time zone of the document's local date and time
     // (src/dom/local-time.js), UTC without one; the date and time inputs
     // take today from it.
@@ -115,6 +131,15 @@ export function createSandomDOM(options = {}) {
   if (random !== undefined && typeof random !== "function") {
     throw new TypeError(`createSandomDOM: random must be a function; received ${typeof random}`);
   }
+  if (environment !== undefined) {
+    if (document !== null) {
+      throw new TypeError("createSandomDOM: environment describes a new document; a supplied document already has its own");
+    }
+    normalizeComponentEnvironmentOptions(environment);
+    if (environment.fetch !== undefined) {
+      throw new TypeError("createSandomDOM: a document fetches through the resource session of its host; give `host`, not environment.fetch");
+    }
+  }
   if (document !== null && random !== undefined) {
     throw new TypeError("createSandomDOM: random describes a new document; a supplied document already has its own");
   }
@@ -143,7 +168,9 @@ export function createSandomDOM(options = {}) {
   if (sceneRendererRuntime && document._domCore !== sceneRendererRuntime.core) {
     throw new TypeError("The document belongs to a different renderer core");
   }
+  if (baseURL !== undefined) document._domCore.status("document_set_fallback_base_url", document._coreHandle, ...document._domCore.input(new URL(baseURL).href));
   if (random !== undefined) document._randomSource = random;
+  if (environment !== undefined) document._environmentOptions = Object.freeze({ ...environment });
   document._sandomSceneRendererRuntime = sceneRendererRuntime;
   if (fontRegistry) {
     if (fontRegistry.core !== document._domCore) {
@@ -151,8 +178,10 @@ export function createSandomDOM(options = {}) {
     }
     document._sandomFontRegistry = fontRegistry;
   }
-  // The document's lengths and its synchronous layout resolve against this
-  // viewport, also when another document shares its core.
+  // The document's media queries, its lengths and its synchronous layout
+  // resolve against this viewport, also when another document shares its
+  // core.
+  document._styleSystem.setEnvironment({ viewportWidth: viewportW, viewportHeight: viewportH, resolution: deviceScale });
   document._setViewport(viewportW, viewportH, deviceScale);
   if (timeZone !== undefined) document._timeZone = assertTimeZone(timeZone, "createSandomDOM options");
   const layoutOptions = { viewportW, viewportH };
@@ -161,6 +190,16 @@ export function createSandomDOM(options = {}) {
     height: viewportH,
     deviceScale,
   });
+  // A surface gives its viewport to the document. Before the first one, the
+  // document takes it here, so that its scripts and media queries see a size
+  // that the host sets while the document loads.
+  viewport._resizedWithoutSurface = () => {
+    layoutOptions.viewportW = viewport.width;
+    layoutOptions.viewportH = viewport.height;
+    document._styleSystem.setEnvironment({ viewportWidth: viewport.width, viewportHeight: viewport.height, resolution: viewport.density });
+    document._setViewport(viewport.width, viewport.height, viewport.density);
+    document._reevaluateMediaQueryLists?.();
+  };
   const eventListenerWrappers = new WeakMap();
   const input = createInputController(layoutOptions, editingPlatform, document, doubleClickInterval);
   // The text editor of Document.execCommand (src/dom/editing-commands.js).
@@ -230,9 +269,10 @@ export function createSandomDOM(options = {}) {
 
     // A real handler, not routed through getProperty (swarm.js:309 calls
     // backend.getBoundingClientRect(node) directly) — matches the
-    // browser backend's own separate method (frontend-iris.js:91-95).
+    // browser backend's own separate method (frontend-iris.js:91-95): a
+    // plain object, which can cross a capability boundary.
     getBoundingClientRect(node) {
-      return layoutGetters.getBoundingClientRect(node, layoutOptions);
+      return layoutGetters.getBoundingClientRect(node, layoutOptions).toJSON();
     },
 
     // The surface draws into the DOM's viewport; its size, raster scale and
@@ -313,10 +353,53 @@ export function createSandomDOM(options = {}) {
         element._notifyMutation("state", "forced");
       }
     },
+    // Loads the document from `text`, its complete HTML, as a browser loads a
+    // page that arrived: the parser runs in tasks of its own, and the
+    // microtasks of each script run before the next script. It replaces the
+    // content, or fills a document that document.open() emptied. The document
+    // and its window tell of the load with their events.
+    load(text) {
+      documentScripts(document).loadInput(String(text));
+    },
+    // The content of an iframe element of the document, a different
+    // document that the host lays out and draws: { present(drawing),
+    // release() } (src/dom/frame-content.js).
+    openFrameContent(element) {
+      return openFrameContent(element);
+    },
+    // Moves the focus as Tab does, without its key: { backward, fromEdge }.
+    // Returns false past the last element (src/dom/node.js).
+    moveFocus(options) {
+      return moveSequentialFocus(document, options);
+    },
+    // Tells the document that it goes, before release(): pagehide,
+    // visibilitychange and unload. A second call has no effect.
+    unload() {
+      documentScripts(document).unload();
+    },
+    // Delays the load event of the document until a call of the result, as
+    // the document of an iframe does until it loaded.
+    delayLoad() {
+      return documentScripts(document).delayLoad();
+    },
+    // Fires `load` at an iframe element, whose document loaded.
+    frameLoaded(element) {
+      documentScripts(document).fire(element, "load");
+    },
+    // Changes what the page knows of its user and its machine: the options
+    // userAgent, platform, languages, locale, online, maximumTouchPoints and
+    // screen of `environment`, and `timeZone`. Absent ones stay. The window
+    // hears `online`, `offline` and `languagechange`, and its
+    // `screen.orientation` hears `change`.
+    setEnvironment(changes) {
+      changeDocumentEnvironment(document, changes, (task) => documentScripts(document).queueTask(task));
+    },
     // The user's preferences, as the host's media queries report them:
     // colorScheme ("light" or "dark", prefers-color-scheme), reducedMotion
     // ("no-preference" or "reduce", prefers-reduced-motion) and forcedColors
-    // ("none", or the palette "light" or "dark" of forced colors mode).
+    // ("none", or the palette "light" or "dark" of forced colors mode), and
+    // the main input device: hover ("hover" or "none") and pointer ("fine",
+    // "coarse" or "none"), which also any-hover and any-pointer report.
     // Absent keys stay. Styles and MediaQueryLists follow; a render surface
     // owes a frame.
     setPreferences(preferences) {
@@ -326,7 +409,7 @@ export function createSandomDOM(options = {}) {
         if (!PREFERENCE_VALUES[name].includes(value)) {
           throw new RangeError(`setPreferences: ${name} is ${JSON.stringify(value)}; expected ${PREFERENCE_VALUES[name].join(" or ")}`);
         }
-        environment[name] = name === "reducedMotion" ? value === "reduce" : value;
+        environment[PREFERENCE_FIELDS[name] ?? name] = name === "reducedMotion" ? value === "reduce" : value;
       }
       document._styleSystem.setEnvironment(environment);
       document._reevaluateMediaQueryLists?.();
@@ -356,6 +439,11 @@ export function createSandomDOM(options = {}) {
     // of Sandom's, or null for Sandom's (src/dom/host-picker.js).
     setPickers(pickers) {
       setDocumentPickers(document, pickers);
+    },
+    // Selects the host's File objects in a file input of the document, as a
+    // user's choice without a chooser (src/dom/host-picker.js).
+    selectFiles(input, files) {
+      selectFiles(input, files);
     },
     // The element under a host pointer: the presented frame's, as the input
     // path hit-tests it.

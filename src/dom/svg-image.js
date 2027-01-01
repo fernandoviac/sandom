@@ -150,7 +150,8 @@ export function prepareSvgImageDefinitions(root, core, locator, timings = null) 
         if (!path.trim()) {
           throw new Error(`SVG image ${locator}: empty clip-path definition`);
         }
-        element.style.setProperty("clip-path", `path(${clip.fillRule}, ${JSON.stringify(path)})`);
+        // view-box: the path is in the user space of the element, from its origin.
+        element.style.setProperty("clip-path", `path(${clip.fillRule}, ${JSON.stringify(path)}) view-box`);
       }
       return serializeToScene(root);
     } finally {

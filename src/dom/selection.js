@@ -1,6 +1,7 @@
 import { installAbstractRangeBindings, installCaretPositionBindings, installRangeBindings, installSelectionBindings } from "./dom-bindings.generated.js";
 import { concealHostState, defineHostSlots } from "./host-slots.js";
 import { geometryRangeRects } from "./geometry.js";
+import { DOMRect, rectangleList } from "./geometry-interfaces.js";
 import { pagesOfNodes, withLiveGeometry } from "./live-geometry.js";
 import { executeActivationRun, scheduleFocusFixup } from "./input-activation.js";
 import { withCustomElementReactions } from "./custom-elements.js";
@@ -198,7 +199,7 @@ export class SDRange extends SDAbstractRange {
     return SDRange._ofRecord(this._document, this._core.handle("range_clone", this._handle));
   }
   _bindingToString() { return this._core.string("range_text", this._handle); }
-  _bindingGetClientRects() { return rangeRectangles(this, false); }
+  _bindingGetClientRects() { return rectangleList(rangeRectangles(this, false)); }
   _bindingGetBoundingClientRect() { return rangeRectangles(this, true); }
   // The Range members below run in the core (selection.watpart); the
   // bindings convert their arguments (WebIDL) and deliver the records.
@@ -314,13 +315,13 @@ function rangeRectangles(range, bounding) {
   return recordRectangles(range._document, range._handle, bounding);
 }
 
-// The rectangles of Range record `record` of `document` (getClientRects),
+// The rectangles of Range record `record` of `document` (getClientRects), an array,
 // or its bounding rectangle (getBoundingClientRect), in the document's live
 // geometry; the page reads those of a Range that a module holds.
 export function recordRectangles(document, record, bounding) {
   const root = document.documentElement;
   if (root === null) {
-    return bounding ? { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 } : [];
+    return bounding ? new DOMRect() : [];
   }
   const core = document._domCore;
   const boundary = (field) => core.wrapperFor(core.handle("selection_boundary_node", record, field));

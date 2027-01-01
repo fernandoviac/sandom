@@ -17,6 +17,7 @@
 
 import { attachKnownScrollState, elementScrollSource, scrollIntoViewCore } from "./scroll-core.js";
 import { buildGeometry, geometryCaretPosition, geometryClientRects, geometryRect, layoutRootOf } from "./geometry.js";
+import { DOMRect, rectangleList } from "./geometry-interfaces.js";
 import { withLiveGeometry } from "./live-geometry.js";
 import { pageOfPoint } from "./page-stack.js";
 import { SDCaretPosition } from "./selection.js";
@@ -42,28 +43,24 @@ const RENDERED_STATE_INVISIBLE = layoutConstant("RENDERED_STATE_INVISIBLE");
 function unrendered(node) {
   return !nodeMember(node, "isConnected") && !layoutRootOf(node)._renderSurface;
 }
-const NO_RECT = Object.freeze({ x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 });
 
-// getBoundingClientRect: viewport-relative border-box, matching the
-// browser backend's own plainified shape exactly (frontend-iris.js:91-95
-// — a real DOMRect's getters are on the prototype, not own-enumerable,
-// so it must be plainified before crossing any capability boundary;
-// sandom's box is already a plain object, but the SAME flat shape is
-// used here for drop-in parity).
+// getBoundingClientRect: the viewport-relative border box, a DOMRect. Its
+// fields are getters of the prototype, so a host that copies a rectangle or
+// sends it across a boundary takes toJSON().
 function queryRect(node, options) {
-  if (unrendered(node)) return { ...NO_RECT };
+  if (unrendered(node)) return new DOMRect();
   return withLiveGeometry(node, options, ({ core, handle }) =>
     geometryRect(core, handle, node._coreHandle));
 }
 
-// getClientRects: one viewport-relative rectangle per fragment of a box
+// getClientRects: a DOMRectList of one viewport-relative rectangle per fragment of a box
 // broken across columns or lines (a block box around a spanner, an inline
 // box's line boxes, CSSOM View §6), else the border box, each through its
 // transforms.
 function queryClientRects(node, options) {
-  if (unrendered(node)) return [];
-  return withLiveGeometry(node, options, ({ core, handle }) =>
-    geometryClientRects(core, handle, node._coreHandle));
+  if (unrendered(node)) return rectangleList([]);
+  return rectangleList(withLiveGeometry(node, options, ({ core, handle }) =>
+    geometryClientRects(core, handle, node._coreHandle)));
 }
 
 // Reuses a layout that the caller already produced. Batch renderers must use
@@ -95,6 +92,23 @@ function liveValue(node, options, field) {
   return withLiveGeometry(node, options, ({ core, handle }) =>
     core.status("geometry_element_read", handle, node._coreHandle, field, surface?._scrollOwner ?? 0n,
       surface?.viewport.width ?? 0, surface?.viewport.height ?? 0));
+}
+
+// window.scrollX and scrollY and the visual viewport's page offsets: the
+// scroll position of the viewport of `surface`, which presents `document`,
+// after the layout that the document's scrolls and changes wait for
+// (geometry_element_read of the document).
+export function viewportScrollLeft(surface, document) {
+  return viewportScroll(surface, document, GEOMETRY_SCROLL_LEFT);
+}
+export function viewportScrollTop(surface, document) {
+  return viewportScroll(surface, document, GEOMETRY_SCROLL_TOP);
+}
+function viewportScroll(surface, document, field) {
+  attachKnownScrollState(surface.viewport);
+  return withLiveGeometry(surface._root, undefined, ({ core, handle }) =>
+    core.status("geometry_element_read", handle, document._coreHandle, field, surface._scrollOwner ?? 0n,
+      surface.viewport.width, surface.viewport.height));
 }
 
 const EVENT_OFFSET_X = layoutConstant("GEOMETRY_EVENT_OFFSET_X");
@@ -150,13 +164,19 @@ export function scrollIntoView(node, options = {}, layoutOptions) {
 // A script's elementFromPoint and elementsFromPoint (CSSOM View) hit-test
 // the document as it is: the live layout of the current tree, as
 // getBoundingClientRect measures it, so a script finds an element that it
-// inserted in the same task. A hit test needs no text geometry, so a
-// surface's retained layout answers repeated calls. An element of a
+// inserted in the same task. A hit test needs the text geometry only where
+// the boxes do not decide (geometry_hit_needs_text): there it takes the
+// text layout that the retained layout keeps (computeTextLayout). An element of a
 // shadow tree retargets to the document tree (node_retarget), so a
 // control's user-agent parts answer as the control.
 function queryHit(root, x, y, options) {
-  return withLiveGeometry(root, options, ({ core, handle }) =>
-    core.wrapperFor(core.status("geometry_element_at_point", handle, x, y)));
+  const elementAt = ({ core, handle }) => core.wrapperFor(core.status("geometry_element_at_point", handle, x, y));
+  let needsText = false;
+  const element = withLiveGeometry(root, options, (geometry) => {
+    needsText = geometry.core.status("geometry_hit_needs_text", geometry.handle, x, y) === 1;
+    return needsText ? null : elementAt(geometry);
+  });
+  return needsText ? withLiveGeometry(root, options, elementAt, true) : element;
 }
 
 // elementsFromPoint: the same geometry as elementFromPoint, every element

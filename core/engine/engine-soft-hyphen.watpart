@@ -1,0 +1,172 @@
+  ;; ---- Soft hyphens (CSS Text 4 §5.4, hyphens and hyphenate-character) ----
+  ;; A soft hyphen (U+00AD) allows a line to end after it, unless its text
+  ;; has hyphens: none. A line that ends there shows the hyphen at its end;
+  ;; elsewhere the character is invisible and has no advance, not even
+  ;; letter-spacing. hyphens: auto is manual here: Sandom has no
+  ;; hyphenation dictionary for any language, and the property asks for
+  ;; automatic breaks only in the languages that have one.
+  ;;
+  ;; The soft hyphen has a glyph of its own in the shaped pool. The line
+  ;; breakers show it when a line ends after it: the glyph takes the
+  ;; identifier and the advance of the hyphen of the primary face, so that
+  ;; the width of the line, the carets and paint read it as any other
+  ;; glyph. Each measure and each layout of the text hides it first.
+  ;; TEXT_RUN_OFFSET_HAS_LEADER has bit TEXT_RUN_SOFT_HYPHEN for a run that
+  ;; has one, so that other text pays one test.
+  (global $TEXT_RUN_SOFT_HYPHEN i32 (i32.const 0x02))
+
+  (func $softHyphenRunHas (param $runPtr i32) (result i32)
+    (i32.and (i32.load8_u (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_HAS_LEADER)))
+      (global.get $TEXT_RUN_SOFT_HYPHEN)))
+  (func $softHyphenRunMark (param $runPtr i32) (param $has i32)
+    (local $address i32)
+    (local.set $address (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_HAS_LEADER)))
+    (i32.store8 (local.get $address)
+      (i32.or
+        (i32.and (i32.load8_u (local.get $address)) (i32.xor (global.get $TEXT_RUN_SOFT_HYPHEN) (i32.const -1)))
+        (select (global.get $TEXT_RUN_SOFT_HYPHEN) (i32.const 0) (local.get $has)))))
+
+  ;; NODE_HYPHENATION of a text node, 24 bits (engine-constants.watpart).
+  (func $softHyphenStyle (param $nodePtr i32) (result i32)
+    (i32.or
+      (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_HYPHENATION)))
+      (i32.shl (i32.load16_u offset=1 (i32.add (local.get $nodePtr) (global.get $NODE_HYPHENATION))) (i32.const 8))))
+
+  ;; Whether the cluster of pool glyph $glyph of the run at $runPtr is a
+  ;; soft hyphen (C2 AD in UTF-8).
+  (func $softHyphenGlyph (param $runPtr i32) (param $glyph i32) (result i32)
+    (local $start i32)
+    (local.set $start (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_CLUSTER_START))))
+    (if (i32.gt_u (i32.add (local.get $start) (i32.const 2))
+          (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_LENGTH))))
+      (then (return (i32.const 0))))
+    (i32.eq (i32.load16_u align=1 (i32.add (local.get $start)
+      (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))) (i32.const 0xADC2)))
+
+  ;; The glyph of the hyphen of a text node in its primary face, and its
+  ;; advance in the units of the glyph pool, in $softHyphenAdvanceUnits:
+  ;; the first character of hyphenate-character, and for auto the hyphen
+  ;; U+2010, or the hyphen-minus in a face without it. -1 for an empty
+  ;; string, and for a face without the glyph.
+  (global $softHyphenAdvanceUnits (mut i32) (i32.const 0))
+  (global $softHyphenScratch (mut i32) (i32.const 0))
+  (func $softHyphenResolve (param $nodePtr i32) (result i32)
+    (local $style i32) (local $entry i32) (local $font i32) (local $scale i32) (local $glyph i32) (local $primary i32)
+    (global.set $softHyphenAdvanceUnits (i32.const 0))
+    (local.set $style (call $softHyphenStyle (local.get $nodePtr)))
+    (if (i32.and (local.get $style) (global.get $HYPHENATION_EMPTY)) (then (return (i32.const -1))))
+    (local.set $style (i32.and (local.get $style) (global.get $HYPHENATION_CODE_POINT)))
+    (local.set $primary (call $nodePrimaryFont (local.get $nodePtr)))
+    (local.set $entry (call $fontTableEntry (local.get $primary)))
+    (local.set $font (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR))))
+    (if (i32.eqz (local.get $font)) (then (return (i32.const -1))))
+    (call $fontApplyVariations (local.get $entry)
+      (f32.div (call $adjustedFontSize (local.get $nodePtr) (local.get $primary)) (f32.convert_i32_s (global.get $deviceScale)))
+      (i32.const 0) (call $nodeShapeContext (local.get $nodePtr)))
+    (local.set $glyph (call $softHyphenNominal (local.get $font)
+      (select (local.get $style) (i32.const 0x2010) (local.get $style))))
+    (if (i32.and (i32.lt_s (local.get $glyph) (i32.const 0)) (i32.eqz (local.get $style)))
+      (then (local.set $glyph (call $softHyphenNominal (local.get $font) (i32.const 0x2D)))))
+    (if (i32.lt_s (local.get $glyph) (i32.const 0)) (then (return (i32.const -1))))
+    (local.set $scale (i32.load (i32.add (local.get $entry) (global.get $FONT_TABLE_OFFSET_UPEM))))
+    (call $hb_font_set_scale (local.get $font) (local.get $scale) (local.get $scale))
+    (global.set $softHyphenAdvanceUnits (call $hb_font_get_glyph_h_advance (local.get $font) (local.get $glyph)))
+    (local.get $glyph))
+  (func $softHyphenNominal (param $font i32) (param $codePoint i32) (result i32)
+    (if (i32.eqz (global.get $softHyphenScratch))
+      (then (global.set $softHyphenScratch (call $hb_malloc (i32.const 4)))))
+    (if (i32.eqz (call $hb_font_get_nominal_glyph (local.get $font) (local.get $codePoint) (global.get $softHyphenScratch)))
+      (then (return (i32.const -1))))
+    (i32.load (global.get $softHyphenScratch)))
+
+  ;; Shows the hyphen at pool glyph $glyph.
+  (func $softHyphenShow (param $nodePtr i32) (param $glyph i32)
+    (local $hyphen i32)
+    (local.set $hyphen (call $softHyphenResolve (local.get $nodePtr)))
+    (if (i32.lt_s (local.get $hyphen) (i32.const 0)) (then (return)))
+    (i32.store16 (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_ID)) (local.get $hyphen))
+    (i32.store16 (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FONT)) (call $nodePrimaryFont (local.get $nodePtr)))
+    (i32.store (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)) (global.get $softHyphenAdvanceUnits))
+    (i32.store (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_OFFSET)) (i32.const 0))
+    (i32.store (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_Y_OFFSET)) (i32.const 0)))
+
+  ;; Hides pool glyph $glyph, a soft hyphen: the space glyph of the primary
+  ;; face, without an advance.
+  (func $softHyphenHide (param $nodePtr i32) (param $glyph i32)
+    (local $space i32)
+    (if (i32.eqz (i32.load (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)))) (then (return)))
+    (local.set $space (call $softHyphenNominal
+      (i32.load (i32.add (call $fontTablePtrFor (local.get $nodePtr)) (global.get $FONT_TABLE_OFFSET_HB_FONT_PTR))) (i32.const 0x20)))
+    (i32.store16 (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_ID))
+      (select (local.get $space) (i32.const 0) (i32.ge_s (local.get $space) (i32.const 0))))
+    (i32.store16 (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FONT)) (call $nodePrimaryFont (local.get $nodePtr)))
+    (i32.store (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_X_ADVANCE)) (i32.const 0)))
+
+  ;; Hides each soft hyphen of the text node $nodePtr.
+  (func $softHyphenHideRun (param $nodePtr i32) (param $runPtr i32)
+    (local $glyph i32) (local $end i32)
+    (if (i32.eqz (call $softHyphenRunHas (local.get $runPtr))) (then (return)))
+    (local.set $glyph (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_OFFSET))))
+    (local.set $end (i32.add (local.get $glyph) (i32.mul
+      (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_GLYPH_COUNT))) (global.get $SHAPED_GLYPH_ENTRY_SIZE))))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $glyph) (local.get $end)))
+      (if (call $softHyphenGlyph (local.get $runPtr) (local.get $glyph))
+        (then (call $softHyphenHide (local.get $nodePtr) (local.get $glyph))))
+      (local.set $glyph (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
+      (br $glyphs))))
+  ;; The same for the virtual glyphs [$from, $glyphCount) of the inline
+  ;; formatting context with the items [$itemOffset, $itemOffset +
+  ;; $itemCount).
+  (func $softHyphenHideItems (param $itemOffset i32) (param $itemCount i32) (param $mapBase i32) (param $from i32) (param $glyphCount i32)
+    (local $cursor i32) (local $item i32) (local $nodePtr i32) (local $runPtr i32) (local $glyph i32)
+    (block $found
+      (loop $items
+        (if (i32.ge_u (local.get $cursor) (local.get $itemCount)) (then (return)))
+        (local.set $item (call $inlineItemPtr (local.get $itemOffset) (local.get $cursor)))
+        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+        (br_if $items (i32.ne (i32.load8_u (i32.add (local.get $item) (global.get $INLINE_ITEM_OFFSET_KIND))) (global.get $INLINE_ITEM_KIND_TEXT)))
+        (br_if $items (i32.eqz (call $softHyphenRunHas (call $textRunPtrOf
+          (i32.load (i32.add (local.get $item) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX)))))))))
+    (block $done (loop $glyphs
+      (br_if $done (i32.ge_u (local.get $from) (local.get $glyphCount)))
+      (local.set $nodePtr (call $vGlyphTextNodePtr (local.get $mapBase) (local.get $from)))
+      (local.set $glyph (call $vGlyphPtr (local.get $mapBase) (local.get $from)))
+      (local.set $from (i32.add (local.get $from) (i32.const 1)))
+      (br_if $glyphs (i32.eqz (local.get $nodePtr)))
+      (local.set $runPtr (call $textRunPtrOf (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE))))
+      (br_if $glyphs (i32.eqz (call $softHyphenRunHas (local.get $runPtr))))
+      (if (call $softHyphenGlyph (local.get $runPtr) (local.get $glyph))
+        (then (call $softHyphenHide (local.get $nodePtr) (local.get $glyph))))
+      (br $glyphs))))
+
+  ;; The line end after pool glyph $glyph of the text node $nodePtr: shows
+  ;; its hyphen when the glyph is a soft hyphen that allows the break, and
+  ;; returns the glyph, else 0.
+  (func $softHyphenLineEnd (param $nodePtr i32) (param $glyph i32) (result i32)
+    (local $runPtr i32)
+    (local.set $runPtr (call $textRunPtrOf (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE))))
+    (if (i32.eqz (call $softHyphenRunHas (local.get $runPtr))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (i32.load16_u (i32.add (local.get $glyph) (global.get $SHAPED_GLYPH_OFFSET_FLAGS)))
+          (global.get $SHAPED_GLYPH_FLAG_BREAK_AFTER)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $softHyphenGlyph (local.get $runPtr) (local.get $glyph))) (then (return (i32.const 0))))
+    (call $softHyphenShow (local.get $nodePtr) (local.get $glyph))
+    (local.get $glyph))
+
+  ;; The advance in px that a break after pool glyph $glyph adds to a word
+  ;; of the min-content width: that of the hyphen of a soft hyphen, else 0.
+  (func $softHyphenWordPx (param $nodePtr i32) (param $runPtr i32) (param $glyph i32) (result f32)
+    (if (i32.eqz (call $softHyphenRunHas (local.get $runPtr))) (then (return (f32.const 0))))
+    (if (i32.eqz (call $softHyphenGlyph (local.get $runPtr) (local.get $glyph))) (then (return (f32.const 0))))
+    (drop (call $softHyphenResolve (local.get $nodePtr)))
+    (call $layoutAdvancePx (global.get $softHyphenAdvanceUnits)
+      (f32.div (call $usedFontSize (local.get $nodePtr))
+        (f32.convert_i32_u (i32.load (i32.add (call $fontTablePtrFor (local.get $nodePtr)) (global.get $FONT_TABLE_OFFSET_UPEM)))))))
+  (func $vGlyphSoftHyphenWordPx (param $mapBase i32) (param $virtualIdx i32) (result f32)
+    (local $nodePtr i32)
+    (local.set $nodePtr (call $vGlyphTextNodePtr (local.get $mapBase) (local.get $virtualIdx)))
+    (if (i32.eqz (local.get $nodePtr)) (then (return (f32.const 0))))
+    (call $softHyphenWordPx (local.get $nodePtr)
+      (call $textRunPtrOf (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE)))
+      (call $vGlyphPtr (local.get $mapBase) (local.get $virtualIdx))))

@@ -850,7 +850,7 @@
           (br_if $named (i32.or (call $htmlWhitespace (i32.load8_u (local.get $cursor))) (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 41))))
           (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
           (br $nameBytes)))
-        (local.set $attribute (call $findAttribute (global.get $sceneContentNode)
+        (local.set $attribute (call $sceneContentAttribute
           (i32.add (local.get $start) (i32.const 5)) (i32.sub (local.get $cursor) (i32.add (local.get $start) (i32.const 5)))))
         (if (i32.eqz (local.get $attribute)) (then (return (i32.const 0))))
         (local.set $pointer (i32.load offset=36 (local.get $attribute)))
@@ -965,6 +965,54 @@
     (call $sceneEmitCounterStyle (local.get $style) (i32.load offset=32 (local.get $record)))
     (i32.add (local.get $emitted) (i32.const 1)))
 
+  ;; The attribute names that attr() in the generated content of a document
+  ;; read, one time each: a change of one can change the text of a box,
+  ;; which no style shows (frames.watpart $frameAttributeRestyles). The
+  ;; root record of the document (cascade-scope.watpart $scopeRootRecord)
+  ;; owns the list at offset 80. An entry is the next entry at 0, the length
+  ;; at 4 and the bytes of the name at 8. The names stay for
+  ;; the life of the document; a name that no content reads any more costs a
+  ;; scene build. Whether content of the document of $node read [$name,
+  ;; +$length); 1 for a node without a document, which has no list:
+  (func $sceneContentReads (param $node i32) (param $name i32) (param $length i32) (result i32)
+    (local $entry i32)
+    (if (i32.eqz (i32.load offset=12 (local.get $node))) (then (return (i32.const 1))))
+    (local.set $entry (i32.load offset=272 (call $scopeNode (i32.load offset=12 (local.get $node)))))
+    (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
+    (local.set $entry (i32.load offset=80 (local.get $entry)))
+    (block $done (loop $names
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.eq (i32.load offset=4 (local.get $entry)) (local.get $length))
+        (then (if (call $htmlEqualInsensitive (i32.add (local.get $entry) (i32.const 8)) (local.get $length) (local.get $name) (local.get $length))
+          (then (return (i32.const 1))))))
+      (local.set $entry (i32.load (local.get $entry)))
+      (br $names)))
+    (i32.const 0))
+  ;; Frees the names that root record $record owns.
+  (func $sceneContentNamesRelease (param $record i32)
+    (local $entry i32) (local $next i32)
+    (local.set $entry (i32.load offset=80 (local.get $record)))
+    (i32.store offset=80 (local.get $record) (i32.const 0))
+    (block $done (loop $names
+      (br_if $done (i32.eqz (local.get $entry)))
+      (local.set $next (i32.load (local.get $entry)))
+      (call $free (local.get $entry))
+      (local.set $entry (local.get $next))
+      (br $names))))
+  ;; Attribute [$name, +$length) of $sceneContentNode, or 0, for generated
+  ;; content; its name joins the names that content of its document reads.
+  (func $sceneContentAttribute (param $name i32) (param $length i32) (result i32)
+    (local $record i32) (local $entry i32)
+    (if (i32.eqz (call $sceneContentReads (global.get $sceneContentNode) (local.get $name) (local.get $length)))
+      (then
+        (local.set $record (call $scopeRootRecord (i32.load offset=12 (global.get $sceneContentNode))))
+        (local.set $entry (call $allocate (i32.add (local.get $length) (i32.const 8))))
+        (i32.store (local.get $entry) (i32.load offset=80 (local.get $record)))
+        (i32.store offset=4 (local.get $entry) (local.get $length))
+        (memory.copy (i32.add (local.get $entry) (i32.const 8)) (local.get $name) (local.get $length))
+        (i32.store offset=80 (local.get $record) (local.get $entry))))
+    (call $findAttribute (global.get $sceneContentNode) (local.get $name) (local.get $length)))
+
   ;; The content function that starts [$pointer, $pointer + $available):
   ;; emits it and returns its length, or 0 when none starts there.
   ;; target-counter() and target-counters() read the counters at the
@@ -1006,7 +1054,7 @@
           (br_if $named (call $htmlWhitespace (i32.load8_u (local.get $name))))
           (local.set $name (i32.add (local.get $name) (i32.const 1)))
           (br $nameBytes)))
-        (local.set $attribute (call $findAttribute (global.get $sceneContentNode) (local.get $start0) (i32.sub (local.get $name) (local.get $start0))))
+        (local.set $attribute (call $sceneContentAttribute (local.get $start0) (i32.sub (local.get $name) (local.get $start0))))
         (if (local.get $attribute)
           (then (call $serializeEmit (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))))
           (else
@@ -1755,7 +1803,8 @@
   ;; pseudo-element's record; bit 4 an SVG
   ;; shape, text or text segment whose fill names a paint server, bit 8 one whose stroke
   ;; does, unless it is clip content, which paints no paint server
-  ;; ($sceneSvgClipTemplate). The host skips scene_resource_node /
+  ;; ($sceneSvgClipTemplate); bit 16 a textPath, whose path another element
+  ;; may hold. The host skips scene_resource_node /
   ;; scene_resource_layers / scene_svg_paint_server for a clear bit.
   (func $sceneHostBits (param $box i32) (result i32)
     (local $kind i32) (local $pseudo i32) (local $record i32)
@@ -1793,6 +1842,7 @@
           (then (local.set $bits (i32.const 1))))
         (local.set $store (call $sceneStore (local.get $node)))
         (local.set $tag (call $sceneSvgTag (local.get $node)))
+        (if (i32.eq (local.get $tag) (i32.const 26)) (then (local.set $bits (i32.or (local.get $bits) (i32.const 16)))))
         (if (i32.and (i32.and (i32.and (i32.ge_s (local.get $tag) (i32.const 1)) (i32.le_s (local.get $tag) (i32.const 9)))
               (i32.ne (local.get $tag) (i32.const 5)))
               (i32.eqz (call $sceneSvgClipBox
@@ -2095,22 +2145,140 @@
       (call $sceneContentMarks (i32.load offset=8 (local.get $info)) (i32.load offset=12 (local.get $info))))
     (local.get $level))
 
-  ;; Appends the ::before ($pseudoKind 1) or ::after (2) that
-  ;; $sceneGeneratedResolve resolved to $target, the element box $ownerBox
+  ;; The ::before and ::after of the display: contents elements of the
+  ;; build. Such an element has no box: its generated boxes stand among the
+  ;; children of the box that takes its content (CSS Display 3 §2.5). An
+  ;; entry (88 bytes) holds one that the item list names (items 7 and 8, the
+  ;; entry's number + 1): the 64 bytes of $sceneGeneratedInfo, the element's
+  ;; handle at 64, the pseudo kind at 72, whether the content has quotes at
+  ;; 76 and its text box at 80.
+  (global $sceneContentsEntries (mut i32) (i32.const 0))
+  (global $sceneContentsCount (mut i32) (i32.const 0))
+  (global $sceneContentsCapacity (mut i32) (i32.const 0))
+  ;; The info of the last $sceneContentsResolve, and whether its content
+  ;; has quotes.
+  (global $sceneContentsInfo (mut i32) (i32.const 0))
+  (global $sceneContentsQuoted (mut i32) (i32.const 0))
+  (func $sceneContentsEntry (param $number i32) (result i32)
+    (i32.add (global.get $sceneContentsEntries) (i32.mul (i32.sub (local.get $number) (i32.const 1)) (i32.const 88))))
+  ;; Resolves the ::before ($pseudoKind 1) or ::after (2) of contents
+  ;; element $index ($node) into $sceneContentsInfo and returns its level
+  ;; ($sceneGeneratedResolve), as its formatting parent makes it: an item of
+  ;; a flex, grid or math container is block-level. The info and the quote
+  ;; depth of the element whose children are listed stay as they are; the
+  ;; text takes its quotes when its box is filled
+  ;; ($sceneContentsQuotes).
+  (func $sceneContentsResolve (param $index i32) (param $node i32) (param $pseudoKind i32) (result i32)
+    (local $level i32) (local $info i32) (local $saved i32) (local $depth i32)
+    (if (i32.eqz (call $sceneGeneratesContent (local.get $node) (i32.const 8))) (then (return (i32.const 0))))
+    (local.set $info (call $sceneGeneratedInfoAt (local.get $pseudoKind)))
+    (local.set $saved (call $allocateTransient (i32.const 64)))
+    (memory.copy (local.get $saved) (local.get $info) (i32.const 64))
+    (local.set $depth (global.get $sceneQuoteDepth))
+    (local.set $level (call $sceneGeneratedResolve (local.get $index) (local.get $node) (local.get $pseudoKind)))
+    (global.set $sceneQuoteDepth (local.get $depth))
+    (if (local.get $level)
+      (then
+        (if (i32.eqz (global.get $sceneContentsInfo))
+          (then (global.set $sceneContentsInfo (call $allocate (i32.const 64)))))
+        (memory.copy (global.get $sceneContentsInfo) (local.get $info) (i32.const 64))
+        (global.set $sceneContentsQuoted (global.get $sceneContentQuoted))
+        (if (if (result i32) (i32.ne (i32.load (global.get $sceneContentsInfo)) (i32.const 8))
+              (then (call $sceneBlockified (local.get $index))) (else (i32.const 0)))
+          (then
+            (local.set $level (i32.const 3))
+            (i32.store (global.get $sceneContentsInfo) (call $sceneBlockify (i32.load (global.get $sceneContentsInfo))))
+            (i32.store offset=24 (global.get $sceneContentsInfo) (i32.const 3))))))
+    (memory.copy (local.get $info) (local.get $saved) (i32.const 64))
+    (local.get $level))
+  ;; The $sceneFlatLevels bit of level $level.
+  (func $sceneContentsMask (param $level i32) (result i32)
+    (select (i32.sub (local.get $level) (i32.const 1)) (i32.const 0) (local.get $level)))
+  ;; Resolves it into a new entry; its number + 1, or 0 for no generated
+  ;; content.
+  (func $sceneContentsPush (param $index i32) (param $node i32) (param $pseudoKind i32) (result i32)
+    (local $level i32) (local $grown i32) (local $capacity i32) (local $entry i32) (local $copy i32)
+    (local.set $level (call $sceneContentsResolve (local.get $index) (local.get $node) (local.get $pseudoKind)))
+    (if (global.get $errorKind) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $level))
+      (then
+        (call $sceneGeneratedPrune (call $handleForIndex (local.get $index)) (i32.const 0) (local.get $pseudoKind) (i32.const 0))
+        (return (i32.const 0))))
+    (call $sceneGeneratedPrune (call $handleForIndex (local.get $index)) (local.get $level) (local.get $pseudoKind)
+      (global.get $sceneContentsInfo))
+    (if (i32.eq (global.get $sceneContentsCount) (global.get $sceneContentsCapacity))
+      (then
+        (local.set $capacity (i32.add (i32.shl (global.get $sceneContentsCapacity) (i32.const 1)) (i32.const 8)))
+        (local.set $grown (call $allocate (i32.mul (local.get $capacity) (i32.const 88))))
+        (memory.copy (local.get $grown) (global.get $sceneContentsEntries) (i32.mul (global.get $sceneContentsCount) (i32.const 88)))
+        (call $free (global.get $sceneContentsEntries))
+        (global.set $sceneContentsEntries (local.get $grown))
+        (global.set $sceneContentsCapacity (local.get $capacity))))
+    (global.set $sceneContentsCount (i32.add (global.get $sceneContentsCount) (i32.const 1)))
+    (local.set $entry (call $sceneContentsEntry (global.get $sceneContentsCount)))
+    (memory.copy (local.get $entry) (global.get $sceneContentsInfo) (i32.const 64))
+    (i64.store offset=64 (local.get $entry) (call $handleForIndex (local.get $index)))
+    (i32.store offset=72 (local.get $entry) (local.get $pseudoKind))
+    (i32.store offset=76 (local.get $entry) (global.get $sceneContentsQuoted))
+    (i32.store offset=80 (local.get $entry) (i32.const -1))
+    ;; The text emits again with its quotes: a later resolution in the build
+    ;; can release the computed record that holds the value and the quotes.
+    (if (global.get $sceneContentsQuoted)
+      (then
+        (global.set $sceneCacheTaint (i32.const 1))
+        (local.set $copy (call $allocateTransient (i32.load offset=36 (local.get $entry))))
+        (memory.copy (local.get $copy) (i32.load offset=32 (local.get $entry)) (i32.load offset=36 (local.get $entry)))
+        (i32.store offset=32 (local.get $entry) (local.get $copy))
+        (if (i32.load offset=40 (local.get $entry))
+          (then
+            (local.set $copy (call $allocateTransient (i32.load offset=44 (local.get $entry))))
+            (memory.copy (local.get $copy) (i32.load offset=40 (local.get $entry)) (i32.load offset=44 (local.get $entry)))
+            (i32.store offset=40 (local.get $entry) (local.get $copy))))))
+    (global.get $sceneContentsCount))
+  ;; The level of entry number $number, 0 for 0.
+  (func $sceneContentsLevel (param $number i32) (result i32)
+    (if (i32.eqz (local.get $number)) (then (return (i32.const 0))))
+    (i32.load offset=24 (call $sceneContentsEntry (local.get $number))))
+  ;; Emits the quoted text of the contents element's generated box $child
+  ;; (or of the text box in it) at the quote depth where it stands in the
+  ;; tree: the boxes before it are filled.
+  (func $sceneContentsQuotes (param $child i32) (param $kind i32)
+    (local $number i32) (local $entry i32) (local $index i32)
+    (if (i32.eqz (global.get $sceneContentsCount)) (then (return)))
+    (if (i32.eq (i32.and (local.get $kind) (i32.const -2)) (i32.const 14))
+      (then (local.set $child (i32.load offset=32 (call $sceneBox (local.get $child)))))
+      (else (if (i32.ne (i32.and (local.get $kind) (i32.const -2)) (i32.const 4)) (then (return)))))
+    (local.set $number (global.get $sceneContentsCount))
+    (block $found (loop $entries
+      (if (i32.eqz (local.get $number)) (then (return)))
+      (local.set $entry (call $sceneContentsEntry (local.get $number)))
+      (br_if $found (i32.eq (i32.load offset=80 (local.get $entry)) (local.get $child)))
+      (local.set $number (i32.sub (local.get $number) (i32.const 1)))
+      (br $entries)))
+    (if (i32.eqz (i32.load offset=76 (local.get $entry))) (then (return)))
+    (local.set $index (i32.wrap_i64 (i64.load offset=64 (local.get $entry))))
+    (global.set $sceneQuotes (i32.load offset=40 (local.get $entry)))
+    (global.set $sceneQuotesLength (i32.load offset=44 (local.get $entry)))
+    (global.set $sceneContentDepth (global.get $sceneQuoteDepth))
+    (call $counterContentDepth (local.get $index) (i32.load offset=72 (local.get $entry)) (global.get $sceneQuoteDepth))
+    (call $sceneSetContentText (local.get $child)
+      (call $sceneContentText (call $scopeNode (local.get $index)) (i32.load offset=32 (local.get $entry)) (i32.load offset=36 (local.get $entry)))))
+
+  ;; Appends the ::before ($pseudoKind 1) or ::after (2) of $info
+  ;; ($sceneGeneratedInfo, or the entry of a contents element) to $target, the element box $ownerBox
   ;; or one of its anonymous runs: a box of kind 13 + $pseudoKind that holds
   ;; the text as a box of kind 3 + $pseudoKind, or for display: contents the
   ;; text box alone. All name $ownerBox as their owner and the element
   ;; $handle as their node and context. Content with images holds their
-  ;; image boxes among its text ($sceneGeneratedImageBoxes).
-  (func $sceneGeneratedBoxes (param $target i32) (param $ownerBox i32) (param $handle i64) (param $pseudoKind i32)
-    (local $info i32)
+  ;; image boxes among its text ($sceneGeneratedImageBoxes). Returns the
+  ;; text box.
+  (func $sceneGeneratedBoxes (param $target i32) (param $ownerBox i32) (param $handle i64) (param $pseudoKind i32) (param $info i32)
+    (result i32)
     (local $text i32)
     (local $wrapper i32)
     (local $box i32)
     (local $parent i32)
-    (local.set $info (call $sceneGeneratedInfoAt (local.get $pseudoKind)))
     (local.set $text (call $sceneNewBox (i32.add (i32.const 3) (local.get $pseudoKind)) (local.get $handle) (local.get $handle)))
-    (if (i32.eq (local.get $pseudoKind) (i32.const 2)) (then (global.set $sceneAfterTextBox (local.get $text))))
     (if (i32.load offset=28 (local.get $info))
       (then
         (call $counterContentTarget (i32.wrap_i64 (local.get $handle)) (local.get $pseudoKind) (local.get $text)
@@ -2135,7 +2303,8 @@
       (then (call $sceneGeneratedImageBoxes (local.get $parent) (local.get $text) (local.get $ownerBox) (local.get $handle)
         (local.get $pseudoKind) (i32.load offset=52 (local.get $info)) (i32.load offset=8 (local.get $info)) (i32.load offset=12 (local.get $info)))))
     (if (i32.ne (local.get $parent) (local.get $target))
-      (then (call $sceneAppendChild (local.get $target) (local.get $parent)))))
+      (then (call $sceneAppendChild (local.get $target) (local.get $parent))))
+    (local.get $text))
 
   ;; Whether computed store $store declares a transition list, which gives
   ;; its box SCENE_BOX_FLAG_TRANSITIONS.
@@ -2221,16 +2390,14 @@
     (i32.store offset=48 (local.get $box) (i32.sub (local.get $end) (local.get $start))))
 
   ;; Drops the bindings of the ::before ($pseudoKind 1) or ::after (2) of
-  ;; $handle that its boxes do not use: all of them at $level 0 (no
-  ;; generated content), its background layers' when it gets no box of
+  ;; $handle that its boxes do not use, from its $info
+  ;; ($sceneGeneratedInfo): all of them at $level 0 (no generated content), its background layers' when it gets no box of
   ;; kind 13 + $pseudoKind (display: contents, bare text), and its content
   ;; images' when its content has none.
-  (func $sceneGeneratedPrune (param $handle i64) (param $level i32) (param $pseudoKind i32)
-    (local $info i32)
+  (func $sceneGeneratedPrune (param $handle i64) (param $level i32) (param $pseudoKind i32) (param $info i32)
     (if (i32.eqz (global.get $resourcePseudoBindingCount)) (then (return)))
     (if (i32.eqz (local.get $level))
       (then (call $resourceUnbindPseudo (local.get $handle) (local.get $pseudoKind)) (return)))
-    (local.set $info (call $sceneGeneratedInfoAt (local.get $pseudoKind)))
     (if (i32.eq (i32.load (local.get $info)) (i32.const 8))
       (then (call $resourceUnbindRange (local.get $handle) (local.get $pseudoKind) (i32.const 1)
         (i32.sub (global.get $RESOURCE_USAGE_GENERATED) (i32.const 1)))))
@@ -3234,6 +3401,7 @@
     (local $target i32)
     (local $child i32)
     (local $node i32)
+    (local $info i32)
     (local.set $context (call $handleForIndex (local.get $index)))
     (local.set $contexts (call $allocateTransient (i32.mul (i32.add (global.get $sceneItemCount) (i32.const 1)) (i32.const 8))))
     (local.set $run (i32.const -1))
@@ -3267,7 +3435,10 @@
             (local.set $node (call $scopeNode (i32.wrap_i64 (local.get $handle))))
             (if (i32.eqz (local.get $depth))
               (then
-                (if (i32.eqz (call $sceneMemberInline (i32.wrap_i64 (local.get $handle)) (local.get $node))) (then (global.set $sceneMembersInline (i32.const 0))))))
+                ;; A contents element is the content it contributes.
+                (local.set $child (call $sceneFlatLevels (i32.wrap_i64 (local.get $handle))))
+                (if (i32.and (local.get $child) (i32.const 2)) (then (global.set $sceneMembersInline (i32.const 0))))
+                (if (i32.and (local.get $child) (i32.const 1)) (then (global.set $sceneMemberInFlow (i32.const 1))))))
             (call $sceneRecordExpansion (local.get $handle))
             (i64.store (i32.add (local.get $contexts) (i32.mul (local.get $depth) (i32.const 8))) (local.get $context))
             (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
@@ -3278,11 +3449,20 @@
             (local.set $context (i64.load (i32.add (local.get $contexts) (i32.mul (local.get $depth) (i32.const 8)))))))
         (if (i32.or (i32.eq (local.get $kind) (i32.const 7)) (i32.eq (local.get $kind) (i32.const 8)))
           (then
-            (if (i32.eq (i32.load offset=24 (call $sceneGeneratedInfoAt (i32.sub (local.get $kind) (i32.const 6)))) (i32.const 3))
+            ;; The element's own generated content, or an expansion's entry.
+            (local.set $info (if (result i32) (i32.wrap_i64 (local.get $handle))
+              (then (call $sceneContentsEntry (i32.wrap_i64 (local.get $handle))))
+              (else (call $sceneGeneratedInfoAt (i32.sub (local.get $kind) (i32.const 6))))))
+            (if (i32.eq (i32.load offset=24 (local.get $info)) (i32.const 3))
               (then (global.set $sceneMembersInline (i32.const 0)))
               (else (global.set $sceneMemberInFlow (i32.const 1))))
-            (call $sceneGeneratedBoxes (local.get $target) (local.get $boxIndex)
-              (call $handleForIndex (local.get $index)) (i32.sub (local.get $kind) (i32.const 6)))))
+            (local.set $child (call $sceneGeneratedBoxes (local.get $target) (local.get $boxIndex)
+              (if (result i64) (i32.wrap_i64 (local.get $handle)) (then (i64.load offset=64 (local.get $info)))
+                (else (call $handleForIndex (local.get $index))))
+              (i32.sub (local.get $kind) (i32.const 6)) (local.get $info)))
+            (if (i32.wrap_i64 (local.get $handle))
+              (then (i32.store offset=80 (local.get $info) (local.get $child)))
+              (else (if (i32.eq (local.get $kind) (i32.const 8)) (then (global.set $sceneAfterTextBox (local.get $child))))))))
         (local.set $position (i32.add (local.get $position) (i32.const 1)))
         (br $items)))
     (if (i32.and (global.get $sceneMemberOutOfLine) (i32.eqz (global.get $sceneMemberInFlow)))
@@ -3312,6 +3492,7 @@
           (then (call $sceneFillElement (local.get $child))))
         (if (i32.eq (local.get $kind) (i32.const 3))
           (then (call $sceneFillChildren (local.get $child))))
+        (call $sceneContentsQuotes (local.get $child) (local.get $kind))
         (if (global.get $errorKind) (then (return)))
         (local.set $child (i32.load offset=40 (call $sceneBox (local.get $child))))
         (br $children))))
@@ -3436,23 +3617,31 @@
   ;; one line across its element boundaries (CSS Text 3 §4.1.1): each run of
   ;; white space becomes one space, and the spaces at the start and at the
   ;; end of the text go ($sceneSvgTextTrimEnd). The segment's own record
-  ;; keeps its spaces (white-space: pre, $sceneBoxStyle). A tspan becomes an
-  ;; element box filled in place, so that the segments keep tree order;
-  ;; title, desc, metadata, script and the animation elements never
-  ;; render, nor does a tspan of no display. Any other element fails the
-  ;; build by name, and so does white-space that preserves spaces, or such
-  ;; text inside a use instance. The engine places the segments in text chunks
+  ;; keeps its spaces (white-space: pre, $sceneBoxStyle). A tspan, an a and a
+  ;; textPath become an element box filled in place, so that the segments
+  ;; keep tree order, unless they have no display. Text in a textPath
+  ;; becomes a segment for each grapheme cluster, as each takes its own
+  ;; place on the path. Any other element is no text content (SVG
+  ;; 2 §11.2) and draws nothing. White-space that preserves spaces, or such
+  ;; text inside a use instance, fails the build too. The engine places the
+  ;; segments in text chunks
   ;; (engine-block-grid.watpart $svgTextLayout).
+  ;; A segment box holds at 76 the address of its offset map: for each
+  ;; UTF-16 unit of its text, and its end, the UTF-16 offset in the node's
+  ;; data that gave it (a collapsed space: the first of its run).
   ;; $sceneSvgTextSpace is 1 while the collapsed text so far is empty or
-  ;; ends in a space; $sceneSvgTextLast is the last segment box with text.
-  (data (i32.const 0x036b0400) "serializeToScene: SVG <text> content takes character data and tspan elements, not <")
+  ;; ends in a space; $sceneSvgTextLast is the last segment box with text;
+  ;; $sceneSvgTextOnPath is 1 inside a textPath.
   (data (i32.const 0x036b0470) "serializeToScene: SVG <text> with child elements collapses white space; white-space pre, pre-wrap, pre-line and break-spaces are not supported there")
   (data (i32.const 0x036b0510) "serializeToScene: SVG <text> with child elements is not supported inside a use instance")
   (global $sceneSvgTextSpace (mut i32) (i32.const 1))
   (global $sceneSvgTextLast (mut i32) (i32.const -1))
+  (global $sceneSvgTextOnPath (mut i32) (i32.const 0))
   (func $sceneSvgTextContent (param $boxIndex i32) (param $node i32) (param $handle i64)
     (local $childIndex i32) (local $child i32) (local $type i32) (local $tag i32) (local $store i32)
     (local $pointer i32) (local $end i32) (local $output i32) (local $length i32) (local $byte i32) (local $box i32)
+    (local $start i32) (local $next i32) (local $onPath i32) (local $marks i32)
+    (local $map i32) (local $units i32) (local $source i32) (local $width i32)
     ;; A segment's text depends on all the text before it: no fill of the
     ;; content becomes a subtree cache entry.
     (global.set $sceneCacheTaint (i32.const 1))
@@ -3463,6 +3652,8 @@
           (call $sceneStoreScalar (local.get $store) (i32.const 0x03607490) (i32.const 10)) (i32.const 0x03607b30))
           (i32.const 1))
       (then (call $setError (i32.const 9) (i32.const 0x036b0470) (i32.const 148) (i32.const 0) (i32.const 0)) (return)))
+    (local.set $onPath (global.get $sceneSvgTextOnPath))
+    (if (i32.eq (call $sceneSvgTag (local.get $node)) (i32.const 26)) (then (global.set $sceneSvgTextOnPath (i32.const 1))))
     (local.set $childIndex (i32.load offset=20 (local.get $node)))
     (block $done (loop $children
       (br_if $done (i32.eqz (local.get $childIndex)))
@@ -3474,54 +3665,126 @@
           (local.set $pointer (i32.load offset=76 (local.get $child)))
           (local.set $end (i32.add (local.get $pointer) (i32.load offset=80 (local.get $child))))
           (local.set $output (call $allocateTransient (i32.load offset=80 (local.get $child))))
+          (local.set $map (call $allocateTransient (i32.shl (i32.add (i32.load offset=80 (local.get $child)) (i32.const 1)) (i32.const 2))))
           (local.set $length (i32.const 0))
+          (local.set $units (i32.const 0))
+          (local.set $source (i32.const 0))
           (block $collapsed (loop $bytes
             (br_if $collapsed (i32.ge_u (local.get $pointer) (local.get $end)))
             (local.set $byte (i32.load8_u (local.get $pointer)))
+            ;; The UTF-16 units of the scalar that starts at the byte.
+            (local.set $width (select (i32.const 0) (select (i32.const 2) (i32.const 1) (i32.ge_u (local.get $byte) (i32.const 0xf0)))
+              (i32.eq (i32.and (local.get $byte) (i32.const 0xc0)) (i32.const 0x80))))
+            (i32.store (i32.add (local.get $map) (i32.shl (local.get $units) (i32.const 2))) (local.get $source))
             (if (call $htmlWhitespace (local.get $byte))
               (then
                 (if (i32.eqz (global.get $sceneSvgTextSpace))
                   (then
                     (i32.store8 (i32.add (local.get $output) (local.get $length)) (i32.const 32))
                     (local.set $length (i32.add (local.get $length) (i32.const 1)))
+                    (local.set $units (i32.add (local.get $units) (i32.const 1)))
                     (global.set $sceneSvgTextSpace (i32.const 1)))))
               (else
+                (if (i32.eq (local.get $width) (i32.const 2))
+                  (then (i32.store offset=4 (i32.add (local.get $map) (i32.shl (local.get $units) (i32.const 2))) (local.get $source))))
+                (local.set $units (i32.add (local.get $units) (local.get $width)))
                 (i32.store8 (i32.add (local.get $output) (local.get $length)) (local.get $byte))
                 (local.set $length (i32.add (local.get $length) (i32.const 1)))
                 (global.set $sceneSvgTextSpace (i32.const 0))))
+            (local.set $source (i32.add (local.get $source) (local.get $width)))
             (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
             (br $bytes)))
-          (if (local.get $length)
+          (i32.store (i32.add (local.get $map) (i32.shl (local.get $units) (i32.const 2))) (local.get $source))
+          (if (i32.and (global.get $sceneSvgTextOnPath) (i32.ne (local.get $length) (i32.const 0)))
             (then
+              (local.set $marks (call $allocateTransient (i32.add (local.get $length) (i32.const 1))))
+              (call $inputGraphemeByteMarks (local.get $output) (local.get $length) (local.get $marks))))
+          (local.set $start (i32.const 0))
+          (block $split (loop $segments
+              (br_if $split (i32.ge_u (local.get $start) (local.get $length)))
+              (local.set $next (local.get $length))
+              (if (global.get $sceneSvgTextOnPath)
+                (then
+                  (local.set $next (local.get $start))
+                  (loop $cluster
+                    (local.set $next (i32.add (local.get $next) (i32.const 1)))
+                    (br_if $cluster (i32.eqz (i32.load8_u (i32.add (local.get $marks) (local.get $next))))))))
               (local.set $box (call $sceneNewBox (i32.const 2) (call $handleForIndex (local.get $childIndex)) (local.get $handle)))
               (i32.store offset=4 (call $sceneBox (local.get $box)) (i32.const 23))
-              (i32.store offset=44 (call $sceneBox (local.get $box)) (local.get $output))
-              (i32.store offset=48 (call $sceneBox (local.get $box)) (local.get $length))
+              (i32.store offset=44 (call $sceneBox (local.get $box)) (i32.add (local.get $output) (local.get $start)))
+              (i32.store offset=48 (call $sceneBox (local.get $box)) (i32.sub (local.get $next) (local.get $start)))
+              (i32.store offset=76 (call $sceneBox (local.get $box)) (local.get $map))
+              (local.set $map (i32.add (local.get $map) (i32.shl
+                (call $sceneUtf16Units (i32.add (local.get $output) (local.get $start)) (i32.sub (local.get $next) (local.get $start)))
+                (i32.const 2))))
+              (local.set $start (local.get $next))
               (call $sceneAppendChild (local.get $boxIndex) (local.get $box))
               (global.set $sceneSvgTextLast (local.get $box))
               ;; A pattern the segment paints is a template child of its own.
               (call $sceneSvgPatternTemplatesOwned (local.get $box) (local.get $node) (i32.const 9) (local.get $boxIndex))
-              (if (global.get $errorKind) (then (return)))))))
+              (if (global.get $errorKind) (then (return)))
+              (br $segments)))))
       (if (i32.eq (local.get $type) (i32.const 1))
         (then
           (local.set $tag (call $sceneSvgTag (local.get $child)))
-          (if (i32.eq (local.get $tag) (i32.const 22))
+          (if (i32.or (i32.eq (local.get $tag) (i32.const 22))
+                (i32.or (i32.eq (local.get $tag) (i32.const 25)) (i32.eq (local.get $tag) (i32.const 26))))
             (then
-              (if (call $sceneDisplay (local.get $child))
+              (if (call $sceneBoxDisplay (local.get $childIndex) (local.get $child))
                 (then
                   (local.set $box (call $sceneNewBox (i32.const 1) (call $handleForIndex (local.get $childIndex)) (local.get $handle)))
                   (call $sceneAppendChild (local.get $boxIndex) (local.get $box))
                   (call $sceneFillElement (local.get $box))
-                  (if (global.get $errorKind) (then (return))))))
-            (else
-              (if (i32.eqz (i32.and (i32.eq (local.get $tag) (i32.const -2))
-                    (call $serializeNameInList (i32.load offset=52 (local.get $child)) (i32.load offset=56 (local.get $child))
-                      (i32.const 0x03604200) (i32.const 96))))
-                (then
-                  (call $sceneSvgTextUnsupported (local.get $child))
-                  (return)))))))
+                  (if (global.get $errorKind) (then (return)))))))))
       (local.set $childIndex (i32.load offset=32 (local.get $child)))
-      (br $children))))
+      (br $children)))
+    (global.set $sceneSvgTextOnPath (local.get $onPath)))
+
+  ;; Takes the white space at the start and at the end of the text of
+  ;; character data alone in box $boxIndex, unless its white-space (of store
+  ;; $store) preserves it: they are the start and the end of its one line
+  ;; (CSS Text 3 §4.1.2).
+  (func $sceneSvgTextTrim (param $boxIndex i32) (param $store i32)
+    (local $box i32) (local $start i32) (local $end i32)
+    (if (i32.gt_s (call $sceneKeywordIndex (local.get $store)
+          (call $sceneStoreScalar (local.get $store) (i32.const 0x03607490) (i32.const 10)) (i32.const 0x03607b30))
+          (i32.const 1))
+      (then (return)))
+    (local.set $box (call $sceneBox (local.get $boxIndex)))
+    (local.set $start (i32.load offset=44 (local.get $box)))
+    (local.set $end (i32.add (local.get $start) (i32.load offset=48 (local.get $box))))
+    (block $done (loop $leading
+      (br_if $done (i32.ge_u (local.get $start) (local.get $end)))
+      (br_if $done (i32.eqz (call $htmlWhitespace (i32.load8_u (local.get $start)))))
+      (local.set $start (i32.add (local.get $start) (i32.const 1))) (br $leading)))
+    (block $done (loop $trailing
+      (br_if $done (i32.le_u (local.get $end) (local.get $start)))
+      (br_if $done (i32.eqz (call $htmlWhitespace (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
+      (local.set $end (i32.sub (local.get $end) (i32.const 1))) (br $trailing)))
+    (i32.store offset=44 (local.get $box) (local.get $start))
+    (i32.store offset=48 (local.get $box) (i32.sub (local.get $end) (local.get $start))))
+
+  ;; The units that $sceneSvgTextTrim took at the start of the text of box
+  ;; $box, SVG text of character data alone: the white space that the data
+  ;; of its text nodes starts with, when its text starts with none.
+  (func $sceneSvgTextTrimmed (param $box i32) (result i32)
+    (local $index i32) (local $node i32) (local $pointer i32) (local $end i32) (local $count i32)
+    (if (i32.eqz (i32.load offset=48 (local.get $box))) (then (return (i32.const 0))))
+    (if (call $htmlWhitespace (i32.load8_u (i32.load offset=44 (local.get $box)))) (then (return (i32.const 0))))
+    (local.set $index (call $svgTextLeafFirst (call $scopeNode (i32.wrap_i64 (i64.load offset=16 (local.get $box))))))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $node (call $scopeNode (local.get $index)))
+      (local.set $pointer (i32.load offset=76 (local.get $node)))
+      (local.set $end (i32.add (local.get $pointer) (i32.load offset=80 (local.get $node))))
+      (loop $bytes
+        (br_if $done (i32.eqz (call $htmlWhitespace (i32.load8_u (local.get $pointer)))))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (local.set $pointer (i32.add (local.get $pointer) (i32.const 1)))
+        (br_if $bytes (i32.lt_u (local.get $pointer) (local.get $end))))
+      (local.set $index (call $svgTextDataNode (i32.load offset=32 (local.get $node))))
+      (br $nodes)))
+    (local.get $count))
 
   ;; The text's last space goes: the end of its one line.
   (func $sceneSvgTextTrimEnd
@@ -3530,17 +3793,6 @@
       (then (return)))
     (local.set $box (call $sceneBox (global.get $sceneSvgTextLast)))
     (i32.store offset=48 (local.get $box) (i32.sub (i32.load offset=48 (local.get $box)) (i32.const 1))))
-
-  ;; Fails the build with the name of element $node, which SVG text
-  ;; content does not take.
-  (func $sceneSvgTextUnsupported (param $node i32)
-    (local $length i32) (local $output i32)
-    (local.set $length (i32.load offset=56 (local.get $node)))
-    (local.set $output (call $allocateTransient (i32.add (local.get $length) (i32.const 84))))
-    (memory.copy (local.get $output) (i32.const 0x036b0400) (i32.const 83))
-    (memory.copy (i32.add (local.get $output) (i32.const 83)) (i32.load offset=52 (local.get $node)) (local.get $length))
-    (i32.store8 (i32.add (local.get $output) (i32.add (local.get $length) (i32.const 83))) (i32.const 0x3e))
-    (call $setError (i32.const 9) (local.get $output) (i32.add (local.get $length) (i32.const 84)) (i32.const 0) (i32.const 0)))
 
   (func $sceneFillElementBodyContents (param $boxIndex i32)
     (local $box i32)
@@ -3618,16 +3870,16 @@
       (if (global.get $errorKind) (then (return)))
       (call $sceneSvgClipTemplate (local.get $boxIndex) (local.get $node))
       (return)))
-    ;; SVG text whose content has elements, and each tspan in it, takes its
+    ;; SVG text whose content has elements, and each tspan or a in it, takes its
     ;; content in tree order ($sceneSvgTextContent). The text starts the
     ;; white-space collapsing and ends it, and takes its mask or clip-path
     ;; template as a last child, as a shape does.
     (local.set $slot (call $sceneSvgTag (local.get $node)))
-    (if (i32.and (i32.eq (local.get $display) (i32.const 22))
-          (i32.or (i32.eq (local.get $slot) (i32.const 9)) (i32.eq (local.get $slot) (i32.const 22)))) (then
+    (if (i32.and (i32.eq (local.get $display) (i32.const 22)) (call $sceneSvgTextContentElement (local.get $node))) (then
       (i32.store offset=8 (local.get $box) (i32.or (i32.load offset=8 (local.get $box)) (local.get $flags)))
       (if (i32.eq (local.get $slot) (i32.const 9)) (then
         (global.set $sceneSvgTextSpace (i32.const 1))
+        (global.set $sceneSvgTextOnPath (i32.const 0))
         (global.set $sceneSvgTextLast (i32.const -1))))
       (call $sceneSvgTextContent (local.get $boxIndex) (local.get $node) (local.get $handle))
       (if (global.get $errorKind) (then (return)))
@@ -3652,8 +3904,8 @@
         (local.set $afterValueLength (global.get $sceneAfterValueLength))
         (local.set $afterQuotes (global.get $sceneAfterQuotes))
         (local.set $afterQuotesLength (global.get $sceneAfterQuotesLength))))
-    (call $sceneGeneratedPrune (local.get $handle) (local.get $beforeLevel) (i32.const 1))
-    (call $sceneGeneratedPrune (local.get $handle) (local.get $afterLevel) (i32.const 2))
+    (call $sceneGeneratedPrune (local.get $handle) (local.get $beforeLevel) (i32.const 1) (call $sceneGeneratedInfoAt (i32.const 1)))
+    (call $sceneGeneratedPrune (local.get $handle) (local.get $afterLevel) (i32.const 2) (call $sceneGeneratedInfoAt (i32.const 2)))
     (if (local.get $display)
       (then
         (if (i32.eq (i32.load (local.get $box)) (i32.const 18))
@@ -3680,8 +3932,12 @@
           (then
             ;; SVG text of character data alone carries its text and no
             ;; child boxes but the templates of the patterns its paint
-            ;; names ($sceneSvgPatternTemplates).
-            (call $sceneSetText (local.get $boxIndex) (call $sceneText (i32.const 6) (local.get $node) (i32.const 0) (i32.const 0)))
+            ;; names ($sceneSvgPatternTemplates). An instance has no item
+            ;; list: its text is that of the element it stands for.
+            (call $sceneSetText (local.get $boxIndex) (call $sceneText
+              (select (i32.const 2) (i32.const 6) (i32.eq (i32.load (call $sceneBox (local.get $boxIndex))) (i32.const 18)))
+              (local.get $node) (i32.const 0) (i32.const 0)))
+            (call $sceneSvgTextTrim (local.get $boxIndex) (local.get $store))
             (call $sceneClearChildren (local.get $boxIndex))
             (call $sceneSvgPatternTemplates (local.get $boxIndex) (local.get $node) (i32.const 9))
             (if (global.get $errorKind) (then (return)))
@@ -3700,7 +3956,7 @@
             (global.set $sceneQuotes (local.get $afterQuotes))
             (global.set $sceneQuotesLength (local.get $afterQuotesLength))
             (global.set $sceneContentDepth (global.get $sceneQuoteDepth))
-            (call $counterContentDepth (local.get $index) (global.get $sceneQuoteDepth))
+            (call $counterContentDepth (local.get $index) (i32.const 2) (global.get $sceneQuoteDepth))
             (call $sceneSetContentText (local.get $afterTextBox)
               (call $sceneContentText (local.get $node) (local.get $afterValue) (local.get $afterValueLength)))))
         ;; A block container's ::first-letter takes the first letter of
@@ -3733,14 +3989,19 @@
                   (i32.ne (local.get $slot) (i32.const 5)))
               (then
                 (call $sceneSvgPatternTemplates (local.get $boxIndex) (local.get $node) (local.get $slot))
+                (if (global.get $errorKind) (then (return)))
+                (call $sceneSvgMarkerTemplates (local.get $boxIndex) (local.get $node))
                 (if (global.get $errorKind) (then (return)))))
             ;; An element inside an svg whose mask names a <mask>, or whose
             ;; clip-path names a <clipPath>, takes its template as a last
             ;; child ($sceneSvgMaskTemplate, $sceneSvgClipTemplate): a shape
-            ;; (slots 1 to 8) or an image (21). A use takes them after its
+            ;; or a g (slots 1 to 8), an image (21), a marker template (23),
+            ;; a switch (24) or an a (25). A use takes them after its
             ;; expansion, above.
-            (if (i32.or (i32.and (i32.ge_s (local.get $slot) (i32.const 1)) (i32.le_s (local.get $slot) (i32.const 8)))
-                  (i32.eq (local.get $slot) (i32.const 21)))
+            (if (i32.or
+                  (i32.or (i32.and (i32.ge_s (local.get $slot) (i32.const 1)) (i32.le_s (local.get $slot) (i32.const 8)))
+                    (i32.eq (local.get $slot) (i32.const 21)))
+                  (i32.and (i32.ge_s (local.get $slot) (i32.const 23)) (i32.le_s (local.get $slot) (i32.const 25))))
               (then
                 (call $sceneSvgMaskTemplate (local.get $boxIndex) (local.get $node))
                 (if (global.get $errorKind) (then (return)))
@@ -4724,6 +4985,7 @@
     (call $sceneSvgInstanceReset)
     (call $sceneFirstLineReset)
     (global.set $sceneBoxCount (i32.const 0))
+    (global.set $sceneContentsCount (i32.const 0))
     (global.set $sceneQuoteDepth (i32.const 0))
     (global.set $sceneQueryContainerCount (i32.const 0))
     (global.set $sceneExpansionCount (i32.const 0))

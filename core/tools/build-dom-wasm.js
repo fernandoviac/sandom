@@ -204,7 +204,8 @@ async function sha256(text) {
 // that overlap silently clobber each other at instantiation. The
 // allocator's free lists and heap (memory.watpart) are written at run time,
 // so a segment inside them is overwritten as silently, and so is a segment
-// inside a fixed runtime buffer. A fixed runtime buffer declares its region
+// inside the first node table (nodes.watpart $slotTableBase) or inside a
+// fixed runtime buffer. A fixed runtime buffer declares its region
 // as a pair of globals: `(global $NAME_BUFFER i32 (i32.const A))` and
 // `(global $NAME_CAPACITY i32 (i32.const BYTES))`. A `_BUFFER` global
 // without a capacity is a record field offset, not a region.
@@ -221,16 +222,18 @@ function assertDataSegmentsDisjoint(source) {
     segments.push({ start, end: start + length });
   }
   const constant = (name) => {
-    const match = new RegExp(`\\(global \\$${name} i32 \\(i32\\.const (0x[0-9a-fA-F]+|\\d+)\\)\\)`).exec(source);
+    const match = new RegExp(`\\(global \\$${name} (?:i32|\\(mut i32\\)) \\(i32\\.const (0x[0-9a-fA-F]+|\\d+)\\)\\)`).exec(source);
     if (match === null) {
       throw new Error(`Allocator global $${name} is missing from the core source; the data-segment check reads the reserved regions from it`);
     }
     return Number(match[1]);
   };
   const freeListBase = constant("freeListBase");
+  const slotTableBase = constant("slotTableBase");
   const reserved = [
     { name: "allocator free lists", start: freeListBase, end: freeListBase + constant("freeListClassCount") * 4 },
     { name: "allocator heap", start: constant("heapBase"), end: constant("heapLimit") },
+    { name: "node table", start: slotTableBase, end: slotTableBase + (constant("maximumNodeCount") + 1) * constant("slotSize") },
   ];
   const bufferPattern = /\(global \$([A-Z0-9_]+)_BUFFER i32 \(i32\.const (0x[0-9a-fA-F]+|\d+)\)\)/g;
   for (const [, stem, start] of source.matchAll(bufferPattern)) {

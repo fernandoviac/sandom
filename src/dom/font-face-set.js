@@ -299,6 +299,17 @@ export function createFontFaceSet({ document, core, fontPending, system, CSSStyl
     checkQueued = true;
     queueMicrotask(check);
   };
+  // Settles when the faces that a frame of the document needs are loaded or
+  // failed (font_face_set_frame_wait).
+  const frameFacesSettled = async () => {
+    for (let laidOut = 0; !system.fontsReleased && !core.documentDisposed(document);) {
+      const wait = core.status("font_face_set_frame_wait", document._coreHandle, fontPending.size, laidOut);
+      if (wait === 0) return;
+      if (wait === FONT_FACE_SET_LOADING) await Promise.allSettled([...fontPending]);
+      else layOut();
+      laidOut = wait === FONT_FACE_SET_LAYOUT ? 1 : 0;
+    }
+  };
   const set = new FontFaceSet();
   // The event handler attributes (HTML, 8.1.8.1): one listener for each
   // type, added when a handler is first set, runs the current handler.
@@ -433,6 +444,9 @@ export function createFontFaceSet({ document, core, fontPending, system, CSSStyl
     // document stops loading).
     _update() {
       update(false);
+    },
+    _frameFacesSettled() {
+      return frameFacesSettled();
     },
     // Reads the core state of each face and settles its loaded promise
     // once it is loaded or failed. The style system calls it at each

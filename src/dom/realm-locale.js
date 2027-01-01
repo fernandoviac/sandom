@@ -5,7 +5,7 @@
 // so changes from machine to machine (docs/specifications/host-boundary.md,
 // "Classic-script session").
 //
-//   installRealmDefaultLocale(target, locale);
+//   installRealmDefaultLocale(target, () => locale);
 //
 // It changes the realm's own intrinsics, and only on a document's realm
 // (`target` is not the host's global object): each `Intl` service
@@ -31,7 +31,7 @@ export function installRealmDefaultLocale(target, locale) {
   const intl = target.Intl;
   if (intl === undefined) return;
   const withLocale = (argumentsList) =>
-    argumentsList[0] === undefined ? [locale, ...argumentsList.slice(1)] : argumentsList;
+    argumentsList[0] === undefined ? [locale(), ...argumentsList.slice(1)] : argumentsList;
   for (const name of INTL_SERVICES) {
     const Service = intl[name];
     if (typeof Service !== "function") continue;
@@ -66,7 +66,7 @@ export function installRealmDefaultLocale(target, locale) {
   if (typeof localeCompare === "function") {
     Object.defineProperty(stringPrototype, "localeCompare", {
       value: {
-        localeCompare(that, locales = locale, ...rest) {
+        localeCompare(that, locales = locale(), ...rest) {
           return Reflect.apply(localeCompare, this, [that, locales, ...rest]);
         },
       }.localeCompare,

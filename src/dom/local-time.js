@@ -46,6 +46,13 @@ function formatter(timeZone) {
   return entry;
 }
 
+// `document.lastModified` for the time `epoch`, by default the time of the
+// document now: "MM/DD/YYYY hh:mm:ss" in the time zone that its scripts have.
+export function lastModifiedText(document, epoch = fixDocumentClock(document).epochNow()) {
+  const parts = Object.fromEntries(formatter(document._timeZone).formatToParts(epoch).map(({ type, value }) => [type, value.padStart(2, "0")]));
+  return `${parts.month}/${parts.day}/${parts.year.padStart(4, "0")} ${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
 // The document's local date and time now, as the milliseconds of that
 // date and time read as UTC: the numbers of the date and time inputs. The
 // time is `clock`'s, by default the document's clock, which a read fixes.

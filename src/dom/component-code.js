@@ -56,6 +56,32 @@ export function enterComponentCode(document, callback, thisArgument, argumentsLi
   }
 }
 
+// Calls `callback()` as code of `document`, and returns its result: a host
+// that runs a script or a function of the page outside a task of the
+// document, such as a debugger's expression. An exception of a listener that
+// the call reaches, and a promise that it leaves rejected, then belong to
+// the document. An exception of the call itself goes to the caller.
+export function runAsDocumentCode(document, callback) {
+  return enterComponentCode(document, callback, undefined, []);
+}
+
+// Calls `callback` as host code. The engine's own work starts here when page
+// code can cause it: a frame that a mutation of the page schedules, and GPU
+// work that a later frame waits for. As component code, each GPU wait of
+// that work would settle in a task of the document (webgpu-facade.js
+// callAsync), and the document's tasks wait for the frame that waits.
+export function leaveComponentCode(callback) {
+  if (componentCodeDocument() === null) return callback();
+  if (asyncContext !== null) return asyncContext.run(null, callback);
+  const previousDocument = synchronousDocument;
+  synchronousDocument = null;
+  try {
+    return callback();
+  } finally {
+    synchronousDocument = previousDocument;
+  }
+}
+
 // HTML "report an exception" for page code of `document`: the document's
 // reporter (a document with scripts fires the page's error event first,
 // then tells its host; src/dom/scripts.js), else the realm's reportError.

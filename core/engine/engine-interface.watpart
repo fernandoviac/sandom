@@ -11,16 +11,16 @@
   (func (export "trap_value") (result i32) (global.get $trapValue))
   (func (export "trap_limit") (result i32) (global.get $trapLimit))
   ;; ---- Node capacity ---------------------------------------------------
-  ;; The initial map holds 1671 layout nodes in fixed regions (the layout
-  ;; buffer's 1024-byte records; the side tables hold 2251 rows). A scene with
+  ;; The initial map holds 1527 layout nodes in fixed regions (the layout
+  ;; buffer's 1120-byte records; the side tables hold 2251 rows). A scene with
   ;; more nodes moves every per-node table into one block from the shared
   ;; allocator (the DOM core's, reached through the HarfBuzz import),
   ;; copies the persistent state across, rebases the layout buffer's
   ;; absolute child pointers, and doubles at least. Caches are dropped.
   ;; Chrome has no node limit; neither does this engine now.
   ;; The initial capacity: LAYOUT_BUFFER_SIZE / NODE_SIZE of the fixed map
-  ;; (layout.js verifies it at load).
-  (global $nodeCapacity (mut i32) (i32.const 1671))
+  ;; (test/frame-pipeline/engine_test.js verifies it).
+  (global $nodeCapacity (mut i32) (i32.const 1527))
   (global $nodeTablesBlock (mut i32) (i32.const 0))
   ;; The byte length of the block at $nodeTablesBlock, and the bytes from
   ;; its start to the end of the last table that node_tables_reserve placed
@@ -1008,6 +1008,31 @@
     (i32.store (i32.add (local.get $entryPtr) (global.get $FONT_DECORATION_OFFSET_STRIKEOUT_THICKNESS))
       (i32.mul (local.get $strikeoutThickness) (global.get $FONT_UNIT_SUBDIVISION))))
 
+  ;; The allocated block of the image table, 0 while it is in the fixed map.
+  (global $imageTableBlock (mut i32) (i32.const 0))
+  ;; Makes the image table hold at least $entries entries. Returns 0, with
+  ;; the table unchanged, past IMAGE_TABLE_MAX_ENTRIES or when the allocator
+  ;; refuses.
+  (func $imageTableEnsure (param $entries i32) (result i32)
+    (local $capacity i32) (local $block i32) (local $used i32)
+    (if (i32.le_u (local.get $entries) (global.get $IMAGE_TABLE_CAPACITY)) (then (return (i32.const 1))))
+    (if (i32.gt_u (local.get $entries) (global.get $IMAGE_TABLE_MAX_ENTRIES)) (then (return (i32.const 0))))
+    (local.set $capacity (global.get $IMAGE_TABLE_CAPACITY))
+    (loop $double
+      (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+      (br_if $double (i32.lt_u (local.get $capacity) (local.get $entries))))
+    (local.set $block (call $hb_malloc (i32.mul (local.get $capacity) (global.get $IMAGE_TABLE_ENTRY_SIZE))))
+    (if (i32.eqz (local.get $block)) (then (return (i32.const 0))))
+    (local.set $used (i32.mul (global.get $IMAGE_TABLE_CAPACITY) (global.get $IMAGE_TABLE_ENTRY_SIZE)))
+    (memory.copy (local.get $block) (global.get $IMAGE_TABLE_BASE) (local.get $used))
+    (memory.fill (i32.add (local.get $block) (local.get $used)) (i32.const 0)
+      (i32.sub (i32.mul (local.get $capacity) (global.get $IMAGE_TABLE_ENTRY_SIZE)) (local.get $used)))
+    (if (global.get $imageTableBlock) (then (call $hb_free (global.get $imageTableBlock))))
+    (global.set $imageTableBlock (local.get $block))
+    (global.set $IMAGE_TABLE_BASE (local.get $block))
+    (global.set $IMAGE_TABLE_CAPACITY (local.get $capacity))
+    (i32.const 1))
+
   ;; Registers a decoded image's intrinsic size at a JS-picked index (see
   ;; IMAGE_TABLE's doc comment above for why the caller, not the engine,
   ;; picks the index). Pixels never enter WASM memory — src/images.js
@@ -1020,13 +1045,16 @@
     (param $index i32) (param $width i32) (param $height i32)
     (param $defaultSized i32) (param $ratio f32)
     (local $entryPtr i32) (local $flags i32)
-    (if (i32.ge_u (local.get $index) (global.get $IMAGE_TABLE_MAX_ENTRIES))
+    (if (i32.eqz (call $imageTableEnsure (i32.add (local.get $index) (i32.const 1))))
       (then (unreachable)))
     (local.set $entryPtr (i32.add (global.get $IMAGE_TABLE_BASE)
       (i32.mul (local.get $index) (global.get $IMAGE_TABLE_ENTRY_SIZE))))
     (local.set $flags (select (global.get $IMAGE_FLAG_DEFAULT_SIZED) (i32.const 0) (local.get $defaultSized)))
+    (local.set $flags (i32.or (local.get $flags) (global.get $IMAGE_FLAG_REGISTERED)))
     ;; A replaced box's natural size is a layout input outside the node
-    ;; records, so a changed entry ends whole-pass reuse.
+    ;; records, so a changed entry ends whole-pass reuse, and the layout and
+    ;; measure records of the layout() calls so far. A record that shows the
+    ;; index for the first time has a generation of its own.
     (if (i32.or
           (i32.or
             (i32.ne (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_WIDTH))) (local.get $width))
@@ -1034,7 +1062,10 @@
           (i32.or
             (f32.ne (f32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_RATIO))) (local.get $ratio))
             (i32.ne (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_FLAGS))) (local.get $flags))))
-      (then (global.set $layoutPassRecorded (i32.const 0))))
+      (then
+        (global.set $layoutPassRecorded (i32.const 0))
+        (if (i32.load (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_FLAGS)))
+          (then (global.set $imageSizesInvocationGen (global.get $layoutInvocationGen))))))
     (i32.store (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_WIDTH)) (local.get $width))
     (i32.store (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_HEIGHT)) (local.get $height))
     (f32.store (i32.add (local.get $entryPtr) (global.get $IMAGE_TABLE_OFFSET_RATIO)) (local.get $ratio))

@@ -1,6 +1,8 @@
 // Standards-shaped wrappers for the Sandom DOM WebAssembly core. The core owns
 // tree, style, and layout state; serialize.js publishes its engine records.
 
+import { installAnchorText, installBaseAddress, installHyperlinkMembers } from "./hyperlink-elements.js";
+import { frameElementsChanged } from "./frame-content.js";
 import { concealHostState, defineHostSlots } from "./host-slots.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 import { createStyle } from "./style.js";
@@ -24,7 +26,7 @@ import { SandomViewport, scrollBindingRuntime } from "./viewport.js";
 import { installElementScrollBindings, recordInstalledBinding } from "./dom-bindings.generated.js";
 import { documentScrollingElement, elementScrollRead, elementScrollSource, scrollRead, scrollStore, scrollRequest, scrollState } from "./scroll-core.js";
 import * as layoutGetters from "./layout-getters.js";
-import { svgGraphicsRuntime } from "./svg-geometry.js";
+import { svgGeometryRuntime, svgGraphicsRuntime } from "./svg-geometry.js";
 import { scheduleMutationObservers } from "./mutation-observer.js";
 import {
   parseHTMLDocument,
@@ -73,7 +75,7 @@ import {
   installDocumentTypeBindings, installElementBindings, installHTMLElementBindings, installNodeBindings,
   installProcessingInstructionBindings, installShadowRootBindings, installSVGElementBindings, installTemplateBindings,
   installElementAnimationBindings, installElementGeometryBindings, installDocumentGeometryBindings, installCanvasResourceBindings,
-  installHTMLElementGeometryBindings, installSVGGraphicsBindings,
+  installHTMLElementGeometryBindings, installSVGGeometryBindings, installSVGGraphicsBindings,
   installDocumentAnimationBindings,
   installParentNodeBindings, installChildNodeBindings, installElementSiblingBindings, installSlottableBindings,
   installElementInlineStyleBindings,
@@ -115,6 +117,7 @@ import { SDRange, SDSelection } from "./selection.js";
 import { cssNamespaceFor } from "./highlights.js";
 import { blurBeforeRemoval, focusAttributeChanged, queueTopLayerTask, requestSubmit, runInputActivation, scheduleFocusFixup, withFocusGeometry } from "./input-activation.js";
 import { withLiveGeometry } from "./live-geometry.js";
+import { lastModifiedText } from "./local-time.js";
 import { inputControlRuntime } from "./input-controls.js";
 import { installConstraintValidationBindings, installElementInternalsFormBindings } from "./constraint-validation.js";
 import { elementLabels, elementWrapper, HTMLCollection, installFormDomBindings, liveCollection, NodeList } from "./form-dom.js";
@@ -200,6 +203,7 @@ const CALLBACK_NOTIFY_TEXT = layoutConstant("CALLBACK_NOTIFY_TEXT");
 const CALLBACK_NOTIFY_PROPERTY = layoutConstant("CALLBACK_NOTIFY_PROPERTY");
 const CALLBACK_NOTIFY_STATE = layoutConstant("CALLBACK_NOTIFY_STATE");
 // The mutation kinds of the render surface and the document session gate.
+const CALLBACK_NOTIFY_STYLE = layoutConstant("CALLBACK_NOTIFY_STYLE");
 const CALLBACK_NOTIFY_KINDS = new Map([
   [CALLBACK_NOTIFY_STRUCTURE, "structure"],
   [layoutConstant("CALLBACK_NOTIFY_ATTRIBUTE"), "attribute"],
@@ -271,6 +275,19 @@ export function processDocumentAutofocus(document) {
   return element;
 }
 
+// Moves the focus of `document` as Tab does, or as Shift+Tab with
+// `backward`: from the focused element, or with `fromEdge` from the start or
+// the end of the document. Returns whether an element took the focus; none
+// does past the last one.
+export function moveSequentialFocus(document, { backward = false, fromEdge = false } = {}) {
+  if (document.documentElement === null) return false;
+  const element = withLiveGeometry(document.documentElement, undefined, ({ core, handle }) =>
+    withFocusGeometry(core, handle, () =>
+      core.wrapperFor(core.handle("input_focus_sequential", document._coreHandle, backward ? 1 : 0, fromEdge ? 1 : 0))));
+  element?.focus();
+  return element !== null;
+}
+
 function elementsByTagName(root, qualifiedName) {
   const name = String(qualifiedName);
   return collection(
@@ -334,8 +351,8 @@ function ensureNode(value) {
 }
 
 // The mutation record a callback record notifies, in the shape of a
-// MutationRecord (src/dom/document-session.js and src/dom/scripts.js read
-// it).
+// MutationRecord (src/dom/scripts.js reads it), with `hadValue` in place of
+// the old value.
 function mutationRecordOf(record, target, relatedA, relatedB) {
   if (record.notify === CALLBACK_NOTIFY_STRUCTURE) {
     return {
@@ -347,13 +364,13 @@ function mutationRecordOf(record, target, relatedA, relatedB) {
       nextSibling: record.nextNode,
     };
   }
-  if (record.notify === CALLBACK_NOTIFY_TEXT) return { type: "characterData", target, oldValue: record.oldValue };
+  if (record.notify === CALLBACK_NOTIFY_TEXT) return { type: "characterData", target };
   return {
     type: "attributes",
     target,
     attributeName: record.name,
     attributeNamespace: relatedA?.namespaceURI ?? null,
-    oldValue: record.oldValue,
+    hadValue: record.hadValue,
   };
 }
 
@@ -656,6 +673,8 @@ export class SDNode extends SDEventTarget {
     if (effects & CALLBACK_EFFECT_RESTYLE) document?._styleSystem?.reconcileSoon();
     scheduleMutationObservers(this._domCore);
     if (effects & CALLBACK_EFFECT_SCRIPT_STEPS) document?._scriptProcessing?.mutation(this, effects, record);
+    const frames = document?._environmentOptions?.frames;
+    if (frames !== undefined && record !== null) frameElementsChanged(frames, this, record);
     if (effects & CALLBACK_EFFECT_IMAGE_ATTRIBUTE) imageAttributeChanged(this, record.attributeName);
     if (effects & CALLBACK_EFFECT_FOCUS_ATTRIBUTE) focusAttributeChanged(this, record.attributeName);
     if (effects & CALLBACK_EFFECT_POPOVER_ATTRIBUTE) popoverAttributeChanged(this);
@@ -738,6 +757,10 @@ export class SDNode extends SDEventTarget {
       if (effects & CALLBACK_EFFECT_SELECTION) target._mutationDocument()?.getSelection()?._takeChange();
       if (effects & CALLBACK_EFFECT_SURFACE_CONNECT) target._renderSurface?._connectSubtree(relatedA);
       if (record.notify === CALLBACK_NOTIFY_NONE) continue;
+      if (record.notify === CALLBACK_NOTIFY_STYLE) {
+        target._notifyMutation("style");
+        continue;
+      }
       if (record.notify === CALLBACK_NOTIFY_PROPERTY) {
         target._notifyMutation("property");
         continue;
@@ -1072,7 +1095,7 @@ export const SDElement = createElementInterface(class SDElement extends SDNode {
 
 
   // Pointer Events 3 §10.1, §10.2 and hasPointerCapture: the core decides
-  // (input_pointer_capture_begin), through the input controller of the
+  // (input_pointer_capture), through the input controller of the
   // element's document (src/dom/input-controller.js); a document without
   // one has no host pointer, and state 0 answers for its mouse.
   setPointerCapture(pointerId) {
@@ -1566,8 +1589,8 @@ function pointerCapture(element, pointerId, release) {
     controller.capture(element, pointerId, release);
     return;
   }
-  // Without host input no capture batch begins: the steps terminate or throw.
-  element._domCore.status("input_pointer_capture_begin", 0n, element._coreHandle, pointerId, release ? 1 : 0);
+  // Without host input the steps terminate or throw.
+  element._domCore.status("input_pointer_capture", 0n, element._coreHandle, pointerId, release ? 1 : 0);
 }
 
 function webIDLDouble(value) {
@@ -1631,7 +1654,16 @@ export const SDHTMLImageElement = createElementInterface(class SDHTMLImageElemen
 
 export const SDHTMLSourceElement = createElementInterface(class SDHTMLSourceElement extends SDHTMLElement {}, "html");
 
-export const SDHTMLIFrameElement = createElementInterface(class SDHTMLIFrameElement extends SDHTMLElement {}, "html");
+// The host makes the document of an iframe (docs/specifications/
+// component-environment.md, `frames`).
+export const SDHTMLIFrameElement = createElementInterface(class SDHTMLIFrameElement extends SDHTMLElement {
+  get contentDocument() {
+    return this.ownerDocument._environmentOptions?.frames?.contentDocument(this) ?? null;
+  }
+  get contentWindow() {
+    return this.ownerDocument._environmentOptions?.frames?.contentWindow(this) ?? null;
+  }
+}, "html");
 
 // A walker's core record lives as long as the walker, or until a disposal
 // frees the document of its root or its current node, whose references the
@@ -1978,6 +2010,24 @@ export class SDDocument extends SDNode {
     if (this._domCore.status("document_visibility_set", this._coreHandle, Number(state === "hidden")) === 0) return;
     dispatchNativeEvent(this, createEvent("visibilitychange", { bubbles: true }));
   }
+  // The cookies of the document's address, which its host keeps
+  // (environment.cookies). A document without them is cookie-averse (HTML,
+  // "document.cookie"): it has no cookie and stores none.
+  get cookie() {
+    return this._environmentOptions?.cookies?.read() ?? "";
+  }
+  set cookie(value) {
+    this._environmentOptions?.cookies?.store(String(value).toWellFormed());
+  }
+  // The address of the document that led to this one (environment.referrer).
+  get referrer() {
+    return this._environmentOptions?.referrer ?? "";
+  }
+  // The date of the document's file (environment.lastModified), or the date
+  // now for a document whose host knows none.
+  get lastModified() {
+    return lastModifiedText(this, this._environmentOptions?.lastModified);
+  }
   get currentScript() {
     return documentCurrentScript(this);
   }
@@ -2138,6 +2188,7 @@ Object.defineProperty(DOMParser.prototype, Symbol.toStringTag, { value: "DOMPars
 
 export const additionalElementInterfaces = createAdditionalElementInterfaces(SDElement, SDHTMLElement, SDSVGElement);
 installSVGGraphicsBindings(svgGraphicsRuntime, additionalElementInterfaces.SVGGraphicsElement.prototype);
+installSVGGeometryBindings(svgGeometryRuntime, additionalElementInterfaces.SVGGeometryElement.prototype);
 Object.defineProperty(additionalElementInterfaces.HTMLLIElement.prototype, "value",
   reflectNumericValue(layoutConstant("NUMERIC_VALUE_LIST_ITEM"), webIDLLong));
 Object.defineProperty(additionalElementInterfaces.HTMLMeterElement.prototype, "value",
@@ -2424,6 +2475,11 @@ for (const constructor of [SDHTMLAnchorElement, additionalElementInterfaces.HTML
   additionalElementInterfaces.HTMLLinkElement]) {
   installRelListBindings(relListRuntime, constructor.prototype);
 }
+// The address of a hyperlink and of a base (hyperlink-elements.js).
+installHyperlinkMembers(SDHTMLAnchorElement.prototype);
+installHyperlinkMembers(additionalElementInterfaces.HTMLAreaElement.prototype);
+installAnchorText(SDHTMLAnchorElement.prototype);
+installBaseAddress(additionalElementInterfaces.HTMLBaseElement.prototype);
 // The reflected IDL attributes of the "reflections" binding
 // (dom-interfaces.json).
 installAttributeReflections({

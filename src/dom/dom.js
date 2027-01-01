@@ -27,6 +27,7 @@ export { createInputWindow, evaluateComponentModule } from "./input-preprocessor
 export { DOMParser, SDDocument as SandomDocument } from "./node.js";
 export { createSandomDOM } from "./sandom-dom.js";
 export { runDueDocumentTasks } from "./scripts.js";
+export { leaveComponentCode, runAsDocumentCode } from "./component-code.js";
 export { settleInDocumentTask } from "./realm-host-completions.js";
 export { caretRectangle, selectionRectangles } from "./geometry.js";
 // Public Sandom DOM facade. This module owns document construction,

@@ -1,4 +1,5 @@
 import { buildGeometry } from "./geometry.js";
+import { DOMRectReadOnly } from "./geometry-interfaces.js";
 import {
   createIntersectionObserverClass,
   createResizeObserverClass,
@@ -32,19 +33,6 @@ function outputNumbers(core, operation, count) {
 function logicalSize(inlineSize, blockSize) {
   return Object.freeze([Object.freeze({ inlineSize, blockSize })]);
 }
-function rectangle(x, y, width, height) {
-  return Object.freeze({
-    x,
-    y,
-    width,
-    height,
-    top: y,
-    right: x + width,
-    bottom: y + height,
-    left: x,
-  });
-}
-
 
 // The entries of a rendering checkpoint, as the core gathers them
 // (rendering_observer_gather): RENDERING_GATHER_* and RENDERING_*_ENTRY_*.
@@ -127,14 +115,14 @@ class RenderingObserver {
     const skipped = view.getUint32(GATHER.GATHER_SKIPPED, true) !== 0;
     const depth = view.getInt32(GATHER.GATHER_DEPTH, true);
     const entries = read.map(({ target, values, intersecting }) => resize
-      ? new ResizeObserverEntry({ target: this._core.wrapperFor(target), contentRect: rectangle(...values.slice(0, 4)),
+      ? new ResizeObserverEntry({ target: this._core.wrapperFor(target), contentRect: new DOMRectReadOnly(...values.slice(0, 4)),
         borderBoxSize: logicalSize(values[4], values[5]),
         contentBoxSize: logicalSize(values[6], values[7]),
         devicePixelContentBoxSize: logicalSize(values[8], values[9]) })
       : new IntersectionObserverEntry({ time, target: this._core.wrapperFor(target),
-        rootBounds: rectangle(...values.slice(0, 4)),
-        boundingClientRect: rectangle(...values.slice(4, 8)),
-        intersectionRect: rectangle(...values.slice(8, 12)),
+        rootBounds: new DOMRectReadOnly(...values.slice(0, 4)),
+        boundingClientRect: new DOMRectReadOnly(...values.slice(4, 8)),
+        intersectionRect: new DOMRectReadOnly(...values.slice(8, 12)),
         intersectionRatio: values[12], isIntersecting: intersecting }));
     return { entries, shallowestDepth: depth < 0 ? Infinity : depth, skipped };
   }

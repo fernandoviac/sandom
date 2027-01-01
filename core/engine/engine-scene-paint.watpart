@@ -1,0 +1,879 @@
+  ;; The paint of a scene (engine-scene.watpart, CSS Transforms 2 §4.1).
+  ;; $paintContext paints the root of the scene and, in its plane, the
+  ;; boxes without a plane of their own. A box with one waits in a queue
+  ;; and paints after the root ($sceneFlush), so the paint of each plane is
+  ;; one range of commands. The ranges then take their order from back to
+  ;; front. A plane that another one cuts paints twice, each time under a
+  ;; clip that keeps one side of the cut.
+
+  ;; The root of the scene in progress, the plane that $sceneFlush paints
+  ;; now, and a box of the scene whose own paint its back hides; -1 for
+  ;; none.
+  (global $sceneRootNow (mut i32) (i32.const -1))
+  (global $scenePlaneNow (mut i32) (i32.const -1))
+  (global $sceneHiddenNow (mut i32) (i32.const -1))
+  ;; Where the commands of the last scene of the walk end (0 for none).
+  (global $sceneLastCursor (mut i32) (i32.const 0))
+  ;; Whether row $index is content of the box $sceneHiddenNow, and no box
+  ;; of a DOM child of it.
+  (func $sceneContentHidden (param $index i32) (param $nodePtr i32) (result i32)
+    (i32.and
+      (i32.eqz (i32.and (i32.ne (i32.and (call $sceneFlags (local.get $nodePtr)) (global.get $SCENE_FLAG_PARENT_PRESERVES)) (i32.const 0))
+        (call $sceneTransformable (local.get $nodePtr))))
+      (i32.eq (i32.load (i32.add (global.get $sceneParents) (i32.shl (local.get $index) (i32.const 2)))) (global.get $sceneHiddenNow))))
+
+  ;; The queue: a node index, the scroll state around it (13 words, as
+  ;; $pushScrollSave writes them) and its $inlinePaintRoot.
+  (global $SCENE_QUEUE_ENTRY_SIZE i32 (i32.const 60))
+  (global $sceneQueue (mut i32) (i32.const 0))
+  (global $sceneQueueCapacity (mut i32) (i32.const 0))
+  (global $sceneQueueCount (mut i32) (i32.const 0))
+  (func $sceneQueueEntry (param $index i32) (result i32)
+    (i32.add (global.get $sceneQueue) (i32.mul (local.get $index) (global.get $SCENE_QUEUE_ENTRY_SIZE))))
+  ;; $table of $count entries of $size bytes with room for $capacity.
+  (func $sceneGrow (param $table i32) (param $count i32) (param $size i32) (param $capacity i32) (result i32)
+    (local $grown i32)
+    (local.set $grown (call $sceneAllocate (i32.mul (local.get $capacity) (local.get $size))))
+    (if (local.get $table)
+      (then
+        (memory.copy (local.get $grown) (local.get $table) (i32.mul (local.get $count) (local.get $size)))
+        (call $hb_free (local.get $table))))
+    (local.get $grown))
+  (func $sceneEnqueue (param $index i32)
+    (local $entry i32)
+    (if (i32.eq (global.get $sceneQueueCount) (global.get $sceneQueueCapacity))
+      (then
+        (global.set $sceneQueueCapacity (i32.add (i32.shl (global.get $sceneQueueCapacity) (i32.const 1)) (i32.const 16)))
+        (global.set $sceneQueue (call $sceneGrow (global.get $sceneQueue) (global.get $sceneQueueCount) (global.get $SCENE_QUEUE_ENTRY_SIZE) (global.get $sceneQueueCapacity)))))
+    (local.set $entry (call $sceneQueueEntry (global.get $sceneQueueCount)))
+    (global.set $sceneQueueCount (i32.add (global.get $sceneQueueCount) (i32.const 1)))
+    (i32.store (local.get $entry) (local.get $index))
+    (call $pushScrollSave)
+    (memory.copy (i32.add (local.get $entry) (i32.const 4)) (call $scrollSaveFrame (i32.sub (global.get $scrollSaveSp) (i32.const 1))) (i32.const 52))
+    (call $popScrollSave)
+    (i32.store offset=56 (local.get $entry) (global.get $inlinePaintRoot)))
+
+  ;; What $paintContext does with box $index: SCENE_PAINT_NONE paints it as
+  ;; any other box, _SKIP not at all now, and _ROOT as the root of a scene.
+  (global $SCENE_PAINT_NONE i32 (i32.const 0))
+  (global $SCENE_PAINT_SKIP i32 (i32.const 1))
+  (global $SCENE_PAINT_ROOT i32 (i32.const 2))
+  (func $scenePaintEnter (param $index i32) (param $nodePtr i32) (result i32)
+    (local $extends i32) (local $hidden i32)
+    (if (i32.eqz (global.get $sceneActive)) (then (return (global.get $SCENE_PAINT_NONE))))
+    (if (i32.eqz (call $sceneFlags (local.get $nodePtr))) (then (return (global.get $SCENE_PAINT_NONE))))
+    (if (i32.eq (local.get $index) (global.get $scenePlaneNow)) (then (return (global.get $SCENE_PAINT_NONE))))
+    (if (i32.and (call $sceneBackHidden (local.get $index) (local.get $nodePtr)) (i32.eqz (call $scenePreserves (local.get $nodePtr))))
+      (then (return (global.get $SCENE_PAINT_SKIP))))
+    (local.set $extends (call $sceneExtends (local.get $index) (local.get $nodePtr)))
+    (if (i32.and (local.get $extends)
+          (i32.and (i32.ge_s (global.get $sceneRootNow) (i32.const 0))
+            (call $sceneHasDepth (local.get $nodePtr))))
+      (then (call $sceneEnqueue (local.get $index)) (return (global.get $SCENE_PAINT_SKIP))))
+    (select (global.get $SCENE_PAINT_ROOT) (global.get $SCENE_PAINT_NONE)
+      (i32.and (i32.eqz (local.get $extends)) (call $scenePreserves (local.get $nodePtr)))))
+
+  ;; $resolveOwnClipTier of the plane in progress, whose clip is that of
+  ;; the scene's root: only the scroll of its tier.
+  (func $scenePlaneTier (param $nodePtr i32)
+    (local $position i32)
+    (local.set $position (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_POSITION))))
+    (if (i32.eq (local.get $position) (global.get $POS_FIXED))
+      (then
+        (global.set $scrollAmbX (global.get $fixedScrollAmbX)) (global.set $scrollAmbY (global.get $fixedScrollAmbY))
+        (global.set $scrollRef (global.get $fixedScrollRef))))
+    (if (i32.eq (local.get $position) (global.get $POS_ABSOLUTE))
+      (then
+        (global.set $scrollAmbX (global.get $absScrollAmbX)) (global.set $scrollAmbY (global.get $absScrollAmbY))
+        (global.set $scrollRef (global.get $absScrollRef)))))
+
+  ;; ---- Planes ----
+  ;; A plane, 112 bytes: node @0, the range of its commands from the start
+  ;; of the buffer @4 and @8, whether it shows @12 (2: and has no
+  ;; translucent pixel, $scenePlaneOpaque); Z = pa X + pb Y + pc on
+  ;; the screen @16, @24, @32 (f64); the map of the plane as the nine f64
+  ;; rows x, y and w @40.
+  (global $SCENE_PLANE_SIZE i32 (i32.const 112))
+  (global $scenePlanes (mut i32) (i32.const 0))
+  (global $scenePlaneCapacity (mut i32) (i32.const 0))
+  (global $scenePlaneCount (mut i32) (i32.const 0))
+  (func $scenePlane (param $index i32) (result i32)
+    (i32.add (global.get $scenePlanes) (i32.mul (local.get $index) (global.get $SCENE_PLANE_SIZE))))
+  (func $sceneOffset (result i32) (i32.sub (global.get $commandCursor) (global.get $COMMAND_BUFFER_BASE)))
+  ;; Opens the range of a plane: it sets its own node and scroll.
+  (func $sceneRangeBegin (param $index i32) (result i32)
+    (local $start i32)
+    (call $clipZeroRunEnd)
+    (local.set $start (call $sceneOffset))
+    (global.set $emittedScrollRef (i32.const -1))
+    (call $emitSetNode (local.get $index))
+    (call $clipZeroRunBegin)
+    (local.get $start))
+
+  ;; Records the plane of box $index, whose commands go from $start to the
+  ;; cursor. $curXform* is the transform around the root.
+  (func $scenePlaneAdd (param $index i32) (param $start i32)
+    (local $plane i32) (local $matrix i32) (local $c f64) (local $row i32)
+    (call $clipZeroRunEnd)
+    (if (i32.eq (global.get $scenePlaneCount) (global.get $scenePlaneCapacity))
+      (then
+        (global.set $scenePlaneCapacity (i32.add (i32.shl (global.get $scenePlaneCapacity) (i32.const 1)) (i32.const 16)))
+        (global.set $scenePlanes (call $sceneGrow (global.get $scenePlanes) (global.get $scenePlaneCount) (global.get $SCENE_PLANE_SIZE) (global.get $scenePlaneCapacity)))))
+    (local.set $plane (call $scenePlane (global.get $scenePlaneCount)))
+    (global.set $scenePlaneCount (i32.add (global.get $scenePlaneCount) (i32.const 1)))
+    (i32.store (local.get $plane) (local.get $index))
+    (i32.store offset=4 (local.get $plane) (local.get $start))
+    (i32.store offset=8 (local.get $plane) (call $sceneOffset))
+    (i32.store offset=12 (local.get $plane) (i32.const 0))
+    (call $clipZeroRunBegin)
+    (local.set $matrix (call $sceneMatrix (local.get $index)))
+    (if (global.get $curXformActive)
+      (then (call $scenePremultiply (local.get $matrix)
+        (f64.promote_f32 (global.get $curXformA)) (f64.promote_f32 (global.get $curXformB)) (f64.promote_f32 (global.get $curXformC))
+        (f64.promote_f32 (global.get $curXformD)) (f64.promote_f32 (global.get $curXformE)) (f64.promote_f32 (global.get $curXformF)))))
+    (loop $rows
+      (f64.store offset=40 (i32.add (local.get $plane) (i32.mul (local.get $row) (i32.const 24)))
+        (f64.load (i32.add (local.get $matrix) (i32.shl (select (i32.const 3) (local.get $row) (i32.eq (local.get $row) (i32.const 2))) (i32.const 5)))))
+      (f64.store offset=48 (i32.add (local.get $plane) (i32.mul (local.get $row) (i32.const 24)))
+        (f64.load offset=8 (i32.add (local.get $matrix) (i32.shl (select (i32.const 3) (local.get $row) (i32.eq (local.get $row) (i32.const 2))) (i32.const 5)))))
+      (f64.store offset=56 (i32.add (local.get $plane) (i32.mul (local.get $row) (i32.const 24)))
+        (f64.load offset=24 (i32.add (local.get $matrix) (i32.shl (select (i32.const 3) (local.get $row) (i32.eq (local.get $row) (i32.const 2))) (i32.const 5)))))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br_if $rows (i32.lt_u (local.get $row) (i32.const 3))))
+    ;; The plane A X + B Y + C Z + D = 0 through the projected points; seen
+    ;; from its edge (C = 0) it shows nothing.
+    (local.set $c (call $sceneMinor (local.get $matrix) (i32.const 0) (i32.const 1) (i32.const 3) (i32.const 0) (i32.const 8) (i32.const 24)))
+    (if (f64.lt (f64.abs (local.get $c)) (f64.const 1e-9)) (then (return)))
+    (f64.store offset=16 (local.get $plane) (f64.div
+      (f64.neg (call $sceneMinor (local.get $matrix) (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 0) (i32.const 8) (i32.const 24))) (local.get $c)))
+    (f64.store offset=24 (local.get $plane) (f64.div
+      (call $sceneMinor (local.get $matrix) (i32.const 0) (i32.const 2) (i32.const 3) (i32.const 0) (i32.const 8) (i32.const 24)) (local.get $c)))
+    (f64.store offset=32 (local.get $plane) (f64.div
+      (call $sceneMinor (local.get $matrix) (i32.const 0) (i32.const 1) (i32.const 2) (i32.const 0) (i32.const 8) (i32.const 24)) (local.get $c)))
+    (i32.store offset=12 (local.get $plane) (i32.const 1)))
+
+  ;; Paints the queued planes from $from to $to, each before the planes
+  ;; that wait after its own paint.
+  (func $scenePaintQueue (param $from i32) (param $to i32) (param $clipBase i32) (param $clipCount i32)
+    (local $entry i32) (local $index i32) (local $start i32) (local $inlineRoot i32) (local $top i32)
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $from) (local.get $to)))
+      (local.set $entry (call $sceneQueueEntry (local.get $from)))
+      (local.set $index (i32.load (local.get $entry)))
+      (local.set $inlineRoot (global.get $inlinePaintRoot))
+      (global.set $inlinePaintRoot (i32.load offset=56 (local.get $entry)))
+      (call $pushScrollSave)
+      ;; The state of the entry, by way of the save stack.
+      (call $pushScrollSave)
+      (memory.copy (call $scrollSaveFrame (i32.sub (global.get $scrollSaveSp) (i32.const 1))) (i32.add (local.get $entry) (i32.const 4)) (i32.const 52))
+      (call $popScrollSave)
+      (global.set $clipListBase (local.get $clipBase)) (global.set $clipListCount (local.get $clipCount))
+      (global.set $absClipListBase (local.get $clipBase)) (global.set $absClipListCount (local.get $clipCount))
+      (global.set $fixedClipListBase (local.get $clipBase)) (global.set $fixedClipListCount (local.get $clipCount))
+      (local.set $top (global.get $sceneQueueCount))
+      (local.set $start (call $sceneRangeBegin (local.get $index)))
+      (global.set $scenePlaneNow (local.get $index))
+      (call $paintContext (local.get $index))
+      (global.set $scenePlaneNow (i32.const -1))
+      (call $popScrollSave)
+      (global.set $inlinePaintRoot (local.get $inlineRoot))
+      (call $scenePlaneAdd (local.get $index) (local.get $start))
+      (call $scenePaintQueue (local.get $top) (global.get $sceneQueueCount) (local.get $clipBase) (local.get $clipCount))
+      (local.set $from (i32.add (local.get $from) (i32.const 1)))
+      (br $each))))
+
+  ;; Ends the scene of root $index, whose own range starts at $start and
+  ;; whose planes wait from $queue in the queue: they paint, and the ranges
+  ;; take their order. The state is that around the root.
+  (func $sceneFlush (param $index i32) (param $nodePtr i32) (param $start i32) (param $queue i32)
+    (local $planes i32) (local $clipBase i32) (local $clipCount i32)
+    (local $savedClipBase i32) (local $savedClipCount i32) (local $savedPathBase i32) (local $savedPathCount i32) (local $savedTop i32)
+    (if (i32.eq (global.get $sceneQueueCount) (local.get $queue)) (then (return)))
+    (local.set $savedClipBase (global.get $clipListBase)) (local.set $savedClipCount (global.get $clipListCount))
+    (local.set $savedPathBase (global.get $clipPathListBase)) (local.set $savedPathCount (global.get $clipPathListCount))
+    (local.set $savedTop (global.get $clipArenaTop))
+    (call $pushScrollSave)
+    (call $resolveOwnClipTier (local.get $nodePtr))
+    (local.set $clipBase (global.get $clipListBase)) (local.set $clipCount (global.get $clipListCount))
+    (local.set $planes (global.get $scenePlaneCount))
+    (call $scenePlaneAdd (local.get $index) (local.get $start))
+    (call $scenePaintQueue (local.get $queue) (global.get $sceneQueueCount) (local.get $clipBase) (local.get $clipCount))
+    (if (i32.eqz (global.get $commandOverflow)) (then (call $sceneArrange (local.get $planes) (local.get $start))))
+    (call $popScrollSave)
+    (global.set $clipListBase (local.get $savedClipBase)) (global.set $clipListCount (local.get $savedClipCount))
+    (global.set $clipPathListBase (local.get $savedPathBase)) (global.set $clipPathListCount (local.get $savedPathCount))
+    (global.set $clipArenaTop (local.get $savedTop))
+    (global.set $sceneQueueCount (local.get $queue))
+    (global.set $scenePlaneCount (local.get $planes)))
+
+  ;; ---- Order ----
+  ;; A fragment, a part of a plane that no other plane cuts: plane index
+  ;; @0, place in the paint order @4, last cut @8 (index + 1 in the cuts,
+  ;; 0 for none), count of points @12, bounds left, top, right and bottom
+  ;; @16 (f64), count of fragments behind it @48, whether it is written
+  ;; @52, and up to $SCENE_POINTS points X, Y @56 on the screen.
+  (global $SCENE_POINTS i32 (i32.const 48))
+  (global $SCENE_FRAGMENT_SIZE i32 (i32.const 824))
+  (global $sceneFragments (mut i32) (i32.const 0))
+  (global $sceneFragmentCapacity (mut i32) (i32.const 0))
+  (global $sceneFragmentCount (mut i32) (i32.const 0))
+  ;; A cut, 32 bytes: the half plane a X + b Y + c >= 0 that a fragment
+  ;; keeps (f64), the cut before it @24, and flags of its clip entry @28.
+  (global $sceneCuts (mut i32) (i32.const 0))
+  (global $sceneCutCapacity (mut i32) (i32.const 0))
+  (global $sceneCutCount (mut i32) (i32.const 0))
+  ;; Two polygons of twice as many points.
+  (global $sceneClipScratch (mut i32) (i32.const 0))
+  ;; The depths in pixels between which two planes are one ($SCENE_CUT for
+  ;; a cut), and the least area that counts.
+  (global $SCENE_CUT f64 (f64.const 0.05))
+  (global $SCENE_AREA f64 (f64.const 0.01))
+  (func $sceneFragment (param $index i32) (result i32)
+    (i32.add (global.get $sceneFragments) (i32.mul (local.get $index) (global.get $SCENE_FRAGMENT_SIZE))))
+  (func $sceneFragmentAdd (result i32)
+    (if (i32.eq (global.get $sceneFragmentCount) (global.get $sceneFragmentCapacity))
+      (then
+        (global.set $sceneFragmentCapacity (i32.add (i32.shl (global.get $sceneFragmentCapacity) (i32.const 1)) (i32.const 16)))
+        (global.set $sceneFragments (call $sceneGrow (global.get $sceneFragments) (global.get $sceneFragmentCount) (global.get $SCENE_FRAGMENT_SIZE) (global.get $sceneFragmentCapacity)))))
+    (global.set $sceneFragmentCount (i32.add (global.get $sceneFragmentCount) (i32.const 1)))
+    (i32.sub (global.get $sceneFragmentCount) (i32.const 1)))
+  (func $sceneCutAdd (param $a f64) (param $b f64) (param $c f64) (param $before i32) (param $flags i32) (result i32)
+    (local $cut i32)
+    (if (i32.eq (global.get $sceneCutCount) (global.get $sceneCutCapacity))
+      (then
+        (global.set $sceneCutCapacity (i32.add (i32.shl (global.get $sceneCutCapacity) (i32.const 1)) (i32.const 16)))
+        (global.set $sceneCuts (call $sceneGrow (global.get $sceneCuts) (global.get $sceneCutCount) (i32.const 32) (global.get $sceneCutCapacity)))))
+    (local.set $cut (i32.add (global.get $sceneCuts) (i32.shl (global.get $sceneCutCount) (i32.const 5))))
+    (f64.store (local.get $cut) (local.get $a)) (f64.store offset=8 (local.get $cut) (local.get $b)) (f64.store offset=16 (local.get $cut) (local.get $c))
+    (i32.store offset=24 (local.get $cut) (local.get $before))
+    (i32.store offset=28 (local.get $cut) (local.get $flags))
+    (global.set $sceneCutCount (i32.add (global.get $sceneCutCount) (i32.const 1)))
+    (global.get $sceneCutCount))
+
+  ;; Twice the signed area of the $count points at $points.
+  (func $sceneArea (param $points i32) (param $count i32) (result f64)
+    (local $index i32) (local $x f64) (local $y f64) (local $lastX f64) (local $lastY f64) (local $sum f64) (local $point i32)
+    (if (i32.lt_u (local.get $count) (i32.const 3)) (then (return (f64.const 0))))
+    (local.set $point (i32.add (local.get $points) (i32.shl (i32.sub (local.get $count) (i32.const 1)) (i32.const 4))))
+    (local.set $lastX (f64.load (local.get $point))) (local.set $lastY (f64.load offset=8 (local.get $point)))
+    (loop $each
+      (local.set $point (i32.add (local.get $points) (i32.shl (local.get $index) (i32.const 4))))
+      (local.set $x (f64.load (local.get $point))) (local.set $y (f64.load offset=8 (local.get $point)))
+      (local.set $sum (f64.add (local.get $sum) (f64.sub (f64.mul (local.get $lastX) (local.get $y)) (f64.mul (local.get $x) (local.get $lastY)))))
+      (local.set $lastX (local.get $x)) (local.set $lastY (local.get $y))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $each (i32.lt_u (local.get $index) (local.get $count))))
+    (local.get $sum))
+  (func $sceneFragmentBounds (param $fragment i32)
+    (local $index i32) (local $point i32)
+    (f64.store offset=16 (local.get $fragment) (f64.const inf)) (f64.store offset=24 (local.get $fragment) (f64.const inf))
+    (f64.store offset=32 (local.get $fragment) (f64.const -inf)) (f64.store offset=40 (local.get $fragment) (f64.const -inf))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=12 (local.get $fragment))))
+      (local.set $point (i32.add (i32.add (local.get $fragment) (i32.const 56)) (i32.shl (local.get $index) (i32.const 4))))
+      (f64.store offset=16 (local.get $fragment) (f64.min (f64.load offset=16 (local.get $fragment)) (f64.load (local.get $point))))
+      (f64.store offset=24 (local.get $fragment) (f64.min (f64.load offset=24 (local.get $fragment)) (f64.load offset=8 (local.get $point))))
+      (f64.store offset=32 (local.get $fragment) (f64.max (f64.load offset=32 (local.get $fragment)) (f64.load (local.get $point))))
+      (f64.store offset=40 (local.get $fragment) (f64.max (f64.load offset=40 (local.get $fragment)) (f64.load offset=8 (local.get $point))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+
+  ;; The part of plane $index that shows, as its first fragment: the box of
+  ;; its paint, which the range has on the screen, in the plane and back.
+  ;; A plane without paint or seen from its edge has none.
+  (func $scenePlaneFragment (param $index i32)
+    (local $plane i32) (local $fragment i32) (local $count i32) (local $point i32) (local $target i32) (local $written i32)
+    (local $left f32) (local $top f32) (local $right f32) (local $bottom f32)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64) (local $g f64) (local $h f64) (local $i f64)
+    (local $x f64) (local $y f64) (local $w f64) (local $command i32)
+    (local.set $plane (call $scenePlane (local.get $index)))
+    (if (i32.eqz (i32.load offset=12 (local.get $plane))) (then (return)))
+    (local.set $a (f64.load offset=40 (local.get $plane))) (local.set $c (f64.load offset=48 (local.get $plane))) (local.set $e (f64.load offset=56 (local.get $plane)))
+    (local.set $b (f64.load offset=64 (local.get $plane))) (local.set $d (f64.load offset=72 (local.get $plane))) (local.set $f (f64.load offset=80 (local.get $plane)))
+    (local.set $g (f64.load offset=88 (local.get $plane))) (local.set $h (f64.load offset=96 (local.get $plane))) (local.set $i (f64.load offset=104 (local.get $plane)))
+    (local.set $command (i32.add (global.get $COMMAND_BUFFER_BASE) (i32.load offset=4 (local.get $plane))))
+    (call $projectionInk (local.get $command) (i32.add (global.get $COMMAND_BUFFER_BASE) (i32.load offset=8 (local.get $plane)))
+      (global.get $scrollRef) (global.get $SCROLL_TABLE_BASE) (global.get $SCROLL_TABLE_SIZE) (global.get $GLYPH_BUFFER_BASE))
+    (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
+    (if (i32.eqz (i32.and (f32.lt (local.get $left) (local.get $right)) (f32.lt (local.get $top) (local.get $bottom)))) (then (return)))
+    ;; From the coordinates of the commands to those of the page.
+    (local.set $x (f64.promote_f32 (call $luToPx (global.get $scrollAmbX)))) (local.set $y (f64.promote_f32 (call $luToPx (global.get $scrollAmbY))))
+    (local.set $point (call $projectionPolygon (i32.const 0)))
+    (call $projectionPolygonRectangle (local.get $point)
+      (f64.sub (f64.promote_f32 (local.get $left)) (local.get $x)) (f64.sub (f64.promote_f32 (local.get $top)) (local.get $y))
+      (f64.sub (f64.promote_f32 (local.get $right)) (local.get $x)) (f64.sub (f64.promote_f32 (local.get $bottom)) (local.get $y)))
+    (local.set $count (i32.const 4))
+    (local.set $fragment (call $sceneFragment (call $sceneFragmentAdd)))
+    (local.set $target (i32.add (local.get $fragment) (i32.const 56)))
+    (if (i32.and (i32.and (f64.eq (local.get $g) (f64.const 0)) (f64.eq (local.get $h) (f64.const 0))) (f64.gt (local.get $i) (f64.const 0)))
+      (then
+        ;; An affine plane: the quadrilateral of its border box, or the box
+        ;; of its paint on the screen when some of it lies outside.
+        (memory.copy (local.get $target) (local.get $point) (i32.const 64))
+        (if (i32.and (call $scenePlaneBoxPoints (local.get $plane) (local.get $target)) (call $scenePlaneOpaque (i32.load (local.get $plane))))
+          (then (i32.store offset=12 (local.get $plane) (i32.const 2)))))
+      (else
+        ;; The box of the border box and of the paint on the screen: the
+        ;; quadrilateral of the box, which is exact for paint inside it.
+        (call $scenePlaneLocal (local.get $plane) (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
+        (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
+        (if (i32.and (call $scenePlaneHolds (i32.load (local.get $plane)) (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
+              (call $scenePlaneOpaque (i32.load (local.get $plane))))
+          (then (i32.store offset=12 (local.get $plane) (i32.const 2))))
+        (call $projectionPolygonRectangle (local.get $point)
+          (f64.promote_f32 (local.get $left)) (f64.promote_f32 (local.get $top)) (f64.promote_f32 (local.get $right)) (f64.promote_f32 (local.get $bottom)))
+        (local.set $count (call $projectionClip (local.get $point) (call $projectionPolygon (i32.const 1)) (i32.const 4)
+          (local.get $g) (local.get $h) (f64.sub (local.get $i) (global.get $PROJECTION_NEAR))))
+        (local.set $point (call $projectionPolygon (i32.const 1)))
+        (block $done (loop $each
+          (br_if $done (i32.ge_u (local.get $written) (local.get $count)))
+          (local.set $x (f64.load (local.get $point))) (local.set $y (f64.load offset=8 (local.get $point)))
+          (local.set $w (f64.add (f64.add (f64.mul (local.get $g) (local.get $x)) (f64.mul (local.get $h) (local.get $y))) (local.get $i)))
+          (f64.store (local.get $target) (f64.div (f64.add (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $c) (local.get $y))) (local.get $e)) (local.get $w)))
+          (f64.store offset=8 (local.get $target) (f64.div (f64.add (f64.add (f64.mul (local.get $b) (local.get $x)) (f64.mul (local.get $d) (local.get $y))) (local.get $f)) (local.get $w)))
+          (local.set $target (i32.add (local.get $target) (i32.const 16)))
+          (local.set $point (i32.add (local.get $point) (i32.const 16)))
+          (local.set $written (i32.add (local.get $written) (i32.const 1)))
+          (br $each)))))
+    (i32.store (local.get $fragment) (local.get $index))
+    (i32.store offset=4 (local.get $fragment) (local.get $index))
+    (i32.store offset=8 (local.get $fragment) (i32.const 0))
+    (i32.store offset=12 (local.get $fragment) (local.get $count))
+    (i32.store offset=52 (local.get $fragment) (i32.const 0))
+    (call $sceneClipByParents (local.get $fragment) (i32.load (local.get $plane)))
+    (local.set $count (i32.load offset=12 (local.get $fragment)))
+    (if (f64.lt (f64.abs (call $sceneArea (i32.add (local.get $fragment) (i32.const 56)) (local.get $count))) (global.get $SCENE_AREA))
+      (then (global.set $sceneFragmentCount (i32.sub (global.get $sceneFragmentCount) (i32.const 1))) (return)))
+    (call $sceneFragmentBounds (local.get $fragment)))
+  ;; overflow: clip keeps the boxes of a box in its scene and clips them
+  ;; (§7.1): each edge of its clip is a line on the screen, which cuts the
+  ;; planes of the boxes in it. Cuts $fragment, a part of the plane of box
+  ;; $index, by the clips of the boxes around it up to the root.
+  (func $sceneClipByParents (param $fragment i32) (param $index i32)
+    (local $nodePtr i32)
+    (block $done (loop $up
+      (br_if $done (i32.eqz (call $sceneExtends (local.get $index) (call $nodePtrOf (local.get $index)))))
+      (local.set $index (call $sceneDomParent (local.get $index)))
+      (local.set $nodePtr (call $nodePtrOf (local.get $index)))
+      (if (call $clipsOverflow (local.get $nodePtr)) (then (call $sceneClipByBox (local.get $fragment) (local.get $index) (local.get $nodePtr))))
+      (br $up))))
+  ;; The rows of the inverse of the map of the clip in progress, 72 bytes.
+  (global $sceneInverse (mut i32) (i32.const 0))
+  (func $sceneClipByBox (param $fragment i32) (param $index i32) (param $nodePtr i32)
+    (local $matrix i32) (local $row i32) (local $determinant f64) (local $flags i32)
+    (local $x f64) (local $y f64) (local $right f64) (local $bottom f64)
+    (local $rx0 f32) (local $ry0 f32) (local $rx1 f32) (local $ry1 f32) (local $rx2 f32) (local $ry2 f32) (local $rx3 f32) (local $ry3 f32)
+    (local $left f32) (local $top f32) (local $width f32) (local $height f32)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64) (local $g f64) (local $h f64) (local $i f64)
+    (local.set $matrix (call $sceneMatrix (local.get $index)))
+    (if (global.get $curXformActive)
+      (then (call $scenePremultiply (local.get $matrix)
+        (f64.promote_f32 (global.get $curXformA)) (f64.promote_f32 (global.get $curXformB)) (f64.promote_f32 (global.get $curXformC))
+        (f64.promote_f32 (global.get $curXformD)) (f64.promote_f32 (global.get $curXformE)) (f64.promote_f32 (global.get $curXformF)))))
+    (local.set $a (f64.load (local.get $matrix))) (local.set $c (f64.load offset=8 (local.get $matrix))) (local.set $e (f64.load offset=24 (local.get $matrix)))
+    (local.set $b (f64.load offset=32 (local.get $matrix))) (local.set $d (f64.load offset=40 (local.get $matrix))) (local.set $f (f64.load offset=56 (local.get $matrix)))
+    (local.set $g (f64.load offset=96 (local.get $matrix))) (local.set $h (f64.load offset=104 (local.get $matrix))) (local.set $i (f64.load offset=120 (local.get $matrix)))
+    (local.set $determinant (call $sceneMinor (local.get $matrix) (i32.const 0) (i32.const 1) (i32.const 3) (i32.const 0) (i32.const 8) (i32.const 24)))
+    ;; A clip seen from its edge shows nothing.
+    (if (f64.lt (f64.abs (local.get $determinant)) (f64.const 1e-9))
+      (then (i32.store offset=12 (local.get $fragment) (i32.const 0)) (return)))
+    (if (i32.eqz (global.get $sceneInverse)) (then (global.set $sceneInverse (call $sceneAllocate (i32.const 72)))))
+    (local.set $row (global.get $sceneInverse))
+    (f64.store (local.get $row) (f64.div (f64.sub (f64.mul (local.get $d) (local.get $i)) (f64.mul (local.get $f) (local.get $h))) (local.get $determinant)))
+    (f64.store offset=8 (local.get $row) (f64.div (f64.sub (f64.mul (local.get $e) (local.get $h)) (f64.mul (local.get $c) (local.get $i))) (local.get $determinant)))
+    (f64.store offset=16 (local.get $row) (f64.div (f64.sub (f64.mul (local.get $c) (local.get $f)) (f64.mul (local.get $e) (local.get $d))) (local.get $determinant)))
+    (f64.store offset=24 (local.get $row) (f64.div (f64.sub (f64.mul (local.get $f) (local.get $g)) (f64.mul (local.get $b) (local.get $i))) (local.get $determinant)))
+    (f64.store offset=32 (local.get $row) (f64.div (f64.sub (f64.mul (local.get $a) (local.get $i)) (f64.mul (local.get $e) (local.get $g))) (local.get $determinant)))
+    (f64.store offset=40 (local.get $row) (f64.div (f64.sub (f64.mul (local.get $e) (local.get $b)) (f64.mul (local.get $a) (local.get $f))) (local.get $determinant)))
+    (f64.store offset=48 (local.get $row) (f64.div (f64.sub (f64.mul (local.get $b) (local.get $h)) (f64.mul (local.get $d) (local.get $g))) (local.get $determinant)))
+    (f64.store offset=56 (local.get $row) (f64.div (f64.sub (f64.mul (local.get $c) (local.get $g)) (f64.mul (local.get $a) (local.get $h))) (local.get $determinant)))
+    (f64.store offset=64 (local.get $row) (f64.div (f64.sub (f64.mul (local.get $a) (local.get $d)) (f64.mul (local.get $b) (local.get $c))) (local.get $determinant)))
+    (call $computeOwnClipRect (local.get $index) (local.get $nodePtr))
+    (local.set $ry3) (local.set $rx3) (local.set $ry2) (local.set $rx2) (local.set $ry1) (local.set $rx1) (local.set $ry0) (local.set $rx0)
+    (local.set $height) (local.set $width) (local.set $top) (local.set $left)
+    (local.set $x (f64.promote_f32 (local.get $left))) (local.set $y (f64.promote_f32 (local.get $top)))
+    (local.set $right (f64.promote_f32 (f32.add (local.get $left) (local.get $width)))) (local.set $bottom (f64.promote_f32 (f32.add (local.get $top) (local.get $height))))
+    ;; The points in front of the viewer, then the sides.
+    (call $sceneClipLine (local.get $fragment) (f64.const 0) (f64.const 0) (f64.const 1))
+    (local.set $flags (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))))
+    (if (i32.and (local.get $flags) (global.get $FLAG_CLIPS_OVERFLOW_X))
+      (then
+        (call $sceneClipLine (local.get $fragment) (f64.const 1) (f64.const 0) (f64.neg (local.get $x)))
+        (call $sceneClipLine (local.get $fragment) (f64.const -1) (f64.const 0) (local.get $right))))
+    (if (i32.and (local.get $flags) (global.get $FLAG_CLIPS_OVERFLOW_Y))
+      (then
+        (call $sceneClipLine (local.get $fragment) (f64.const 0) (f64.const 1) (f64.neg (local.get $y)))
+        (call $sceneClipLine (local.get $fragment) (f64.const 0) (f64.const -1) (local.get $bottom))))
+    ;; A clip of one axis has square corners.
+    (if (i32.or (i32.eqz (i32.and (local.get $flags) (global.get $FLAG_CLIPS_OVERFLOW_X))) (i32.eqz (i32.and (local.get $flags) (global.get $FLAG_CLIPS_OVERFLOW_Y))))
+      (then (return)))
+    (call $sceneClipCorner (local.get $fragment) (local.get $x) (local.get $y) (f64.const -1) (f64.const -1) (local.get $rx0) (local.get $ry0))
+    (call $sceneClipCorner (local.get $fragment) (local.get $right) (local.get $y) (f64.const 1) (f64.const -1) (local.get $rx1) (local.get $ry1))
+    (call $sceneClipCorner (local.get $fragment) (local.get $right) (local.get $bottom) (f64.const 1) (f64.const 1) (local.get $rx2) (local.get $ry2))
+    (call $sceneClipCorner (local.get $fragment) (local.get $x) (local.get $bottom) (f64.const -1) (f64.const 1) (local.get $rx3) (local.get $ry3)))
+  ;; Cuts $fragment by eight tangents of the round corner at ($x, $y),
+  ;; whose outside is in the direction ($sx, $sy): they are within 0.5% of
+  ;; the radius of it.
+  (func $sceneClipCorner (param $fragment i32) (param $x f64) (param $y f64) (param $sx f64) (param $sy f64) (param $rx f32) (param $ry f32)
+    (local $step i32) (local $nx f64) (local $ny f64) (local $angle f32)
+    (if (i32.or (f32.le (local.get $rx) (f32.const 0)) (f32.le (local.get $ry) (f32.const 0))) (then (return)))
+    (local.set $x (f64.sub (local.get $x) (f64.mul (local.get $sx) (f64.promote_f32 (local.get $rx)))))
+    (local.set $y (f64.sub (local.get $y) (f64.mul (local.get $sy) (f64.promote_f32 (local.get $ry)))))
+    (loop $tangents
+      (local.set $angle (f32.mul (f32.add (f32.convert_i32_u (local.get $step)) (f32.const 0.5)) (f32.const 0.19634954)))
+      (local.set $nx (f64.div (f64.mul (local.get $sx) (f64.promote_f32 (call $animationCos (local.get $angle)))) (f64.promote_f32 (local.get $rx))))
+      (local.set $ny (f64.div (f64.mul (local.get $sy) (f64.promote_f32 (call $animationSin (local.get $angle)))) (f64.promote_f32 (local.get $ry))))
+      (call $sceneClipLine (local.get $fragment) (f64.neg (local.get $nx)) (f64.neg (local.get $ny))
+        (f64.add (f64.const 1) (f64.add (f64.mul (local.get $nx) (local.get $x)) (f64.mul (local.get $ny) (local.get $y)))))
+      (local.set $step (i32.add (local.get $step) (i32.const 1)))
+      (br_if $tangents (i32.lt_u (local.get $step) (i32.const 8)))))
+  ;; Cuts $fragment by the half plane $p x + $q y + $r >= 0 of the plane
+  ;; whose map has the inverse $sceneInverse. One that holds all of the
+  ;; fragment is no cut.
+  (func $sceneClipLine (param $fragment i32) (param $p f64) (param $q f64) (param $r f64)
+    (local $a f64) (local $b f64) (local $c f64) (local $scale f64) (local $value f64) (local $index i32) (local $count i32) (local $point i32) (local $outside i32)
+    (local.set $count (i32.load offset=12 (local.get $fragment)))
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (local.set $a (f64.add (f64.add (f64.mul (local.get $p) (f64.load (global.get $sceneInverse))) (f64.mul (local.get $q) (f64.load offset=24 (global.get $sceneInverse))))
+      (f64.mul (local.get $r) (f64.load offset=48 (global.get $sceneInverse)))))
+    (local.set $b (f64.add (f64.add (f64.mul (local.get $p) (f64.load offset=8 (global.get $sceneInverse))) (f64.mul (local.get $q) (f64.load offset=32 (global.get $sceneInverse))))
+      (f64.mul (local.get $r) (f64.load offset=56 (global.get $sceneInverse)))))
+    (local.set $c (f64.add (f64.add (f64.mul (local.get $p) (f64.load offset=16 (global.get $sceneInverse))) (f64.mul (local.get $q) (f64.load offset=40 (global.get $sceneInverse))))
+      (f64.mul (local.get $r) (f64.load offset=64 (global.get $sceneInverse)))))
+    (local.set $scale (f64.sqrt (f64.add (f64.mul (local.get $a) (local.get $a)) (f64.mul (local.get $b) (local.get $b)))))
+    (if (f64.lt (local.get $scale) (f64.const 1e-12))
+      (then
+        (if (f64.lt (local.get $c) (f64.const 0)) (then (i32.store offset=12 (local.get $fragment) (i32.const 0))))
+        (return)))
+    (local.set $a (f64.div (local.get $a) (local.get $scale))) (local.set $b (f64.div (local.get $b) (local.get $scale))) (local.set $c (f64.div (local.get $c) (local.get $scale)))
+    (local.set $point (i32.add (local.get $fragment) (i32.const 56)))
+    (loop $points
+      (local.set $value (f64.add (f64.add (f64.mul (local.get $a) (f64.load (local.get $point))) (f64.mul (local.get $b) (f64.load offset=8 (local.get $point)))) (local.get $c)))
+      (if (f64.lt (local.get $value) (f64.const -1e-3)) (then (local.set $outside (i32.const 1))))
+      (local.set $point (i32.add (local.get $point) (i32.const 16)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $points (i32.lt_u (local.get $index) (local.get $count))))
+    (if (i32.eqz (local.get $outside)) (then (return)))
+    (i32.store offset=8 (local.get $fragment) (call $sceneCutAdd (local.get $a) (local.get $b) (local.get $c) (i32.load offset=8 (local.get $fragment)) (i32.const 0)))
+    ;; A polygon with no room for a point more stays: only the order reads
+    ;; it.
+    (if (i32.ge_u (local.get $count) (i32.sub (global.get $SCENE_POINTS) (i32.const 2))) (then (return)))
+    (call $sceneClipReady)
+    (local.set $count (call $sceneClip (i32.add (local.get $fragment) (i32.const 56)) (global.get $sceneClipScratch) (local.get $count) (local.get $a) (local.get $b) (local.get $c)))
+    (memory.copy (i32.add (local.get $fragment) (i32.const 56)) (global.get $sceneClipScratch) (i32.shl (local.get $count) (i32.const 4)))
+    (i32.store offset=12 (local.get $fragment) (local.get $count)))
+  (func $sceneClipReady
+    (if (i32.eqz (global.get $sceneClipScratch))
+      (then (global.set $sceneClipScratch (call $sceneAllocate (i32.shl (global.get $SCENE_POINTS) (i32.const 6)))))))
+  ;; Writes the corners of the border box of affine plane $plane, mapped to
+  ;; the screen, over the four corners at $target of the box of its paint,
+  ;; when they hold that box (1).
+  (func $scenePlaneBoxPoints (param $plane i32) (param $target i32) (result i32)
+    (local $box i32) (local $x f64) (local $y f64) (local $w f64) (local $h f64) (local $scale f64) (local $corner i32) (local $px f64) (local $py f64)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64) (local $points i32) (local $point i32)
+    (local.set $box (call $boxPtrOf (i32.load (local.get $plane))))
+    (local.set $x (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_X))))))
+    (local.set $y (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_Y))))))
+    (local.set $w (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_WIDTH))))))
+    (local.set $h (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_HEIGHT))))))
+    (local.set $scale (f64.div (f64.const 1) (f64.load offset=104 (local.get $plane))))
+    (local.set $left (f64.const inf)) (local.set $top (f64.const inf)) (local.set $right (f64.const -inf)) (local.set $bottom (f64.const -inf))
+    (local.set $points (call $projectionPolygon (i32.const 1)))
+    (loop $corners
+      ;; Around the box: left top, right top, right bottom, left bottom.
+      (local.set $px (f64.add (local.get $x) (select (local.get $w) (f64.const 0) (i32.eq (i32.shr_u (i32.add (local.get $corner) (i32.const 1)) (i32.const 1)) (i32.const 1)))))
+      (local.set $py (f64.add (local.get $y) (select (local.get $h) (f64.const 0) (i32.ge_u (local.get $corner) (i32.const 2)))))
+      (local.set $point (i32.add (local.get $points) (i32.shl (local.get $corner) (i32.const 4))))
+      (f64.store (local.get $point) (f64.mul (local.get $scale) (f64.add (f64.add (f64.mul (f64.load offset=40 (local.get $plane)) (local.get $px))
+        (f64.mul (f64.load offset=48 (local.get $plane)) (local.get $py))) (f64.load offset=56 (local.get $plane)))))
+      (f64.store offset=8 (local.get $point) (f64.mul (local.get $scale) (f64.add (f64.add (f64.mul (f64.load offset=64 (local.get $plane)) (local.get $px))
+        (f64.mul (f64.load offset=72 (local.get $plane)) (local.get $py))) (f64.load offset=80 (local.get $plane)))))
+      (local.set $left (f64.min (local.get $left) (f64.load (local.get $point)))) (local.set $right (f64.max (local.get $right) (f64.load (local.get $point))))
+      (local.set $top (f64.min (local.get $top) (f64.load offset=8 (local.get $point)))) (local.set $bottom (f64.max (local.get $bottom) (f64.load offset=8 (local.get $point))))
+      (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
+      (br_if $corners (i32.lt_u (local.get $corner) (i32.const 4))))
+    (if (i32.and
+          (i32.and (f64.le (f64.sub (local.get $left) (f64.const 1)) (f64.load (local.get $target)))
+            (f64.le (f64.sub (local.get $top) (f64.const 1)) (f64.load offset=8 (local.get $target))))
+          (i32.and (f64.ge (f64.add (local.get $right) (f64.const 1)) (f64.load offset=32 (local.get $target)))
+            (f64.ge (f64.add (local.get $bottom) (f64.const 1)) (f64.load offset=40 (local.get $target)))))
+      (then (memory.copy (local.get $target) (local.get $points) (i32.const 64)) (return (i32.const 1))))
+    (i32.const 0))
+  ;; Whether the border box of box $index holds the rectangle, but for a
+  ;; pixel.
+  (func $scenePlaneHolds (param $index i32) (param $left f32) (param $top f32) (param $right f32) (param $bottom f32) (result i32)
+    (local $box i32) (local $x f32) (local $y f32)
+    (local.set $box (call $boxPtrOf (local.get $index)))
+    (local.set $x (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_X))))) (local.set $y (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_Y)))))
+    (i32.and
+      (i32.and (f32.ge (local.get $left) (f32.sub (local.get $x) (f32.const 1))) (f32.ge (local.get $top) (f32.sub (local.get $y) (f32.const 1))))
+      (i32.and (f32.le (local.get $right) (f32.add (f32.add (local.get $x) (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_WIDTH))))) (f32.const 1)))
+        (f32.le (local.get $bottom) (f32.add (f32.add (local.get $y) (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_HEIGHT))))) (f32.const 1))))))
+  ;; Whether a background color fills all of the border box of $index with
+  ;; no translucent pixel.
+  (func $scenePlaneOpaque (param $index i32) (result i32)
+    (local $nodePtr i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $index)))
+    (if (i32.eqz (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))) (global.get $FLAG_HAS_BACKGROUND))) (then (return (i32.const 0))))
+    (if (i32.or
+          (i32.or (f32.lt (f32.load (i32.add (local.get $nodePtr) (i32.add (global.get $NODE_BG_COLOR) (i32.const 12)))) (f32.const 1))
+            (f32.lt (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_OPACITY))) (f32.const 1)))
+          (i32.or
+            (i32.or (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BACKGROUND_CLIP))) (i32.const 0))
+              (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_VISIBILITY_HIDDEN))) (i32.const 0)))
+            (i32.or (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FILTER_COUNT))) (i32.const 0))
+              (i32.or (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MASK_LAYER_COUNT))) (i32.const 0))
+                (i32.ne (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CLIP_PATH_INDEX))) (i32.const 0))))))
+      (then (return (i32.const 0))))
+    (f32.eq (f32.const 0) (f32.add
+      (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_BORDER_RADIUS))) (f32.load (i32.add (local.get $nodePtr) (global.get $LAYOUT_NODE_OFFSET_BORDER_RADIUS_TOP_RIGHT))))
+      (f32.add (f32.load (i32.add (local.get $nodePtr) (global.get $LAYOUT_NODE_OFFSET_BORDER_RADIUS_BOTTOM_RIGHT)))
+        (f32.load (i32.add (local.get $nodePtr) (global.get $LAYOUT_NODE_OFFSET_BORDER_RADIUS_BOTTOM_LEFT)))))))
+  ;; The box of the paint of projective plane $plane in its own
+  ;; coordinates: the DEST of the projection that its range opens
+  ;; ($projectionClose). $left .. $bottom, its paint on the screen, serve
+  ;; when the range has none.
+  (func $scenePlaneLocal (param $plane i32) (param $left f32) (param $top f32) (param $right f32) (param $bottom f32) (result f32 f32 f32 f32)
+    (local $command i32) (local $end i32) (local $size i32) (local $x f32) (local $y f32)
+    (local.set $command (i32.add (global.get $COMMAND_BUFFER_BASE) (i32.load offset=4 (local.get $plane))))
+    (local.set $end (i32.add (global.get $COMMAND_BUFFER_BASE) (i32.load offset=8 (local.get $plane))))
+    (local.set $x (call $luToPx (global.get $scrollAmbX))) (local.set $y (call $luToPx (global.get $scrollAmbY)))
+    (block $done (loop $commands
+      (br_if $done (i32.ge_u (local.get $command) (local.get $end)))
+      (if (i32.eq (i32.load8_u (local.get $command)) (global.get $CMD_PUSH_PATTERN))
+        (then
+          (local.set $left (f32.sub (f32.load offset=$CMD_PUSH_PATTERN_OFFSET_DEST_X (local.get $command)) (local.get $x)))
+          (local.set $top (f32.sub (f32.load offset=$CMD_PUSH_PATTERN_OFFSET_DEST_Y (local.get $command)) (local.get $y)))
+          (return (local.get $left) (local.get $top)
+            (f32.add (local.get $left) (f32.load offset=$CMD_PUSH_PATTERN_OFFSET_DEST_WIDTH (local.get $command)))
+            (f32.add (local.get $top) (f32.load offset=$CMD_PUSH_PATTERN_OFFSET_DEST_HEIGHT (local.get $command))))))
+      (local.set $size (call $rasterCommandSize (local.get $command) (i32.sub (local.get $end) (local.get $command))))
+      (if (i32.eqz (local.get $size)) (then (unreachable)))
+      (local.set $command (i32.add (local.get $command) (local.get $size)))
+      (br $commands)))
+    (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
+
+  ;; Cuts the $count points at $source by $a X + $b Y + $c >= 0 into
+  ;; $target; the count of points.
+  (func $sceneClip (param $source i32) (param $target i32) (param $count i32) (param $a f64) (param $b f64) (param $c f64) (result i32)
+    (call $projectionClip (local.get $source) (local.get $target) (local.get $count) (local.get $a) (local.get $b) (local.get $c)))
+
+  ;; How fragments $first and $second lie where they overlap on the
+  ;; screen: 0 they do not, 1 the first is in front of the second or later
+  ;; in the same plane, -1 it is behind it, 2 each is in front somewhere.
+  (func $sceneCompare (param $first i32) (param $second i32) (result i32)
+    (local $scratch i32) (local $source i32) (local $target i32) (local $swap i32) (local $count i32)
+    (local $points i32) (local $edges i32) (local $edge i32) (local $sign f64)
+    (local $x0 f64) (local $y0 f64) (local $x1 f64) (local $y1 f64) (local $a f64) (local $b f64) (local $c f64)
+    (local $value f64) (local $minimum f64) (local $maximum f64) (local $p i32) (local $q i32)
+    (if (i32.or
+          (i32.or (f64.ge (f64.load offset=16 (local.get $first)) (f64.load offset=32 (local.get $second)))
+            (f64.ge (f64.load offset=16 (local.get $second)) (f64.load offset=32 (local.get $first))))
+          (i32.or (f64.ge (f64.load offset=24 (local.get $first)) (f64.load offset=40 (local.get $second)))
+            (f64.ge (f64.load offset=24 (local.get $second)) (f64.load offset=40 (local.get $first)))))
+      (then (return (i32.const 0))))
+    (call $sceneClipReady)
+    (local.set $source (global.get $sceneClipScratch))
+    (local.set $target (i32.add (local.get $source) (i32.shl (global.get $SCENE_POINTS) (i32.const 5))))
+    (local.set $count (i32.load offset=12 (local.get $first)))
+    (memory.copy (local.get $source) (i32.add (local.get $first) (i32.const 56)) (i32.shl (local.get $count) (i32.const 4)))
+    (local.set $points (i32.add (local.get $second) (i32.const 56)))
+    (local.set $edges (i32.load offset=12 (local.get $second)))
+    (local.set $sign (f64.copysign (f64.const 1) (call $sceneArea (local.get $points) (local.get $edges))))
+    (local.set $scratch (i32.add (local.get $points) (i32.shl (i32.sub (local.get $edges) (i32.const 1)) (i32.const 4))))
+    (local.set $x0 (f64.load (local.get $scratch))) (local.set $y0 (f64.load offset=8 (local.get $scratch)))
+    (loop $each
+      (local.set $scratch (i32.add (local.get $points) (i32.shl (local.get $edge) (i32.const 4))))
+      (local.set $x1 (f64.load (local.get $scratch))) (local.set $y1 (f64.load offset=8 (local.get $scratch)))
+      ;; The inner side of the edge.
+      (local.set $a (f64.mul (local.get $sign) (f64.sub (local.get $y0) (local.get $y1))))
+      (local.set $b (f64.mul (local.get $sign) (f64.sub (local.get $x1) (local.get $x0))))
+      (local.set $c (f64.neg (f64.add (f64.mul (local.get $a) (local.get $x0)) (f64.mul (local.get $b) (local.get $y0)))))
+      (local.set $count (call $sceneClip (local.get $source) (local.get $target) (local.get $count) (local.get $a) (local.get $b) (local.get $c)))
+      (if (i32.lt_u (local.get $count) (i32.const 3)) (then (return (i32.const 0))))
+      (local.set $swap (local.get $source)) (local.set $source (local.get $target)) (local.set $target (local.get $swap))
+      (local.set $x0 (local.get $x1)) (local.set $y0 (local.get $y1))
+      (local.set $edge (i32.add (local.get $edge) (i32.const 1)))
+      (br_if $each (i32.lt_u (local.get $edge) (local.get $edges))))
+    (if (f64.lt (f64.abs (call $sceneArea (local.get $source) (local.get $count))) (global.get $SCENE_AREA)) (then (return (i32.const 0))))
+    (local.set $p (call $scenePlane (i32.load (local.get $first)))) (local.set $q (call $scenePlane (i32.load (local.get $second))))
+    (local.set $a (f64.sub (f64.load offset=16 (local.get $p)) (f64.load offset=16 (local.get $q))))
+    (local.set $b (f64.sub (f64.load offset=24 (local.get $p)) (f64.load offset=24 (local.get $q))))
+    (local.set $c (f64.sub (f64.load offset=32 (local.get $p)) (f64.load offset=32 (local.get $q))))
+    (local.set $minimum (f64.const inf)) (local.set $maximum (f64.const -inf))
+    (loop $depths
+      (local.set $value (f64.add (f64.add (f64.mul (local.get $a) (f64.load (local.get $source))) (f64.mul (local.get $b) (f64.load offset=8 (local.get $source)))) (local.get $c)))
+      (local.set $minimum (f64.min (local.get $minimum) (local.get $value)))
+      (local.set $maximum (f64.max (local.get $maximum) (local.get $value)))
+      (local.set $source (i32.add (local.get $source) (i32.const 16)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br_if $depths (local.get $count)))
+    (if (i32.and (f64.lt (local.get $minimum) (f64.neg (global.get $SCENE_CUT))) (f64.gt (local.get $maximum) (global.get $SCENE_CUT)))
+      (then (return (i32.const 2))))
+    (local.set $value (f64.add (local.get $minimum) (local.get $maximum)))
+    (if (f64.lt (f64.max (f64.abs (local.get $minimum)) (f64.abs (local.get $maximum))) (f64.const 1e-4))
+      (then (return (select (i32.const 1) (i32.const -1) (i32.gt_u (i32.load offset=4 (local.get $first)) (i32.load offset=4 (local.get $second)))))))
+    (select (i32.const 1) (i32.const -1) (f64.gt (local.get $value) (f64.const 0))))
+
+  ;; Cuts fragment $index by the plane of fragment $by: the part behind it
+  ;; stays, the part in front is a new fragment. 0 when one of them has no
+  ;; area, or no room for its points.
+  (func $sceneSplit (param $index i32) (param $by i32) (result i32)
+    (local $fragment i32) (local $front i32) (local $p i32) (local $q i32) (local $count i32) (local $frontCount i32)
+    (local $a f64) (local $b f64) (local $c f64) (local $points i32) (local $behind i32) (local $scale f64) (local $flags i32)
+    (local.set $fragment (call $sceneFragment (local.get $index)))
+    (local.set $count (i32.load offset=12 (local.get $fragment)))
+    (if (i32.ge_u (local.get $count) (i32.sub (global.get $SCENE_POINTS) (i32.const 2))) (then (return (i32.const 0))))
+    (local.set $p (call $scenePlane (i32.load (local.get $fragment)))) (local.set $q (call $scenePlane (i32.load (call $sceneFragment (local.get $by)))))
+    (local.set $a (f64.sub (f64.load offset=16 (local.get $p)) (f64.load offset=16 (local.get $q))))
+    (local.set $b (f64.sub (f64.load offset=24 (local.get $p)) (f64.load offset=24 (local.get $q))))
+    (local.set $c (f64.sub (f64.load offset=32 (local.get $p)) (f64.load offset=32 (local.get $q))))
+    ;; The line in pixels.
+    (local.set $scale (f64.sqrt (f64.add (f64.mul (local.get $a) (local.get $a)) (f64.mul (local.get $b) (local.get $b)))))
+    (if (f64.lt (local.get $scale) (f64.const 1e-12)) (then (return (i32.const 0))))
+    (local.set $a (f64.div (local.get $a) (local.get $scale))) (local.set $b (f64.div (local.get $b) (local.get $scale))) (local.set $c (f64.div (local.get $c) (local.get $scale)))
+    (call $sceneClipReady)
+    (local.set $points (global.get $sceneClipScratch))
+    (local.set $behind (i32.add (local.get $points) (i32.shl (global.get $SCENE_POINTS) (i32.const 5))))
+    (local.set $frontCount (call $sceneClip (i32.add (local.get $fragment) (i32.const 56)) (local.get $points) (local.get $count) (local.get $a) (local.get $b) (local.get $c)))
+    (local.set $count (call $sceneClip (i32.add (local.get $fragment) (i32.const 56)) (local.get $behind) (local.get $count)
+      (f64.neg (local.get $a)) (f64.neg (local.get $b)) (f64.neg (local.get $c))))
+    (if (i32.or (f64.lt (f64.abs (call $sceneArea (local.get $points) (local.get $frontCount))) (global.get $SCENE_AREA))
+          (f64.lt (f64.abs (call $sceneArea (local.get $behind) (local.get $count))) (global.get $SCENE_AREA)))
+      (then (return (i32.const 0))))
+    (local.set $front (call $sceneFragmentAdd))
+    (local.set $fragment (call $sceneFragment (local.get $index)))
+    (local.set $front (call $sceneFragment (local.get $front)))
+    (memory.copy (local.get $front) (local.get $fragment) (i32.const 56))
+    (memory.copy (i32.add (local.get $front) (i32.const 56)) (local.get $points) (i32.shl (local.get $frontCount) (i32.const 4)))
+    (i32.store offset=12 (local.get $front) (local.get $frontCount))
+    ;; The two parts of a translucent plane share the line pixel by pixel,
+    ;; so that no pixel takes the plane twice or in part. The line moves a
+    ;; little for both, off the centres that it goes through.
+    (if (i32.ne (i32.load offset=12 (local.get $p)) (i32.const 2))
+      (then (local.set $flags (global.get $CLIP_ENTRY_FLAG_CENTRE)) (local.set $c (f64.add (local.get $c) (f64.const 0.00390625)))))
+    (i32.store offset=8 (local.get $front) (call $sceneCutAdd (local.get $a) (local.get $b) (local.get $c) (i32.load offset=8 (local.get $fragment)) (local.get $flags)))
+    (memory.copy (i32.add (local.get $fragment) (i32.const 56)) (local.get $behind) (i32.shl (local.get $count) (i32.const 4)))
+    (i32.store offset=12 (local.get $fragment) (local.get $count))
+    ;; The edges of the two parts of an opaque plane are antialiased: one
+    ;; pixel more of the part behind, which the other part covers, closes
+    ;; the seam.
+    (i32.store offset=8 (local.get $fragment) (call $sceneCutAdd (f64.neg (local.get $a)) (f64.neg (local.get $b))
+      (f64.sub (select (f64.const 0) (f64.const 1) (local.get $flags)) (local.get $c)) (i32.load offset=8 (local.get $fragment)) (local.get $flags)))
+    (call $sceneFragmentBounds (local.get $fragment))
+    (call $sceneFragmentBounds (local.get $front))
+    (i32.const 1))
+
+  ;; Writes the ranges of the planes from $first, which start at $start,
+  ;; again from back to front.
+  (func $sceneArrange (param $first i32) (param $start i32)
+    (local $index i32) (local $other i32) (local $relation i32) (local $copy i32) (local $bytes i32) (local $moved i32)
+    (local $remaining i32) (local $chosen i32) (local $fragment i32) (local $last i32)
+    (global.set $sceneFragmentCount (i32.const 0))
+    (global.set $sceneCutCount (i32.const 0))
+    (local.set $index (local.get $first))
+    (block $done (loop $planes
+      (br_if $done (i32.ge_u (local.get $index) (global.get $scenePlaneCount)))
+      (call $scenePlaneFragment (local.get $index))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $planes)))
+    ;; Two fragments that cut each other: the later one splits.
+    (local.set $index (i32.const 1))
+    (block $done (loop $fragments
+      (br_if $done (i32.ge_u (local.get $index) (global.get $sceneFragmentCount)))
+      (local.set $other (i32.const 0))
+      (loop $others
+        (if (i32.eq (call $sceneCompare (call $sceneFragment (local.get $index)) (call $sceneFragment (local.get $other))) (i32.const 2))
+          (then (drop (call $sceneSplit (local.get $index) (local.get $other)))))
+        (local.set $other (i32.add (local.get $other) (i32.const 1)))
+        (br_if $others (i32.lt_u (local.get $other) (local.get $index))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $fragments)))
+    ;; The bytes of the ranges, from which the new ones come.
+    (local.set $bytes (i32.sub (call $sceneOffset) (local.get $start)))
+    (local.set $copy (call $sceneAllocate (local.get $bytes)))
+    (memory.copy (local.get $copy) (i32.add (global.get $COMMAND_BUFFER_BASE) (local.get $start)) (local.get $bytes))
+    (call $clipZeroRunEnd)
+    (global.set $commandCursor (i32.add (global.get $COMMAND_BUFFER_BASE) (local.get $start)))
+    (call $sceneCountBehind)
+    (local.set $remaining (global.get $sceneFragmentCount))
+    (block $written (loop $write
+      (br_if $written (i32.eqz (local.get $remaining)))
+      ;; The first in paint order of those with nothing left behind them.
+      (local.set $chosen (i32.const -1))
+      (local.set $last (i32.const -1))
+      (local.set $index (i32.const 0))
+      (loop $candidates
+        (local.set $fragment (call $sceneFragment (local.get $index)))
+        (if (i32.eqz (i32.load offset=52 (local.get $fragment)))
+          (then
+            (if (i32.or (i32.lt_s (local.get $last) (i32.const 0))
+                  (i32.lt_u (i32.load offset=4 (local.get $fragment)) (i32.load offset=4 (call $sceneFragment (local.get $last)))))
+              (then (local.set $last (local.get $index))))
+            (if (i32.eqz (i32.load offset=48 (local.get $fragment)))
+              (then
+                (if (i32.or (i32.lt_s (local.get $chosen) (i32.const 0))
+                      (i32.lt_u (i32.load offset=4 (local.get $fragment)) (i32.load offset=4 (call $sceneFragment (local.get $chosen)))))
+                  (then (local.set $chosen (local.get $index))))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br_if $candidates (i32.lt_u (local.get $index) (global.get $sceneFragmentCount))))
+      (if (i32.lt_s (local.get $chosen) (i32.const 0))
+        (then
+          ;; Each is in front of another one in a ring: a cut opens it.
+          (if (call $sceneBreakRing)
+            (then
+              (call $sceneCountBehind)
+              (local.set $remaining (i32.add (local.get $remaining) (i32.const 1)))
+              (br $write)))
+          (local.set $chosen (local.get $last))))
+      (local.set $fragment (call $sceneFragment (local.get $chosen)))
+      (i32.store offset=52 (local.get $fragment) (i32.const 1))
+      (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1)))
+      (local.set $index (i32.const 0))
+      (loop $release
+        (if (i32.eqz (i32.load offset=52 (call $sceneFragment (local.get $index))))
+          (then
+            (if (i32.eq (call $sceneOrder (local.get $index) (local.get $chosen)) (i32.const 1))
+              (then
+                (local.set $other (call $sceneFragment (local.get $index)))
+                (i32.store offset=48 (local.get $other) (i32.sub (i32.load offset=48 (local.get $other)) (i32.const 1)))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br_if $release (i32.lt_u (local.get $index) (global.get $sceneFragmentCount))))
+      (call $sceneWriteFragment (local.get $fragment) (local.get $copy) (local.get $start))
+      (br $write)))
+    (call $hb_free (local.get $copy))
+    (global.set $emittedScrollRef (i32.const -1))
+    (call $clipZeroRunBegin))
+  ;; Counts, for each fragment not written, the ones not written that it
+  ;; is in front of.
+  (func $sceneCountBehind
+    (local $index i32) (local $other i32) (local $relation i32) (local $entry i32)
+    (block $done (loop $clear
+      (br_if $done (i32.ge_u (local.get $index) (global.get $sceneFragmentCount)))
+      (i32.store offset=48 (call $sceneFragment (local.get $index)) (i32.const 0))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $clear)))
+    (local.set $index (i32.const 1))
+    (block $done (loop $each
+      (br_if $done (i32.ge_u (local.get $index) (global.get $sceneFragmentCount)))
+      (local.set $other (i32.const 0))
+      (if (i32.eqz (i32.load offset=52 (call $sceneFragment (local.get $index))))
+        (then
+          (loop $others
+            (if (i32.eqz (i32.load offset=52 (call $sceneFragment (local.get $other))))
+              (then
+                (local.set $relation (call $sceneOrder (local.get $index) (local.get $other)))
+                (if (local.get $relation)
+                  (then
+                    (local.set $entry (call $sceneFragment (select (local.get $index) (local.get $other) (i32.eq (local.get $relation) (i32.const 1)))))
+                    (i32.store offset=48 (local.get $entry) (i32.add (i32.load offset=48 (local.get $entry)) (i32.const 1)))))))
+            (local.set $other (i32.add (local.get $other) (i32.const 1)))
+            (br_if $others (i32.lt_u (local.get $other) (local.get $index))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $each))))
+  ;; $sceneCompare of fragments $first and $second for the order, the same
+  ;; from both sides: two that still cut each other keep the order of the
+  ;; paint.
+  (func $sceneOrder (param $first i32) (param $second i32) (result i32)
+    (local $relation i32)
+    (if (i32.lt_u (local.get $first) (local.get $second))
+      (then (return (i32.sub (i32.const 0) (call $sceneOrder (local.get $second) (local.get $first))))))
+    (local.set $relation (call $sceneCompare (call $sceneFragment (local.get $first)) (call $sceneFragment (local.get $second))))
+    (if (i32.eq (local.get $relation) (i32.const 2)) (then (return (i32.const 0))))
+    (local.get $relation))
+  ;; Splits a fragment that is not written by the plane of another one
+  ;; that it covers or that covers it; 0 when no plane cuts one.
+  (func $sceneBreakRing (result i32)
+    (local $index i32) (local $other i32)
+    (loop $each
+      (if (i32.eqz (i32.load offset=52 (call $sceneFragment (local.get $index))))
+        (then
+          (local.set $other (i32.const 0))
+          (loop $others
+            (if (i32.and (i32.ne (local.get $other) (local.get $index)) (i32.eqz (i32.load offset=52 (call $sceneFragment (local.get $other)))))
+              (then
+                (if (call $sceneOrder (local.get $index) (local.get $other))
+                  (then (if (call $sceneSplit (local.get $index) (local.get $other)) (then (return (i32.const 1))))))))
+            (local.set $other (i32.add (local.get $other) (i32.const 1)))
+            (br_if $others (i32.lt_u (local.get $other) (global.get $sceneFragmentCount))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $each (i32.lt_u (local.get $index) (global.get $sceneFragmentCount))))
+    (i32.const 0))
+
+  ;; Writes the range of the fragment's plane from the copy $copy of the
+  ;; bytes at offset $start, between the clips of its cuts: at most eight
+  ;; for one clip command, the limit of the shaders. A range draws under
+  ;; clips of its own, so the cuts clip it as the tile of a pattern with
+  ;; the identity map.
+  (func $sceneWriteFragment (param $fragment i32) (param $copy i32) (param $start i32)
+    (local $plane i32) (local $length i32) (local $target i32) (local $cut i32) (local $wraps i32) (local $count i32)
+    (local $clipBase i32) (local $clipCount i32) (local $top i32) (local $x f32) (local $y f32) (local $reach f64)
+    (local $left f64) (local $first f64) (local $width f64) (local $height f64)
+    (local.set $plane (call $scenePlane (i32.load (local.get $fragment))))
+    (local.set $cut (i32.load offset=8 (local.get $fragment)))
+    (local.set $x (call $luToPx (global.get $scrollAmbX))) (local.set $y (call $luToPx (global.get $scrollAmbY)))
+    (if (local.get $cut)
+      (then
+        (local.set $clipBase (global.get $clipListBase)) (local.set $clipCount (global.get $clipListCount))
+        (local.set $top (global.get $clipArenaTop))
+        (local.set $left (f64.sub (f64.floor (f64.load offset=16 (local.get $fragment))) (f64.const 2)))
+        (local.set $first (f64.sub (f64.floor (f64.load offset=24 (local.get $fragment))) (f64.const 2)))
+        (local.set $width (f64.add (f64.sub (f64.ceil (f64.load offset=32 (local.get $fragment))) (local.get $left)) (f64.const 2)))
+        (local.set $height (f64.add (f64.sub (f64.ceil (f64.load offset=40 (local.get $fragment))) (local.get $first)) (f64.const 2)))
+        (local.set $reach (f64.add (f64.add (local.get $width) (local.get $height)) (f64.const 4)))
+        (block $wrapped (loop $wrap
+          (br_if $wrapped (i32.eqz (local.get $cut)))
+          (global.set $emittedScrollRef (i32.const -1))
+          (call $emitSetScroll)
+          (global.set $clipListBase (global.get $clipArenaTop)) (global.set $clipListCount (i32.const 0))
+          (local.set $count (i32.const 0))
+          (block $full (loop $cuts
+            (br_if $full (i32.or (i32.eqz (local.get $cut)) (i32.ge_u (local.get $count) (i32.const 8))))
+            (local.set $cut (i32.add (global.get $sceneCuts) (i32.shl (i32.sub (local.get $cut) (i32.const 1)) (i32.const 5))))
+            (call $sceneAppendCut (f64.load (local.get $cut)) (f64.load offset=8 (local.get $cut)) (f64.load offset=16 (local.get $cut))
+              (f64.add (local.get $left) (f64.mul (local.get $width) (f64.const 0.5))) (f64.add (local.get $first) (f64.mul (local.get $height) (f64.const 0.5)))
+              (local.get $reach) (i32.load offset=28 (local.get $cut)))
+            (local.set $cut (i32.load offset=24 (local.get $cut)))
+            (local.set $count (i32.add (local.get $count) (i32.const 1)))
+            (br $cuts)))
+          (call $emitPushClip)
+          (call $emitPushPattern (f32.demote_f64 (local.get $width)) (f32.demote_f64 (local.get $height))
+            (f32.const 1) (f32.const 0) (f32.const 0) (f32.const 1) (f32.const 0) (f32.const 0)
+            (f32.add (f32.demote_f64 (local.get $left)) (local.get $x)) (f32.add (f32.demote_f64 (local.get $first)) (local.get $y))
+            (f32.demote_f64 (local.get $width)) (f32.demote_f64 (local.get $height))
+            (f32.const 0) (f32.const 0) (f32.const 1))
+          (local.set $wraps (i32.add (local.get $wraps) (i32.const 1)))
+          (br $wrap)))
+        (global.set $clipListBase (local.get $clipBase)) (global.set $clipListCount (local.get $clipCount))
+        (global.set $clipArenaTop (local.get $top))))
+    (local.set $length (i32.sub (i32.load offset=8 (local.get $plane)) (i32.load offset=4 (local.get $plane))))
+    (local.set $target (call $commandReserve (local.get $length)))
+    (memory.copy (local.get $target) (i32.add (local.get $copy) (i32.sub (i32.load offset=4 (local.get $plane)) (local.get $start))) (local.get $length))
+    (global.set $commandCursor (i32.add (local.get $target) (local.get $length)))
+    (block $done (loop $unwrap
+      (br_if $done (i32.eqz (local.get $wraps)))
+      (call $emitPopPattern)
+      (call $emitPopClip)
+      (local.set $wraps (i32.sub (local.get $wraps) (i32.const 1)))
+      (br $unwrap))))
+  ;; Appends the half plane $a X + $b Y + $c >= 0, whose ($a, $b) has the
+  ;; length 1, to the clip list with the entry flags $flags: a square of twice $reach whose left edge
+  ;; is the line, from the point of it next to ($x, $y).
+  (func $sceneAppendCut (param $a f64) (param $b f64) (param $c f64) (param $x f64) (param $y f64) (param $reach f64) (param $flags i32)
+    (local $savedA f32) (local $savedB f32) (local $savedC f32) (local $savedD f32) (local $savedE f32) (local $savedF f32) (local $savedActive i32)
+    (local $distance f64) (local $size f32)
+    (local.set $savedA (global.get $curXformA)) (local.set $savedB (global.get $curXformB)) (local.set $savedC (global.get $curXformC))
+    (local.set $savedD (global.get $curXformD)) (local.set $savedE (global.get $curXformE)) (local.set $savedF (global.get $curXformF))
+    (local.set $savedActive (global.get $curXformActive))
+    (local.set $distance (f64.add (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $b) (local.get $y))) (local.get $c)))
+    (global.set $curXformActive (i32.const 1))
+    (global.set $curXformA (f32.demote_f64 (local.get $a))) (global.set $curXformB (f32.demote_f64 (local.get $b)))
+    (global.set $curXformC (f32.demote_f64 (f64.neg (local.get $b)))) (global.set $curXformD (f32.demote_f64 (local.get $a)))
+    (global.set $curXformE (f32.demote_f64 (f64.sub (local.get $x) (f64.mul (local.get $a) (local.get $distance)))))
+    (global.set $curXformF (f32.demote_f64 (f64.sub (local.get $y) (f64.mul (local.get $b) (local.get $distance)))))
+    (local.set $size (f32.demote_f64 (local.get $reach)))
+    (call $clipListAppendKind (f32.const 0) (f32.neg (local.get $size)) (f32.mul (local.get $size) (f32.const 2)) (f32.mul (local.get $size) (f32.const 2))
+      (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0) (local.get $flags))
+    (global.set $curXformA (local.get $savedA)) (global.set $curXformB (local.get $savedB)) (global.set $curXformC (local.get $savedC))
+    (global.set $curXformD (local.get $savedD)) (global.set $curXformE (local.get $savedE)) (global.set $curXformF (local.get $savedF))
+    (global.set $curXformActive (local.get $savedActive)))

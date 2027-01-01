@@ -1,0 +1,379 @@
+  ;; The geometry of boxes under a projective transform (perspective() and
+  ;; matrix3d(), engine-projection.watpart) and in 3D rendering contexts
+  ;; (CSS Transforms 2 §4, engine-scene.watpart). A record holds the third row of
+  ;; its own transform as g, h and i - 1 (f64 @768, @776, @784; zeros for
+  ;; an affine), then what a scene needs of the 4 x 4 matrix: m13, m23, m31,
+  ;; m32, m33 - 1, the depth of the translation and m34 (f64 @792 to @840),
+  ;; its perspective property (f64 @848, 0 for none) with its origin on the
+  ;; page (@856, @864), and the flags GEOMETRY_SCENE_* (u32 @872). Flag 65536
+  ;; stands when its transform or one above it is projective or has a depth
+  ;; that a scene or a perspective around it shows.
+  ;; Its composed affine (@464) and transformed bounds (@256) then hold no
+  ;; client position: the readers of client space take the map of
+  ;; $geometryClientMatrix, which applies the scroll of each scroller where
+  ;; it is, under the transforms outside it.
+  (global $GEOMETRY_FLAG_PROJECTIVE i32 (i32.const 65536)) (; host ;)
+  (func $geometryProjective (param $r i32) (result i32)
+    (i32.and (i32.load offset=16 (local.get $r)) (global.get $GEOMETRY_FLAG_PROJECTIVE)))
+  ;; Whether record $r's own transform is projective.
+  (func $geometryOwnProjective (param $r i32) (result i32)
+    (i32.or (i32.or (f64.ne (f64.load offset=768 (local.get $r)) (f64.const 0)) (f64.ne (f64.load offset=776 (local.get $r)) (f64.const 0)))
+      (f64.ne (f64.load offset=784 (local.get $r)) (f64.const 0))))
+  ;; Sets the flag of record $r, whose parent is $p (0: a root).
+  (func $geometryDeriveProjective (param $r i32) (param $p i32)
+    (local $flags i32)
+    (local.set $flags (i32.and (i32.load offset=16 (local.get $r)) (i32.const -65537)))
+    (if (i32.or (call $geometryOwnProjective (local.get $r))
+          (if (result i32) (local.get $p)
+            (then (i32.or (call $geometryProjective (local.get $p))
+              (i32.and (i32.ne (i32.and (i32.load offset=872 (local.get $r)) (global.get $GEOMETRY_SCENE_DEPTH)) (i32.const 0))
+                (i32.or (i32.and (i32.load offset=872 (local.get $p)) (global.get $GEOMETRY_SCENE_PRESERVES))
+                  (f64.gt (f64.load offset=848 (local.get $p)) (f64.const 0))))))
+            (else (i32.const 0))))
+      (then (local.set $flags (i32.or (local.get $flags) (global.get $GEOMETRY_FLAG_PROJECTIVE)))))
+    (i32.store offset=16 (local.get $r) (local.get $flags)))
+
+  ;; The map of the scroll space of record $r of $s to client space: the
+  ;; rows x, y and w of nine f64, valid until the next call.
+  (global $geometryClientMatrixBase (mut i32) (i32.const 0))
+  (func $geometryClientMatrix (param $s i32) (param $r i32) (result i32)
+    (call $geometryMatrixTo (local.get $s) (local.get $r) (i32.const 0)))
+  ;; $geometryClientMatrix, or with record $stop that holds $r in its scene,
+  ;; the map to the space around $stop. The map keeps its row z at 72 and
+  ;; its third column (x, y, w, z) at 96. A box that does not extend the
+  ;; scene of its parent leaves its plane there (§4.1.2).
+  (func $geometryMatrixTo (param $s i32) (param $r i32) (param $stop i32) (result i32)
+    (local $m i32) (local $p i32) (local $column i32) (local $c i32) (local $stride i32) (local $last i32)
+    (local $x f64) (local $y f64) (local $w f64) (local $z f64) (local $dx f64) (local $dy f64) (local $px f64) (local $py f64) (local $pw f64) (local $pz f64)
+    (if (i32.eqz (global.get $geometryClientMatrixBase))
+      (then (global.set $geometryClientMatrixBase (call $allocate (i32.const 128)))))
+    (local.set $m (global.get $geometryClientMatrixBase))
+    (memory.fill (local.get $m) (i32.const 0) (i32.const 128))
+    (f64.store (local.get $m) (f64.const 1)) (f64.store offset=32 (local.get $m) (f64.const 1)) (f64.store offset=64 (local.get $m) (f64.const 1))
+    (f64.store offset=120 (local.get $m) (f64.const 1))
+    (loop $up
+      ;; Its own transform, then the scroll between its space and its
+      ;; parent's.
+      (local.set $p (i32.load offset=8 (local.get $r)))
+      (if (i32.and (i32.load offset=16 (local.get $r)) (i32.const 32768)) (then (local.set $p (i32.const -1))))
+      (local.set $p (if (result i32) (i32.lt_s (local.get $p) (i32.const 0)) (then (i32.const 0)) (else (call $geometryRecord (local.get $s) (local.get $p)))))
+      (local.set $dx (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 0) (i32.const 0)))
+      (local.set $dy (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 0)))
+      (if (local.get $p)
+        (then
+          (local.set $dx (f64.sub (local.get $dx) (call $geometryScrollShift (local.get $s) (local.get $p) (i32.const 0) (i32.const 0))))
+          (local.set $dy (f64.sub (local.get $dy) (call $geometryScrollShift (local.get $s) (local.get $p) (i32.const 1) (i32.const 0))))))
+      (local.set $column (i32.const 0))
+      (local.set $last (i32.or (i32.eq (local.get $r) (local.get $stop)) (i32.eqz (local.get $p))))
+      (loop $columns
+        ;; Columns 0 to 2 are 24 bytes from row to row, the third 8.
+        (local.set $stride (select (i32.const 24) (i32.const 8) (i32.lt_u (local.get $column) (i32.const 3))))
+        (local.set $c (i32.add (local.get $m) (select (i32.shl (local.get $column) (i32.const 3)) (i32.const 96) (i32.lt_u (local.get $column) (i32.const 3)))))
+        (local.set $x (f64.load (local.get $c)))
+        (local.set $y (f64.load (i32.add (local.get $c) (local.get $stride))))
+        (local.set $w (f64.load (i32.add (local.get $c) (i32.shl (local.get $stride) (i32.const 1)))))
+        (local.set $z (f64.load (i32.add (local.get $c) (i32.mul (local.get $stride) (i32.const 3)))))
+        (local.set $pw (f64.add
+          (f64.add (f64.add (f64.mul (f64.load offset=768 (local.get $r)) (local.get $x)) (f64.mul (f64.load offset=776 (local.get $r)) (local.get $y)))
+            (f64.mul (f64.add (f64.load offset=784 (local.get $r)) (f64.const 1)) (local.get $w)))
+          (f64.mul (f64.load offset=840 (local.get $r)) (local.get $z))))
+        (local.set $px (f64.sub (f64.add (f64.add
+          (f64.add (f64.mul (f64.load offset=416 (local.get $r)) (local.get $x)) (f64.mul (f64.load offset=432 (local.get $r)) (local.get $y)))
+          (f64.mul (f64.load offset=448 (local.get $r)) (local.get $w))) (f64.mul (f64.load offset=808 (local.get $r)) (local.get $z)))
+          (f64.mul (local.get $dx) (local.get $pw))))
+        (local.set $py (f64.sub (f64.add (f64.add
+          (f64.add (f64.mul (f64.load offset=424 (local.get $r)) (local.get $x)) (f64.mul (f64.load offset=440 (local.get $r)) (local.get $y)))
+          (f64.mul (f64.load offset=456 (local.get $r)) (local.get $w))) (f64.mul (f64.load offset=816 (local.get $r)) (local.get $z)))
+          (f64.mul (local.get $dy) (local.get $pw))))
+        (local.set $pz (f64.add
+          (f64.add (f64.mul (f64.load offset=792 (local.get $r)) (local.get $x)) (f64.mul (f64.load offset=800 (local.get $r)) (local.get $y)))
+          (f64.add (f64.mul (f64.add (f64.load offset=824 (local.get $r)) (f64.const 1)) (local.get $z)) (f64.mul (f64.load offset=832 (local.get $r)) (local.get $w)))))
+        ;; The perspective of the parent, about its origin (§8).
+        (if (local.get $p)
+          (then
+            (if (f64.gt (f64.load offset=848 (local.get $p)) (f64.const 0))
+              (then
+                (local.set $z (f64.div (local.get $pz) (f64.load offset=848 (local.get $p))))
+                (local.set $px (f64.sub (local.get $px) (f64.mul (f64.load offset=856 (local.get $p)) (local.get $z))))
+                (local.set $py (f64.sub (local.get $py) (f64.mul (f64.load offset=864 (local.get $p)) (local.get $z))))
+                (local.set $pw (f64.sub (local.get $pw) (local.get $z)))))
+            (if (i32.eqz (i32.or (local.get $last) (i32.and (i32.load offset=872 (local.get $p)) (global.get $GEOMETRY_SCENE_PRESERVES))))
+              (then (local.set $pz (f64.const 0))))))
+        (f64.store (local.get $c) (local.get $px))
+        (f64.store (i32.add (local.get $c) (local.get $stride)) (local.get $py))
+        (f64.store (i32.add (local.get $c) (i32.shl (local.get $stride) (i32.const 1))) (local.get $pw))
+        (f64.store (i32.add (local.get $c) (i32.mul (local.get $stride) (i32.const 3))) (local.get $pz))
+        (local.set $column (i32.add (local.get $column) (i32.const 1)))
+        (br_if $columns (i32.lt_u (local.get $column) (i32.const 4))))
+      (local.set $r (local.get $p))
+      (br_if $up (i32.eqz (local.get $last))))
+    (local.get $m))
+
+  ;; ---- 3D rendering contexts ----
+  ;; The used transform-style of the box is preserve-3d.
+  (global $GEOMETRY_SCENE_PRESERVES i32 (i32.const 1))
+  (global $GEOMETRY_SCENE_BACKFACE_HIDDEN i32 (i32.const 2))
+  ;; The transform is no 2D matrix.
+  (global $GEOMETRY_SCENE_DEPTH i32 (i32.const 4))
+  (global $GEOMETRY_SCENE_TRANSFORMABLE i32 (i32.const 8))
+  ;; The used transform-style is preserve-3d while the opacity is 1: an
+  ;; animation of the opacity turns GEOMETRY_SCENE_PRESERVES on and off.
+  (global $GEOMETRY_SCENE_PRESERVES_OPAQUE i32 (i32.const 16))
+  ;; The parts of the facts of a style ($geometryFactsOfStore) for scenes.
+  (func $geometrySceneFacts (param $facts i32) (param $store i32) (param $zoom f64)
+    (local $flags i32) (local $depth f64)
+    (if (i32.eqz (local.get $store)) (then (return)))
+    (if (call $perspectivePreserves (local.get $store))
+      (then (if (i32.eqz (i32.or (call $perspectiveGroups (local.get $store))
+              (i32.or (call $geometryStyleIsolates (local.get $store)) (call $storeFilters (local.get $store)))))
+        (then (local.set $flags (i32.or (global.get $GEOMETRY_SCENE_PRESERVES_OPAQUE)
+          (select (i32.const 0) (global.get $GEOMETRY_SCENE_PRESERVES) (call $geometryStyleTranslucent (local.get $store)))))))))
+    (if (call $perspectiveBackfaceHidden (local.get $store))
+      (then
+        (local.set $flags (i32.or (local.get $flags) (global.get $GEOMETRY_SCENE_BACKFACE_HIDDEN)))
+        (global.set $geometrySceneBackfaces (i32.const 1))))
+    (i32.store offset=120 (local.get $facts) (local.get $flags))
+    (local.set $depth (call $perspectiveLength (local.get $store)))
+    (if (f64.lt (local.get $depth) (f64.const 0)) (then (return)))
+    ;; A length below 1px gives a depth of 1px (§8).
+    (f64.store offset=128 (local.get $facts) (f64.max (f64.const 1) (f64.mul (local.get $depth) (local.get $zoom))))
+    (call $perspectiveOriginRead (local.get $store))
+    (f64.store offset=136 (local.get $facts) (f64.mul (global.get $perspectiveOriginX) (local.get $zoom)))
+    (f64.store offset=144 (local.get $facts) (f64.mul (global.get $perspectiveOriginY) (local.get $zoom)))
+    (f64.store offset=152 (local.get $facts) (global.get $perspectiveOriginXFraction))
+    (f64.store offset=160 (local.get $facts) (global.get $perspectiveOriginYFraction)))
+  ;; The parent record of $r, 0 for a root and an element of the top layer.
+  (func $geometrySceneParent (param $s i32) (param $r i32) (result i32)
+    (if (i32.or (i32.lt_s (i32.load offset=8 (local.get $r)) (i32.const 0)) (i32.and (i32.load offset=16 (local.get $r)) (i32.const 32768)))
+      (then (return (i32.const 0))))
+    (call $geometryRecord (local.get $s) (i32.load offset=8 (local.get $r))))
+  ;; Whether the box of record $r extends the scene of its parent (§4.1).
+  (func $geometryExtendsScene (param $s i32) (param $r i32) (result i32)
+    (if (i32.eqz (i32.and (i32.load offset=872 (local.get $r)) (global.get $GEOMETRY_SCENE_TRANSFORMABLE))) (then (return (i32.const 0))))
+    (local.set $r (call $geometrySceneParent (local.get $s) (local.get $r)))
+    (if (i32.eqz (local.get $r)) (then (return (i32.const 0))))
+    (i32.and (i32.load offset=872 (local.get $r)) (global.get $GEOMETRY_SCENE_PRESERVES)))
+  (func $geometrySceneRoot (param $s i32) (param $r i32) (result i32)
+    (block $root (loop $up
+      (br_if $root (i32.eqz (call $geometryExtendsScene (local.get $s) (local.get $r))))
+      (local.set $r (call $geometrySceneParent (local.get $s) (local.get $r)))
+      (br $up)))
+    (local.get $r))
+
+  ;; Whether backface-visibility: hidden hides the content of record $r:
+  ;; that of a box around it, but for the boxes that extend the scene of
+  ;; that box (§10).
+  (global $geometrySceneBackfaces (mut i32) (i32.const 0))
+  (func $geometrySceneHidden (param $s i32) (param $r i32) (result i32)
+    (local $extends i32)
+    (if (i32.eqz (global.get $geometrySceneBackfaces)) (then (return (i32.const 0))))
+    (loop $up
+      (if (i32.eqz (local.get $extends))
+        (then (if (i32.eq (i32.and (i32.load offset=872 (local.get $r)) (i32.const 10)) (i32.const 10))
+          (then (if (call $geometryShowsBack (call $geometryMatrixTo (local.get $s) (local.get $r) (call $geometrySceneRoot (local.get $s) (local.get $r))))
+            (then (return (i32.const 1))))))))
+      (local.set $extends (call $geometryExtendsScene (local.get $s) (local.get $r)))
+      (local.set $r (call $geometrySceneParent (local.get $s) (local.get $r)))
+      (br_if $up (local.get $r)))
+    (i32.const 0))
+  ;; Whether the element of row 3 and column 3 of the inverse of map $m of
+  ;; $geometryMatrixTo is negative: the cofactor over the determinant.
+  (func $geometryShowsBack (param $m i32) (result i32)
+    (local $cofactor f64)
+    (local.set $cofactor (call $geometryMinor (local.get $m) (i32.const 0) (i32.const 8) (i32.const 16)))
+    (f64.lt (f64.mul (local.get $cofactor)
+      (f64.add
+        (f64.sub (f64.mul (f64.load offset=72 (local.get $m)) (call $geometryMinor (local.get $m) (i32.const 8) (i32.const 96) (i32.const 16)))
+          (f64.mul (f64.load offset=80 (local.get $m)) (call $geometryMinor (local.get $m) (i32.const 0) (i32.const 96) (i32.const 16))))
+        (f64.sub (f64.mul (f64.load offset=120 (local.get $m)) (local.get $cofactor))
+          (f64.mul (f64.load offset=88 (local.get $m)) (call $geometryMinor (local.get $m) (i32.const 0) (i32.const 8) (i32.const 96))))))
+      (f64.const 0)))
+  ;; The determinant of the rows x, y and w of the columns at $a, $b and $c.
+  (func $geometryMinor (param $m i32) (param $a i32) (param $b i32) (param $c i32) (result f64)
+    (local $ax f64) (local $ay f64) (local $aw f64) (local $bx f64) (local $by f64) (local $bw f64) (local $cx f64) (local $cy f64) (local $cw f64)
+    (call $geometryMatrixColumn (local.get $m) (local.get $a)) (local.set $aw) (local.set $ay) (local.set $ax)
+    (call $geometryMatrixColumn (local.get $m) (local.get $b)) (local.set $bw) (local.set $by) (local.set $bx)
+    (call $geometryMatrixColumn (local.get $m) (local.get $c)) (local.set $cw) (local.set $cy) (local.set $cx)
+    (f64.add
+      (f64.sub (f64.mul (local.get $ax) (f64.sub (f64.mul (local.get $by) (local.get $cw)) (f64.mul (local.get $cy) (local.get $bw))))
+        (f64.mul (local.get $bx) (f64.sub (f64.mul (local.get $ay) (local.get $cw)) (f64.mul (local.get $cy) (local.get $aw)))))
+      (f64.mul (local.get $cx) (f64.sub (f64.mul (local.get $ay) (local.get $bw)) (f64.mul (local.get $by) (local.get $aw))))))
+  (func $geometryMatrixColumn (param $m i32) (param $column i32) (result f64 f64 f64)
+    (local $stride i32)
+    (local.set $stride (select (i32.const 8) (i32.const 24) (i32.eq (local.get $column) (i32.const 96))))
+    (local.set $m (i32.add (local.get $m) (local.get $column)))
+    (f64.load (local.get $m)) (f64.load (i32.add (local.get $m) (local.get $stride)))
+    (f64.load (i32.add (local.get $m) (i32.shl (local.get $stride) (i32.const 1)))))
+
+  ;; Whether record $i shows in front of record $j at the client point of
+  ;; the hit test because of their depth in a scene that has both: 1 or 0,
+  ;; or -1 when one plane has both or the depths are equal.
+  (global $geometryScenePointX (mut f64) (f64.const 0))
+  (global $geometryScenePointY (mut f64) (f64.const 0))
+  (global $geometrySceneAt (mut i32) (i32.const 0))
+  (global $geometryScenePlane (mut i32) (i32.const 0))
+  (global $geometrySceneNext (mut i32) (i32.const 0))
+  (func $geometrySceneRank (param $s i32) (param $i i32) (param $j i32) (result i32)
+    (local $ri i32) (local $rj i32) (local $root i32) (local $plane i32) (local $next i32) (local $di f64) (local $dj f64)
+    (local.set $ri (call $geometryRecord (local.get $s) (local.get $i)))
+    (local.set $rj (call $geometryRecord (local.get $s) (local.get $j)))
+    (if (i32.eqz (i32.or (call $geometryProjective (local.get $ri)) (call $geometryProjective (local.get $rj)))) (then (return (i32.const -1))))
+    (loop $scenesI
+      (call $geometrySceneStep (local.get $s) (local.get $ri))
+      (local.set $root (global.get $geometrySceneAt))
+      (if (i32.eqz (local.get $root)) (then (return (i32.const -1))))
+      (local.set $plane (global.get $geometryScenePlane)) (local.set $next (global.get $geometrySceneNext))
+      (global.set $geometrySceneNext (local.get $rj))
+      (block $none (loop $scenesJ
+        (br_if $none (i32.eqz (global.get $geometrySceneNext)))
+        (call $geometrySceneStep (local.get $s) (global.get $geometrySceneNext))
+        (br_if $none (i32.eqz (global.get $geometrySceneAt)))
+        (br_if $scenesJ (i32.ne (global.get $geometrySceneAt) (local.get $root)))
+        (local.set $j (global.get $geometryScenePlane))
+        (if (i32.eq (local.get $j) (local.get $plane)) (then (return (i32.const -1))))
+        (local.set $di (call $geometrySceneDepth (local.get $s) (local.get $plane) (local.get $root)))
+        (local.set $dj (call $geometrySceneDepth (local.get $s) (local.get $j) (local.get $root)))
+        (if (f64.lt (f64.abs (f64.sub (local.get $di) (local.get $dj))) (f64.const 0.001)) (then (return (i32.const -1))))
+        (return (f64.gt (local.get $di) (local.get $dj)))))
+      (local.set $ri (local.get $next))
+      (br_if $scenesI (local.get $ri)))
+    (i32.const -1))
+  ;; The innermost scene around or of record $r: its root, the record whose
+  ;; plane there has $r, and the record around the root.
+  (func $geometrySceneStep (param $s i32) (param $r i32)
+    (local $extends i32)
+    (global.set $geometrySceneAt (i32.const 0)) (global.set $geometryScenePlane (i32.const 0)) (global.set $geometrySceneNext (i32.const 0))
+    (loop $up
+      (local.set $extends (call $geometryExtendsScene (local.get $s) (local.get $r)))
+      (if (i32.or (i32.and (local.get $extends) (i32.ne (i32.and (i32.load offset=872 (local.get $r)) (global.get $GEOMETRY_SCENE_DEPTH)) (i32.const 0)))
+            (i32.and (i32.eqz (local.get $extends)) (i32.and (i32.load offset=872 (local.get $r)) (global.get $GEOMETRY_SCENE_PRESERVES))))
+        (then
+          (if (i32.eqz (global.get $geometryScenePlane)) (then (global.set $geometryScenePlane (local.get $r))))
+          (if (i32.eqz (local.get $extends))
+            (then
+              (global.set $geometrySceneAt (local.get $r))
+              (global.set $geometrySceneNext (call $geometrySceneParent (local.get $s) (local.get $r)))
+              (return)))))
+      (local.set $r (call $geometrySceneParent (local.get $s) (local.get $r)))
+      (br_if $up (local.get $r))))
+  ;; The depth of the point that the plane of record $r shows at the client
+  ;; point, in the space around the scene of $root.
+  (func $geometrySceneDepth (param $s i32) (param $r i32) (param $root i32) (result f64)
+    (local $m i32)
+    (if (i32.eqz (call $geometryLocalPoint (local.get $s) (local.get $r) (global.get $geometryScenePointX) (global.get $geometryScenePointY)))
+      (then (return (f64.const -inf))))
+    (local.set $m (call $geometryMatrixTo (local.get $s) (local.get $r) (local.get $root)))
+    (f64.div (call $geometryMatrixRow (local.get $m) (i32.const 72) (global.get $geometryLocalX) (global.get $geometryLocalY))
+      (call $geometryMatrixRow (local.get $m) (i32.const 48) (global.get $geometryLocalX) (global.get $geometryLocalY))))
+
+  ;; The client bounds of the rectangle ($x, $y, $w, $h) in the scroll
+  ;; space of record $r of $s, stored at $out as left, top, width and
+  ;; height: $geometryTransformedBounds less the scroll, or the bounds of
+  ;; the part in front of the viewer of a projective map (zeros without
+  ;; one).
+  (func $geometryClientBounds (param $s i32) (param $r i32) (param $x f64) (param $y f64) (param $w f64) (param $h f64) (param $out i32)
+    (local $m i32) (local $count i32) (local $point i32) (local $px f64) (local $py f64) (local $pw f64)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64)
+    (if (i32.eqz (call $geometryProjective (local.get $r)))
+      (then
+        (call $geometryTransformedBounds (local.get $r) (local.get $x) (local.get $y) (local.get $w) (local.get $h) (local.get $out))
+        (f64.store (local.get $out) (f64.sub (f64.load (local.get $out))
+          (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 0) (i32.const 1))))
+        (f64.store offset=8 (local.get $out) (f64.sub (f64.load offset=8 (local.get $out))
+          (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 1))))
+        (return)))
+    (local.set $m (call $geometryClientMatrix (local.get $s) (local.get $r)))
+    (local.set $point (call $renderer_engine_projectionPolygon (i32.const 0)))
+    (call $renderer_engine_projectionPolygonRectangle (local.get $point) (local.get $x) (local.get $y)
+      (f64.add (local.get $x) (local.get $w)) (f64.add (local.get $y) (local.get $h)))
+    (local.set $count (call $renderer_engine_projectionClip (local.get $point) (call $renderer_engine_projectionPolygon (i32.const 1)) (i32.const 4)
+      (f64.load offset=48 (local.get $m)) (f64.load offset=56 (local.get $m))
+      (f64.sub (f64.load offset=64 (local.get $m)) (global.get $renderer_engine_PROJECTION_NEAR))))
+    (memory.fill (local.get $out) (i32.const 0) (i32.const 32))
+    (if (i32.eqz (local.get $count)) (then (return)))
+    (local.set $left (f64.const inf)) (local.set $top (f64.const inf))
+    (local.set $right (f64.const -inf)) (local.set $bottom (f64.const -inf))
+    (local.set $point (call $renderer_engine_projectionPolygon (i32.const 1)))
+    (loop $points
+      (local.set $x (f64.load (local.get $point))) (local.set $y (f64.load offset=8 (local.get $point)))
+      (local.set $pw (call $geometryMatrixRow (local.get $m) (i32.const 48) (local.get $x) (local.get $y)))
+      (local.set $px (f64.div (call $geometryMatrixRow (local.get $m) (i32.const 0) (local.get $x) (local.get $y)) (local.get $pw)))
+      (local.set $py (f64.div (call $geometryMatrixRow (local.get $m) (i32.const 24) (local.get $x) (local.get $y)) (local.get $pw)))
+      (local.set $left (f64.min (local.get $left) (local.get $px))) (local.set $right (f64.max (local.get $right) (local.get $px)))
+      (local.set $top (f64.min (local.get $top) (local.get $py))) (local.set $bottom (f64.max (local.get $bottom) (local.get $py)))
+      (local.set $point (i32.add (local.get $point) (i32.const 16)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br_if $points (local.get $count)))
+    (f64.store (local.get $out) (local.get $left)) (f64.store offset=8 (local.get $out) (local.get $top))
+    (f64.store offset=16 (local.get $out) (f64.sub (local.get $right) (local.get $left)))
+    (f64.store offset=24 (local.get $out) (f64.sub (local.get $bottom) (local.get $top))))
+  (func $geometryMatrixRow (param $m i32) (param $row i32) (param $x f64) (param $y f64) (result f64)
+    (local.set $m (i32.add (local.get $m) (local.get $row)))
+    (f64.add (f64.add (f64.mul (f64.load (local.get $m)) (local.get $x)) (f64.mul (f64.load offset=8 (local.get $m)) (local.get $y)))
+      (f64.load offset=16 (local.get $m))))
+  ;; The client bounds of the border box of record $r under a projective
+  ;; transform, as four transient f64.
+  (func $geometryClientBoxAt (param $s i32) (param $r i32) (result i32)
+    (local $out i32)
+    (local.set $out (call $allocateTransient (i32.const 32)))
+    (call $geometryClientBounds (local.get $s) (local.get $r) (f64.load offset=32 (local.get $r)) (f64.load offset=40 (local.get $r))
+      (f64.load offset=48 (local.get $r)) (f64.load offset=56 (local.get $r)) (local.get $out))
+    (local.get $out))
+  ;; The client bounds of record $r's border box (getBoundingClientRect).
+  (func $geometryClientBox (param $s i32) (param $r i32) (result f64 f64 f64 f64)
+    (local $out i32)
+    (if (i32.eqz (call $geometryProjective (local.get $r)))
+      (then (return
+        (f64.sub (f64.load offset=256 (local.get $r)) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 0) (i32.const 1)))
+        (f64.sub (f64.load offset=264 (local.get $r)) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 1)))
+        (f64.load offset=272 (local.get $r)) (f64.load offset=280 (local.get $r)))))
+    (local.set $out (call $geometryClientBoxAt (local.get $s) (local.get $r)))
+    (f64.load (local.get $out)) (f64.load offset=8 (local.get $out)) (f64.load offset=16 (local.get $out)) (f64.load offset=24 (local.get $out)))
+
+  ;; $geometryLocalPoint of a record under a projective transform. A point
+  ;; that the plane of the box shows only behind the viewer is no point of
+  ;; it.
+  (func $geometryLocalPointProjective (param $s i32) (param $r i32) (param $x f64) (param $y f64) (result i32)
+    (local $m i32) (local $determinant f64) (local $w f64)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64) (local $g f64) (local $h f64) (local $i f64)
+    (local.set $m (call $geometryClientMatrix (local.get $s) (local.get $r)))
+    (local.set $a (f64.load (local.get $m))) (local.set $c (f64.load offset=8 (local.get $m))) (local.set $e (f64.load offset=16 (local.get $m)))
+    (local.set $b (f64.load offset=24 (local.get $m))) (local.set $d (f64.load offset=32 (local.get $m))) (local.set $f (f64.load offset=40 (local.get $m)))
+    (local.set $g (f64.load offset=48 (local.get $m))) (local.set $h (f64.load offset=56 (local.get $m))) (local.set $i (f64.load offset=64 (local.get $m)))
+    (local.set $determinant (f64.add
+      (f64.sub (f64.mul (local.get $a) (f64.sub (f64.mul (local.get $d) (local.get $i)) (f64.mul (local.get $f) (local.get $h))))
+        (f64.mul (local.get $c) (f64.sub (f64.mul (local.get $b) (local.get $i)) (f64.mul (local.get $f) (local.get $g)))))
+      (f64.mul (local.get $e) (f64.sub (f64.mul (local.get $b) (local.get $h)) (f64.mul (local.get $d) (local.get $g))))))
+    (if (f64.eq (local.get $determinant) (f64.const 0)) (then (return (i32.const 0))))
+    ;; The rows of the adjugate, over their last.
+    (local.set $w (f64.add
+      (f64.add (f64.mul (f64.sub (f64.mul (local.get $b) (local.get $h)) (f64.mul (local.get $d) (local.get $g))) (local.get $x))
+        (f64.mul (f64.sub (f64.mul (local.get $c) (local.get $g)) (f64.mul (local.get $a) (local.get $h))) (local.get $y)))
+      (f64.sub (f64.mul (local.get $a) (local.get $d)) (f64.mul (local.get $b) (local.get $c)))))
+    (if (f64.eq (local.get $w) (f64.const 0)) (then (return (i32.const 0))))
+    (global.set $geometryLocalX (f64.div (f64.add
+      (f64.add (f64.mul (f64.sub (f64.mul (local.get $d) (local.get $i)) (f64.mul (local.get $f) (local.get $h))) (local.get $x))
+        (f64.mul (f64.sub (f64.mul (local.get $e) (local.get $h)) (f64.mul (local.get $c) (local.get $i))) (local.get $y)))
+      (f64.sub (f64.mul (local.get $c) (local.get $f)) (f64.mul (local.get $e) (local.get $d)))) (local.get $w)))
+    (global.set $geometryLocalY (f64.div (f64.add
+      (f64.add (f64.mul (f64.sub (f64.mul (local.get $f) (local.get $g)) (f64.mul (local.get $b) (local.get $i))) (local.get $x))
+        (f64.mul (f64.sub (f64.mul (local.get $a) (local.get $i)) (f64.mul (local.get $e) (local.get $g))) (local.get $y)))
+      (f64.sub (f64.mul (local.get $e) (local.get $b)) (f64.mul (local.get $a) (local.get $f)))) (local.get $w)))
+    (f64.gt (f64.add (f64.add (f64.mul (local.get $g) (global.get $geometryLocalX)) (f64.mul (local.get $h) (global.get $geometryLocalY))) (local.get $i))
+      (f64.const 0)))
+
+  ;; Client point ($x, $y) in the space that the composed affine of record
+  ;; $r maps into (@464): the point plus the scroll, or, under a projective
+  ;; transform, where that affine puts the point of the box that the client
+  ;; point shows (an infinite point for none).
+  (func $geometryAffinePoint (param $s i32) (param $r i32) (param $x f64) (param $y f64) (result f64 f64)
+    (if (i32.eqz (call $geometryProjective (local.get $r)))
+      (then (return
+        (f64.add (local.get $x) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 0) (i32.const 1)))
+        (f64.add (local.get $y) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 1))))))
+    (if (i32.eqz (call $geometryLocalPointProjective (local.get $s) (local.get $r) (local.get $x) (local.get $y)))
+      (then (return (f64.const inf) (f64.const inf))))
+    (f64.add (f64.add (f64.mul (f64.load offset=464 (local.get $r)) (global.get $geometryLocalX))
+      (f64.mul (f64.load offset=480 (local.get $r)) (global.get $geometryLocalY))) (f64.load offset=496 (local.get $r)))
+    (f64.add (f64.add (f64.mul (f64.load offset=472 (local.get $r)) (global.get $geometryLocalX))
+      (f64.mul (f64.load offset=488 (local.get $r)) (global.get $geometryLocalY))) (f64.load offset=504 (local.get $r))))

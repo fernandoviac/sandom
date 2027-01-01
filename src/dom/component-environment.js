@@ -1,8 +1,9 @@
 import { getDefaultGpu } from "../gpu-thread.js";
 import { isGpuThreadCapability } from "./webgpu-facade.js";
 import { realmInheritsGpu } from "../host/realm-capabilities.js";
-import { createEvent, createEventUsing, dispatchEvent, SDEvent, SDEventTarget } from "./events.js";
+import { createEvent, createEventUsing, dispatchEvent, PageTransitionEvent, SDEvent, SDEventTarget } from "./events.js";
 import { createClipboard, memoryClipboard } from "./clipboard.js";
+import { assertTimeZone } from "./local-time.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 
 const environmentState = new WeakMap();
@@ -15,7 +16,15 @@ const constructorToken = Symbol("component platform constructor");
 
 const environmentOptionNames = new Set([
   "navigation",
+  "download",
+  "historyChange",
+  "frames",
+  "cookies",
+  "referrer",
+  "lastModified",
+  "sendBeacon",
   "languages",
+  "locale",
   "online",
   "hardwareConcurrency",
   "maximumTouchPoints",
@@ -166,18 +175,27 @@ function normalizeScreen(screen) {
 export function normalizeComponentEnvironmentOptions(value, target = globalThis) {
   if (value === undefined) value = {};
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("renderComponent environment must be an object");
+    throw new TypeError("environment must be an object");
   }
   for (const key of Reflect.ownKeys(value)) {
     if (typeof key !== "string" || !environmentOptionNames.has(key)) {
-      throw new TypeError(`Unknown renderComponent environment option ${String(key)}`);
+      throw new TypeError(`Unknown environment option ${String(key)}`);
     }
   }
-  for (const name of ["navigation", "fetch", "createWebSocket"]) {
+  for (const name of ["navigation", "download", "historyChange", "sendBeacon", "fetch", "createWebSocket"]) {
     if (value[name] !== undefined && typeof value[name] !== "function") {
       throw new TypeError(`environment.${name} must be a function`);
     }
   }
+  if (value.frames !== undefined) {
+    const missing = ["contentWindow", "contentDocument", "inserted", "removed", "changed"].filter((name) => typeof value.frames?.[name] !== "function");
+    if (missing.length > 0) throw new TypeError(`environment.frames must have the functions contentWindow, contentDocument, inserted, removed and changed; it has no ${missing.join(", ")}`);
+  }
+  if (value.cookies !== undefined && (typeof value.cookies?.read !== "function" || typeof value.cookies?.store !== "function")) {
+    throw new TypeError("environment.cookies must have read() and store(text) functions");
+  }
+  if (value.lastModified !== undefined && !Number.isFinite(value.lastModified)) throw new TypeError("environment.lastModified must be a time in milliseconds");
+  if (value.referrer !== undefined && typeof value.referrer !== "string") throw new TypeError("environment.referrer must be a string");
   for (const name of ["userAgent", "platform"]) {
     if (value[name] !== undefined && (typeof value[name] !== "string" || value[name].length === 0)) {
       throw new TypeError(`environment.${name} must be a nonempty string`);
@@ -190,6 +208,15 @@ export function normalizeComponentEnvironmentOptions(value, target = globalThis)
     ) {
       throw new TypeError("environment.languages must be a nonempty array of nonempty strings");
     }
+  }
+  if (value.locale !== undefined) {
+    let isLocale = typeof value.locale === "string";
+    try {
+      if (isLocale) Intl.getCanonicalLocales(value.locale);
+    } catch {
+      isLocale = false;
+    }
+    if (!isLocale) throw new TypeError(`environment.locale must be a language tag such as "de-DE", received ${String(value.locale)}`);
   }
   for (const name of ["online", "webdriver"]) {
     if (value[name] !== undefined && typeof value[name] !== "boolean") {
@@ -216,8 +243,11 @@ export function normalizeComponentEnvironmentOptions(value, target = globalThis)
   ));
   return Object.freeze({
     navigation: value.navigation ?? null,
+    download: value.download ?? null,
+    historyChange: value.historyChange ?? null,
     language,
     languages,
+    locale: value.locale ?? language,
     online: value.online ?? false,
     hardwareConcurrency: integerCapability(
       value.hardwareConcurrency ?? 1,
@@ -359,11 +389,24 @@ function historyCall(environment, exportName, ...parameters) {
   return document._domCore.status(exportName, document._coreHandle, ...parameters);
 }
 
+// Tells the host of a change of the document's session history: `kind` is
+// "push", "replace" or "traverse", and `url` and `index` are the current
+// entry's.
+function reportHistoryChange(environment, kind) {
+  environment.historyChange?.(Object.freeze({
+    kind,
+    url: currentHref(environment),
+    index: historyCall(environment, "history_index"),
+    length: historyCall(environment, "history_length"),
+  }));
+}
+
 function replaceHistoryEntry(environment, url, state) {
   const internal = stateFor(environment);
   internal.entries[historyCall(environment, "history_index")] = { url: new URL(url.href), state };
   internal.currentURL = new URL(url.href);
   updateDocumentURL(environment);
+  reportHistoryChange(environment, "replace");
 }
 
 function pushHistoryEntry(environment, url, state) {
@@ -372,13 +415,15 @@ function pushHistoryEntry(environment, url, state) {
   internal.entries.push({ url: new URL(url.href), state });
   internal.currentURL = new URL(url.href);
   updateDocumentURL(environment);
+  reportHistoryChange(environment, "push");
 }
 
 // One navigation (HTML "navigate"): `kind` is its history handling
 // ("assign" pushes an entry, "replace" replaces the current one, "reload"
 // keeps it); `target` is "_self" for the document's own navigable, else
-// the name of the new navigable that a form submission targets; `body` is
-// the Blob of a POST request with its `contentType`. `owner` and
+// the name of the navigable that a hyperlink or a form names, with the
+// `rel` and the `referrerPolicy` of that element; `body` is the Blob of a POST request with its
+// `contentType`. `owner` and
 // `propertyName` name the API in the environment's observations. A GET
 // navigation whose URL has a fragment and equals the document's URL
 // except for fragments navigates to the fragment; any other navigation of
@@ -389,6 +434,8 @@ function requestNavigation(environment, kind, requestedURL, {
   propertyName = kind,
   method = "GET",
   target = "_self",
+  rel = "",
+  referrerPolicy = "",
   body = null,
   contentType = null,
 } = {}) {
@@ -429,6 +476,8 @@ function requestNavigation(environment, kind, requestedURL, {
     requestedURL: nextURL.href,
     method,
     target,
+    ...openerRelation(rel, target),
+    referrerPolicy,
     body,
     contentType,
   });
@@ -442,9 +491,10 @@ function requestNavigation(environment, kind, requestedURL, {
     });
     throw error;
   }
-  // Another navigable's document is the host's: this document keeps its
-  // URL and history.
-  if (!self) {
+  // Another navigable's document is the host's, and `null` tells that the
+  // host replaces this document itself: this document keeps its URL and
+  // history.
+  if (!self || accepted === null) {
     environment.observe(owner, propertyName, "caller", false);
     return;
   }
@@ -457,7 +507,7 @@ function requestNavigation(environment, kind, requestedURL, {
       missingHandler: null,
     });
     throw new TypeError(
-      `environment.navigation must return the accepted URL for ${nextURL.href}`,
+      `environment.navigation must return the accepted URL for ${nextURL.href}, or null when the host replaces the document`,
     );
   }
   let finalURL;
@@ -477,23 +527,76 @@ function requestNavigation(environment, kind, requestedURL, {
   environment.observe(owner, propertyName, "caller", false);
 }
 
+// Whether the document that opens in `target` has no opener (HTML "get an
+// element's noopener"), and whether its request has no referrer, by the
+// `rel` of the hyperlink or the form.
+function openerRelation(rel, target) {
+  const tokens = new Set(rel.toLowerCase().split(/[\t\n\f\r ]+/));
+  const noreferrer = tokens.has("noreferrer");
+  return {
+    noopener: noreferrer || tokens.has("noopener") || (target.toLowerCase() === "_blank" && !tokens.has("opener")),
+    noreferrer,
+  };
+}
+
+// The target that the host gets for the name `target`. `_parent` and `_top`
+// are the document's own navigable for a host without `frames`.
+function navigableNamed(environment, target) {
+  const name = target.toLowerCase();
+  if (name === "" || name === "_self") return "_self";
+  if (name !== "_parent" && name !== "_top") return target;
+  return environment.document._environmentOptions?.frames === undefined ? "_self" : name;
+}
+
 // The navigation of a form submission's planned navigation task
 // (form-data.js): `request` holds the history handling `kind`, the `url`,
-// the `method`, the `target`, and for POST the `body` and its
-// `contentType`. A document without a component environment has no
+// the `method`, the `target`, the form's `rel`, and for POST the `body` and
+// its `contentType`. A document without a component environment has no
 // navigation handler.
-export function navigateForForm(document, { kind, url, method, target, body, contentType }) {
+export function navigateForForm(document, { kind, url, method, target, rel, body, contentType }) {
   const environment = document._componentEnvironment;
   if (!environment) {
     throw new DOMException(`Navigation to ${url} requires environment.navigation`, "NotSupportedError");
   }
+  target = navigableNamed(environment, target);
   requestNavigation(environment, kind, url, {
     owner: "HTMLFormElement",
     propertyName: "submit",
     method,
     target,
+    rel,
     body,
     contentType,
+  });
+}
+
+// The navigation of a click on hyperlink `link` to serialized URL `url`
+// (HTML, "follow the hyperlink"), for an environment with a navigation
+// handler, or its download (HTML, "download the hyperlink") for one with a
+// download handler. A link with a download attribute does not navigate.
+function navigateForHyperlink(environment, link, url) {
+  const named = link.getAttribute("target") ??
+    environment.document.querySelector("base[target]")?.getAttribute("target") ?? "";
+  const target = navigableNamed(environment, named);
+  const rel = link.getAttribute("rel") ?? "";
+  if (link.hasAttribute("download")) {
+    environment.download?.(Object.freeze({
+      currentURL: environment.document.URL,
+      requestedURL: url,
+      filename: link.getAttribute("download"),
+      target,
+      ...openerRelation(rel, target),
+      referrerPolicy: link.referrerPolicy,
+    }));
+    return;
+  }
+  if (!environment.navigation) return;
+  requestNavigation(environment, "assign", url, {
+    owner: link.localName === "area" ? "HTMLAreaElement" : "HTMLAnchorElement",
+    propertyName: "click",
+    target,
+    rel,
+    referrerPolicy: link.referrerPolicy,
   });
 }
 
@@ -694,6 +797,7 @@ export class History {
     const currentEntry = internal.entries[index];
     internal.currentURL = new URL(currentEntry.url.href);
     updateDocumentURL(environment);
+    reportHistoryChange(environment, "traverse");
     dispatchPopState(environment, currentEntry.state);
     if (new URL(oldURL).hash !== internal.currentURL.hash) {
       dispatchHashChange(environment, oldURL, internal.currentURL.href);
@@ -711,7 +815,7 @@ function readNavigator(navigator, name, optionName) {
     sourceFor(environment, optionName),
     false,
   );
-  return environment.options[optionName];
+  return stateFor(environment).options[optionName];
 }
 
 // Environment → its Clipboard, made when the page first reads it.
@@ -753,6 +857,21 @@ export class Navigator {
   }
   get webdriver() {
     return readNavigator(this, "webdriver", "webdriver");
+  }
+  // Whether the document has cookies (environment.cookies).
+  get cookieEnabled() {
+    readNavigator(this, "cookieEnabled", "cookies");
+    return navigatorEnvironment.get(this).document._environmentOptions?.cookies !== undefined;
+  }
+  // Sends `data` to `url` without an answer (Beacon). The host sends it, also
+  // when the document goes; without environment.sendBeacon nothing is sent.
+  sendBeacon(url, data = null) {
+    const environment = navigatorEnvironment.get(this);
+    if (arguments.length === 0) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present.");
+    const address = URL.parse(String(url), environment.document.baseURI);
+    if (address === null) throw new TypeError(`Failed to execute 'sendBeacon' on 'Navigator': The URL argument is ill-formed or unsupported.`);
+    if (address.protocol !== "http:" && address.protocol !== "https:") throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).");
+    return Boolean(environment.document._environmentOptions?.sendBeacon?.(address.href, data));
   }
   // [SameObject]: one Clipboard for each environment.
   get clipboard() {
@@ -875,6 +994,9 @@ function installInterfaceDescriptors(
 installInterfaceDescriptors(PopStateEvent, "PopStateEvent", ["state"], {
   installToStringTag: false,
 });
+installInterfaceDescriptors(PageTransitionEvent, "PageTransitionEvent", ["persisted"], {
+  installToStringTag: false,
+});
 installInterfaceDescriptors(HashChangeEvent, "HashChangeEvent", [
   "oldURL",
   "newURL",
@@ -903,6 +1025,8 @@ installInterfaceDescriptors(Navigator, "Navigator", [
   "language",
   "languages",
   "onLine",
+  "cookieEnabled",
+  "sendBeacon",
   "hardwareConcurrency",
   "gpu",
   "maxTouchPoints",
@@ -963,12 +1087,13 @@ export function createComponentEnvironment({
     url: initialURL,
     viewport,
     navigation: options.navigation,
-    language: options.language,
-    languages: options.languages,
-    online: options.online,
-    hardwareConcurrency: options.hardwareConcurrency,
-    maximumTouchPoints: options.maximumTouchPoints,
-    screen: options.screen,
+    download: options.download,
+    historyChange: options.historyChange,
+    // The document's scripts (scripts.js) follow a clicked hyperlink here.
+    followHyperlink: (link, url) => navigateForHyperlink(environment, link, url),
+    get locale() {
+      return stateFor(environment).options.locale;
+    },
     fetch: options.fetch,
     // A realm without WebGPU gives its components none; otherwise they use
     // the GPU-thread facade of that capability.
@@ -977,7 +1102,9 @@ export function createComponentEnvironment({
       return realmOffersGpu ? getDefaultGpu() : null;
     },
     createWebSocket: options.createWebSocket,
-    options,
+    get options() {
+      return stateFor(environment).options;
+    },
     target,
     // A read that succeeds is observed once per owner, property and
     // source: a page reads location on each message it posts, and each
@@ -1031,6 +1158,8 @@ export function createComponentEnvironment({
     scrollRestoration: "auto",
     disposed: false,
     orientationType: null,
+    // The options that the host changes (changeDocumentEnvironment).
+    options,
   };
   environmentState.set(environment, internal);
   historyCall(environment, "history_start");
@@ -1045,15 +1174,54 @@ export function createComponentEnvironment({
     ? null
     : derivedOrientation(environment).type;
   document._componentEnvironment = environment;
-  setDocumentLanguage(document, options.languages[0]);
+  setDocumentLanguage(document, options.languages.join(","));
   updateDocumentURL(environment);
   return Object.freeze(environment);
 }
 
-// The language that a date or time input without a lang follows: the
-// environment's first language, else en (core/dom/input-date-fields.watpart).
-function setDocumentLanguage(document, language) {
-  document._domCore.status("document_date_language_set", document._coreHandle, ...document._domCore.input(language));
+// The user languages of the document, comma separated; none gives en
+// (core/dom/input-date-fields.watpart).
+function setDocumentLanguage(document, languages) {
+  document._domCore.status("document_date_language_set", document._coreHandle, ...document._domCore.input(languages));
+}
+
+const CHANGEABLE_OPTIONS = ["userAgent", "platform", "languages", "locale", "online", "maximumTouchPoints", "screen"];
+
+// Changes the options CHANGEABLE_OPTIONS and the time zone of a document, also
+// while its scripts run. An absent option stays. The window hears `online` or
+// `offline`, and `languagechange`, and its screen orientation hears `change`,
+// each in a task (HTML, "navigator.onLine" and
+// "navigator.language").
+export function changeDocumentEnvironment(document, { timeZone, ...changes }, queueTask) {
+  for (const name of Object.keys(changes)) {
+    if (!CHANGEABLE_OPTIONS.includes(name)) throw new TypeError(`setEnvironment changes ${[...CHANGEABLE_OPTIONS, "timeZone"].join(", ")}; received ${name}`);
+  }
+  const environment = document._componentEnvironment;
+  const before = document._environmentOptions;
+  // The locale follows the language until the host gives one.
+  const options = normalizeComponentEnvironmentOptions({ ...before, ...changes }, environment?.target);
+  const zone = timeZone === undefined ? undefined : assertTimeZone(timeZone, "setEnvironment");
+  document._environmentOptions = Object.freeze({ ...before, ...changes });
+  if (zone !== undefined) {
+    document._timeZone = zone;
+    document._useRealmTimeZone?.(zone);
+  }
+  if (!environment) return;
+  const state = stateFor(environment);
+  const previous = state.options;
+  const previousOrientation = derivedOrientation(environment);
+  state.options = options;
+  const fire = (type, target = environment.target) => queueTask(() => dispatchEvent(target, createEvent(type)));
+  const orientation = derivedOrientation(environment);
+  if (orientation.type !== previousOrientation.type || orientation.angle !== previousOrientation.angle) {
+    state.orientationType = orientation.type;
+    fire("change", environment.screenObject.orientation);
+  }
+  if (previous.online !== options.online) fire(options.online ? "online" : "offline");
+  if (previous.languages.join() !== options.languages.join()) {
+    setDocumentLanguage(document, options.languages.join(","));
+    fire("languagechange");
+  }
 }
 
 export function createImplicitComponentEnvironment(
@@ -1061,31 +1229,23 @@ export function createImplicitComponentEnvironment(
   document,
   options = normalizeComponentEnvironmentOptions(undefined, target),
 ) {
-  const viewport = {};
-  Object.defineProperties(viewport, {
-    width: {
-      enumerable: true,
-      get: () => document._componentRenderSurface?.viewport.width ??
-        document.documentElement?.clientWidth ?? 0,
-    },
-    height: {
-      enumerable: true,
-      get: () => document._componentRenderSurface?.viewport.height ??
-        document.documentElement?.clientHeight ?? 0,
-    },
-  });
-  const fallbackViewport = {
+  // Without a surface the document has the viewport that its host gave it,
+  // also before it has an element.
+  const viewport = {
     get width() {
-      return viewport.width > 0 ? viewport.width : 1280;
+      return (document._componentRenderSurface?.viewport ?? document._viewport).width;
     },
     get height() {
-      return viewport.height > 0 ? viewport.height : 720;
+      return (document._componentRenderSurface?.viewport ?? document._viewport).height;
+    },
+    get density() {
+      return document._componentRenderSurface?.viewport.density ?? document._viewport.deviceScale;
     },
   };
   return createComponentEnvironment({
     document,
     url: document.URL ?? "about:blank",
-    viewport: fallbackViewport,
+    viewport,
     target,
     options,
   });

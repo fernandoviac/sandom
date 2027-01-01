@@ -200,23 +200,59 @@
     (call $handleForIndex (local.get $parentIndex)))
 
   ;; What selector matches read of the tree beyond an element and its
-  ;; ancestors, one byte per node index, cleared at node disposal:
-  ;; bit 1 on a node whose child list a match read (the parent of an
-  ;; element whose position among its siblings a match read: :first-child
-  ;; and the other structural pseudo-classes, a sibling combinator,
-  ;; sibling-index(); an element whose children a match read: :empty,
-  ;; :has(> ...)), and bit 2 on a document whose elements a match read
-  ;; through a pseudo-class that looks past the element and its ancestors
-  ;; (:default, :indeterminate, :checked, :disabled, :enabled and the
-  ;; validity pseudo-classes read a form's controls, a radio button group,
-  ;; a select's options or a fieldset's legend). A child-list change of an
-  ;; element that no match read, in a document of no such match, changes
-  ;; no stored record (records.watpart $appendTreeInvalidation).
+  ;; ancestors: a set of $SELECTOR_READ_ bits per node index (16 bits),
+  ;; cleared at node disposal.
+  ;; CHILD_LIST: a match read the node's child list (the node is the parent
+  ;; of an element whose position among its siblings a match read:
+  ;; :first-child and the other structural pseudo-classes, a sibling
+  ;; combinator, sibling-index(); or a match read its children: :empty,
+  ;; :has(> ...)).
+  ;; TREE, on a document: a match read one of its elements through a
+  ;; pseudo-class that looks past the element and its ancestors (:default,
+  ;; :indeterminate, :checked, :disabled, :enabled and the validity
+  ;; pseudo-classes read a form's controls, a radio button group, a select's
+  ;; options or a fieldset's legend). A child-list change of an element that
+  ;; no match read, in a document of no such match, changes no stored record
+  ;; (records.watpart $appendTreeInvalidation).
+  ;; The marks below come only from the matches of a cascade, whose result
+  ;; the record of $selectorSubject holds. A node without them can change
+  ;; without moving any stored match that reads it that way. A match that a
+  ;; bucket key, the ancestor filter or an earlier part of the selector
+  ;; rejects leaves no mark: what rejected it is the subject's or an
+  ;; ancestor's, whose change resolves the subject again.
+  ;; HAS_OWN: the node is the anchor of a :has() that its own record read.
+  ;; HAS_INSIDE: the anchor of a :has() that the record of a descendant
+  ;; read (".a:has(.b) .c").
+  ;; HAS_OTHER: the anchor of a :has() that the record of another element
+  ;; read (".a:has(.b) + .c", ":host(:has(.b)) .c").
+  ;; HAS_SIBLINGS: a child of the node is the anchor of a :has() that reads
+  ;; the anchor's following siblings (":has(+ .b)").
+  ;; HAS_READ: a compound of a :has() argument was tested on the node.
+  ;; HAS_STATE: a pseudo-class of a :has() argument was.
+  ;; HAS_TREE, on the root of a tree (a document or a shadow root): a :has()
+  ;; argument read an element of the tree through a pseudo-class of TREE.
+  ;; STYLE: the record of another element read the node's style attribute
+  ;; ("[style] .a"). An element's own record follows its style attribute
+  ;; without a mark ($appendStyleInvalidation).
+  ;; EMPTY: the record of another element read whether the node is :empty
+  ;; (":empty + .a", ":nth-child(2 of :empty)").
   (global $selectorTreeReadTable (mut i32) (i32.const 0))
   (global $selectorTreeReadCapacity (mut i32) (i32.const 0))
   (global $SELECTOR_READ_CHILD_LIST i32 (i32.const 1))
   (global $SELECTOR_READ_TREE i32 (i32.const 2))
-  (func $selectorNoteRead (param $index i32) (param $bit i32)
+  (global $SELECTOR_READ_HAS_OWN i32 (i32.const 4))
+  (global $SELECTOR_READ_HAS_OTHER i32 (i32.const 8))
+  (global $SELECTOR_READ_HAS_SIBLINGS i32 (i32.const 16))
+  (global $SELECTOR_READ_HAS_READ i32 (i32.const 32))
+  (global $SELECTOR_READ_HAS_STATE i32 (i32.const 64))
+  (global $SELECTOR_READ_HAS_TREE i32 (i32.const 128))
+  (global $SELECTOR_READ_STYLE i32 (i32.const 256))
+  (global $SELECTOR_READ_EMPTY i32 (i32.const 512))
+  (global $SELECTOR_READ_HAS_INSIDE i32 (i32.const 1024))
+  ;; The element whose cascade collects (cascade-scope.watpart
+  ;; $cascadeCollectNode), 0 outside a cascade.
+  (global $selectorSubject (mut i64) (i64.const 0))
+  (func $selectorNoteRead (param $index i32) (param $bits i32)
     (local $capacity i32) (local $table i32)
     (if (i32.eqz (local.get $index)) (then (return)))
     (if (i32.ge_u (local.get $index) (global.get $selectorTreeReadCapacity))
@@ -224,23 +260,26 @@
         (local.set $capacity (i32.const 64))
         (loop $grow (if (i32.le_u (local.get $capacity) (local.get $index))
           (then (local.set $capacity (i32.mul (local.get $capacity) (i32.const 2))) (br $grow))))
-        (local.set $table (call $allocate (local.get $capacity)))
-        (memory.fill (local.get $table) (i32.const 0) (local.get $capacity))
-        (memory.copy (local.get $table) (global.get $selectorTreeReadTable) (global.get $selectorTreeReadCapacity))
+        (local.set $table (call $allocate (i32.shl (local.get $capacity) (i32.const 1))))
+        (memory.fill (local.get $table) (i32.const 0) (i32.shl (local.get $capacity) (i32.const 1)))
+        (memory.copy (local.get $table) (global.get $selectorTreeReadTable) (i32.shl (global.get $selectorTreeReadCapacity) (i32.const 1)))
         (call $free (global.get $selectorTreeReadTable))
         (global.set $selectorTreeReadTable (local.get $table))
         (global.set $selectorTreeReadCapacity (local.get $capacity))))
-    (local.set $table (i32.add (global.get $selectorTreeReadTable) (local.get $index)))
-    (i32.store8 (local.get $table) (i32.or (i32.load8_u (local.get $table)) (local.get $bit))))
+    (local.set $table (i32.add (global.get $selectorTreeReadTable) (i32.shl (local.get $index) (i32.const 1))))
+    (i32.store16 (local.get $table) (i32.or (i32.load16_u (local.get $table)) (local.get $bits))))
   (func $selectorNoteChildListRead (param $index i32)
     (call $selectorNoteRead (local.get $index) (global.get $SELECTOR_READ_CHILD_LIST)))
-  ;; Whether a match read bit $bit of node $index.
-  (func $selectorRead (param $index i32) (param $bit i32) (result i32)
+  ;; Whether a cascade tests an argument of :has().
+  (func $selectorInHas (result i32)
+    (i32.and (i64.ne (global.get $selectorHasAnchor) (i64.const 0)) (i64.ne (global.get $selectorSubject) (i64.const 0))))
+  ;; Whether a match read node $index in one of the ways $bits.
+  (func $selectorRead (param $index i32) (param $bits i32) (result i32)
     (if (i32.ge_u (local.get $index) (global.get $selectorTreeReadCapacity)) (then (return (i32.const 0))))
-    (i32.ne (i32.and (i32.load8_u (i32.add (global.get $selectorTreeReadTable) (local.get $index))) (local.get $bit)) (i32.const 0)))
+    (i32.ne (i32.and (i32.load16_u (i32.add (global.get $selectorTreeReadTable) (i32.shl (local.get $index) (i32.const 1)))) (local.get $bits)) (i32.const 0)))
   (func $selectorTreeReadDisposeNode (param $index i32)
     (if (i32.lt_u (local.get $index) (global.get $selectorTreeReadCapacity))
-      (then (i32.store8 (i32.add (global.get $selectorTreeReadTable) (local.get $index)) (i32.const 0)))))
+      (then (i32.store16 (i32.add (global.get $selectorTreeReadTable) (i32.shl (local.get $index) (i32.const 1))) (i32.const 0)))))
 
   (func $selectorPreviousElement (param $handle i64) (result i64)
     (local $node i32)
@@ -692,6 +731,10 @@
   (func $selectorMatchPseudoClass (param $handle i64) (param $node i32) (param $code i32) (result i32)
     (local $index i32)
     (local $child i32)
+    (local $has i32)
+    (local.set $has (call $selectorInHas))
+    (if (local.get $has)
+      (then (call $selectorNoteRead (i32.wrap_i64 (local.get $handle)) (global.get $SELECTOR_READ_HAS_STATE))))
     ;; :link and :any-link. Every link is unvisited.
     (if (i32.eq (local.get $code) (i32.const 20))
       (then (return (call $selectorIsLink (local.get $node)))))
@@ -710,7 +753,10 @@
           (i32.or (i32.and (i32.ge_u (local.get $code) (i32.const 12)) (i32.le_u (local.get $code) (i32.const 14)))
             (i32.or (i32.eq (local.get $code) (i32.const 29)) (i32.eq (local.get $code) (i32.const 31))))
           (i32.and (i32.ge_u (local.get $code) (i32.const 56)) (i32.le_u (local.get $code) (i32.const 59))))
-      (then (call $selectorNoteRead (i32.load offset=12 (local.get $node)) (global.get $SELECTOR_READ_TREE))))
+      (then
+        (call $selectorNoteRead (i32.load offset=12 (local.get $node)) (global.get $SELECTOR_READ_TREE))
+        (if (local.get $has)
+          (then (call $selectorNoteRead (call $scopeRootIndex (i32.wrap_i64 (local.get $handle))) (global.get $SELECTOR_READ_HAS_TREE))))))
     (if (i32.ge_u (local.get $code) (i32.const 56))
       (then (return (call $validitySelectorMatches (local.get $handle) (local.get $code)))))
     (if (i32.ge_u (local.get $code) (i32.const 31))
@@ -748,6 +794,8 @@
     (return (call $selectorIsRoot (local.get $handle) (local.get $node))))
     ;; :empty: no element child and no text child with data.
     (call $selectorNoteChildListRead (i32.wrap_i64 (local.get $handle)))
+    (if (i32.and (i64.ne (global.get $selectorSubject) (i64.const 0)) (i64.ne (global.get $selectorSubject) (local.get $handle)))
+      (then (call $selectorNoteRead (i32.wrap_i64 (local.get $handle)) (global.get $SELECTOR_READ_EMPTY))))
     (local.set $index (i32.load offset=20 (local.get $node)))
     (block $none
       (loop $children
@@ -954,6 +1002,8 @@
     (local $end i32)
     (local $attribute i32)
     (local $result i32)
+    (if (call $selectorInHas)
+      (then (call $selectorNoteRead (i32.wrap_i64 (local.get $handle)) (global.get $SELECTOR_READ_HAS_READ))))
     (local.set $node (call $htmlNodePointer (local.get $handle)))
     (local.set $part (i32.add (local.get $compound) (i32.const 4)))
     (local.set $end (i32.add (local.get $compound) (i32.load (local.get $compound))))
@@ -995,6 +1045,7 @@
                   (call $elementUsesHtmlNames (local.get $node))))
                 (return (i32.const 0)))
               ;; [attribute]
+              (call $selectorNoteStyleRead (local.get $handle) (local.get $part))
               (local.set $result (call $selectorMatchAttribute (local.get $node) (local.get $part)))
               (br_if $next (i32.gt_s (local.get $result) (i32.const 0)))
               (return (local.get $result)))
@@ -1016,6 +1067,15 @@
         (local.set $part (i32.add (local.get $part) (i32.load offset=4 (local.get $part))))
         (br $parts)))
     (i32.const 1))
+
+  ;; Marks an element whose style attribute the record of another element
+  ;; reads through attribute part $part.
+  (func $selectorNoteStyleRead (param $handle i64) (param $part i32)
+    (if (i32.or (i64.eqz (global.get $selectorSubject)) (i64.eq (global.get $selectorSubject) (local.get $handle)))
+      (then (return)))
+    (if (call $selectorStringEqual (i32.add (local.get $part) (i32.const 32)) (i32.load offset=28 (local.get $part))
+          (i32.const 0x036e7340) (i32.const 5) (i32.const 1))
+      (then (call $selectorNoteRead (i32.wrap_i64 (local.get $handle)) (global.get $SELECTOR_READ_STYLE)))))
 
   ;; An unqualified attribute name selects the null namespace. A wildcard
   ;; may find several same-local-name attributes; any matching value wins.
@@ -1128,6 +1188,11 @@
     (local $hasMatch i32)
     (local.set $code (i32.load offset=8 (local.get $part)))
     (local.set $argument (i32.add (local.get $part) (i32.const 16)))
+    ;; Every code but :is() 3, :where() 4 and :not() 5, whose arguments
+    ;; mark what they read.
+    (if (i32.gt_u (i32.sub (local.get $code) (i32.const 3)) (i32.const 2))
+      (then (if (call $selectorInHas)
+        (then (call $selectorNoteRead (i32.wrap_i64 (local.get $handle)) (global.get $SELECTOR_READ_HAS_STATE))))))
     ;; :state()
     (if (i32.eq (local.get $code) (i32.const 1))
       (then (return (call $customHasState (local.get $node)
@@ -1189,6 +1254,14 @@
         (i32.eq (local.get $code) (i32.const 14))))))
     (i32.const 0))
 
+  ;; The mark of :has() anchor $anchor for the record of $subject.
+  (func $selectorHasReader (param $anchor i32) (param $subject i32) (result i32)
+    (if (i32.eq (local.get $anchor) (local.get $subject)) (then (return (global.get $SELECTOR_READ_HAS_OWN))))
+    (loop $ancestors
+      (local.set $subject (i32.load offset=16 (i32.load (call $slotPointer (local.get $subject)))))
+      (if (i32.eq (local.get $subject) (local.get $anchor)) (then (return (global.get $SELECTOR_READ_HAS_INSIDE))))
+      (br_if $ancestors (local.get $subject)))
+    (global.get $SELECTOR_READ_HAS_OTHER))
   ;; :has(): whether some relative selector of the argument
   ;; ($selectorCompileProgramRelativeList) matches an element of its scope,
   ;; with the element the anchor that an anchor part matches.
@@ -1199,6 +1272,9 @@
     (local $entry i32)
     (local $relative i32)
     (local $result i32)
+    (if (i64.ne (global.get $selectorSubject) (i64.const 0))
+      (then (call $selectorNoteRead (i32.wrap_i64 (local.get $handle))
+        (call $selectorHasReader (i32.wrap_i64 (local.get $handle)) (i32.wrap_i64 (global.get $selectorSubject))))))
     (local.set $anchor (global.get $selectorHasAnchor))
     (global.set $selectorHasAnchor (local.get $handle))
     (local.set $remaining (i32.load (local.get $argument)))
@@ -1232,6 +1308,9 @@
             (local.set $candidate (call $selectorNextElement (local.get $candidate)))
             (br $children)))
         (return (i32.const 0))))
+    (if (i32.and (i32.ne (local.get $relation) (i32.const 0)) (i64.ne (global.get $selectorSubject) (i64.const 0)))
+      (then (call $selectorNoteRead (i32.load offset=16 (call $htmlNodePointer (local.get $handle)))
+        (global.get $SELECTOR_READ_HAS_SIBLINGS))))
     (if (i32.eq (local.get $relation) (i32.const 43))
       (then
         (local.set $candidate (call $selectorNextElement (local.get $handle)))
@@ -1300,17 +1379,22 @@
 
   ;; Walk node links without recursive calls or manufacturing handles for
   ;; non-candidates. A required user-action state rejects a candidate before
-  ;; attribute/class matching; forced states remain candidates too.
+  ;; attribute/class matching; forced states remain candidates too. The
+  ;; test of that state marks each candidate as a pseudo-class would.
   (func $selectorHasDescendant (param $rootHandle i64) (param $list i32) (result i32)
     (local $root i32) (local $index i32) (local $node i32) (local $next i32)
-    (local $required i32) (local $states i32)
+    (local $required i32) (local $states i32) (local $noted i32)
     (local.set $root (i32.wrap_i64 (local.get $rootHandle)))
     (local.set $required (call $selectorRequiredSubjectStates (local.get $list)))
+    (local.set $noted (i32.and (i32.ne (local.get $required) (i32.const 0)) (call $selectorInHas)))
     (local.set $index (i32.load offset=20 (call $htmlNodePointer (local.get $rootHandle))))
     (block $missing (loop $descendants
       (br_if $missing (i32.eqz (local.get $index)))
       (local.set $node (i32.load (call $slotPointer (local.get $index))))
       (if (i32.eq (i32.load (local.get $node)) (i32.const 1)) (then
+        (if (local.get $noted)
+          (then (call $selectorNoteRead (local.get $index)
+            (i32.or (global.get $SELECTOR_READ_HAS_READ) (global.get $SELECTOR_READ_HAS_STATE)))))
         (local.set $states (i32.load offset=4 (local.get $node)))
         (if (i32.and (i32.ne (local.get $required) (i32.const 0))
             (i32.lt_u (local.get $index) (global.get $forcedStateCapacity)))

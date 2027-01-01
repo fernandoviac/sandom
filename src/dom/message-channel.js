@@ -12,8 +12,10 @@
 // its onmessage (which starts it). close() disentangles both ports: the
 // messages that have not arrived do not arrive. A transfer list is not
 // supported: postMessage() with one throws a DataCloneError.
+import { runAsDocumentCode } from "./component-code.js";
 import { createEventUsing, dispatchEvent, SDEvent, SDEventTarget } from "./events.js";
 import { documentScripts } from "./scripts.js";
+import { structuredCloneWithGeometry } from "./structured-clone.js";
 
 const HostDOMException = globalThis.DOMException;
 
@@ -77,10 +79,11 @@ export function messageChannelInterfaces(document) {
       const state = states.get(port);
       if (state.closed) return;
       // A listener's exception is reported as the document's (HTML §8.1.4.6,
-      // "report an exception"), as a timer's is.
-      dispatchEvent(port, createEventUsing(SDMessageEvent, "message", { data }), {
+      // "report an exception"), as a timer's is, and so is the one of a
+      // listener of another target that this listener reaches.
+      runAsDocumentCode(document, () => dispatchEvent(port, createEventUsing(SDMessageEvent, "message", { data }), {
         reportException: (error) => scripts.reportException(error, document.URL),
-      });
+      }));
     });
   };
 
@@ -129,7 +132,7 @@ export function messageChannelInterfaces(document) {
       if (transferList.length > 0) {
         throw new HostDOMException("A MessagePort of a document's window cannot transfer objects", "DataCloneError");
       }
-      const data = structuredClone(message);
+      const data = structuredCloneWithGeometry(message);
       const target = state.entangled;
       if (state.closed || target === null) return;
       const targetState = states.get(target);

@@ -130,6 +130,7 @@
     (global.set $rasterPlanFailureValue (i32.const 0))
     (global.set $rasterPlanFailureLimit (i32.const 0))
     (global.set $rasterPlanCommandOffset (i32.const 0))
+    (global.set $rasterPatternDepth (i32.const 0))
     (global.set $rasterPlanGlyphBytes (local.get $glyphBytes))
     (global.set $rasterPlanScrollEntries (i32.shr_u (local.get $scrollTableBytes) (i32.const 3)))
     (global.set $rasterPlanStopBytes (local.get $gradientStopBytes)))
@@ -2073,7 +2074,12 @@
   ;; The path index CMD_SVG_PATH $command draws at the plan's scale: its
   ;; device coverage index (core/dom/path-device-coverage.watpart) or its
   ;; own index; -1 for a device draw that request collection did not note.
+  ;; A pattern's tile at a scale of its own draws the path's field, which
+  ;; request collection notes for each path of a tile.
   (func $rasterPlanSvgPathIndex (param $command i32) (result i32)
+    (if (i32.and (i32.ne (global.get $rasterPatternDepth) (i32.const 0))
+          (f32.ne (global.get $rasterPlanScale) (f32.load offset=44 (global.get $rasterPlanActivePlan))))
+      (then (return (i32.load16_u offset=2 (local.get $command)))))
     (call $svgPathDeviceIndex (local.get $command) (global.get $rasterPlanScale) (i32.const 0)))
 
   ;; A device coverage draw: the raster's texels lie on device pixels, so
@@ -2903,7 +2909,8 @@
       ;; Shader mode: 0 skip, 1 hard axis-aligned (pixel centre), 2 SDF
       ;; (rounded or oriented), 3 area axis-aligned (an SVG viewport). An
       ;; entry that clips on neither axis (a path mask) is skipped however
-      ;; it is oriented.
+      ;; it is oriented. A mode 2 entry that tests pixel centres
+      ;; (CLIP_ENTRY_FLAG_CENTRE) has 4 more in the axis bits.
       (f32.store offset=72 (local.get $target)
         (f32.convert_i32_u
           (select
@@ -2919,7 +2926,8 @@
             (i32.ne (i32.and (local.get $flags) (i32.const 3))
               (i32.const 0)))))
       (f32.store offset=76 (local.get $target)
-        (f32.convert_i32_u (i32.and (local.get $flags) (i32.const 3))))
+        (f32.convert_i32_u (i32.or (i32.and (local.get $flags) (i32.const 3))
+          (select (i32.const 4) (i32.const 0) (i32.and (i32.ne (local.get $oriented) (i32.const 0)) (i32.ne (i32.and (local.get $flags) (i32.const 64)) (i32.const 0)))))))
       (if
         (i32.and
           (i32.eqz (i32.and (local.get $flags) (i32.const 12)))
@@ -3534,8 +3542,10 @@
         (local.set $index (call $rasterPlanSvgPathIndex (local.get $command)))
         (if (i32.ge_s (local.get $index) (global.get $renderer_engine_DEVICE_COVERAGE_PATH_INDEX_BASE))
           (then
-            ;; A device draw takes one instance for each covered tile.
-            (local.set $bytes (i32.mul (i32.load offset=60 (call $svgPathDeviceRecord (local.get $index)))
+            ;; A device draw takes one instance for each covered tile; a
+            ;; pattern's tile can draw the path's field instead.
+            (local.set $bytes (i32.load offset=60 (call $svgPathDeviceRecord (local.get $index))))
+            (local.set $bytes (i32.mul (select (local.get $bytes) (i32.const 1) (local.get $bytes))
               (global.get $RASTER_PLAN_SVG_PATH_INSTANCE_BYTES))))
           (else
             (if (call $rasterResourceFind (i32.const 2) (local.get $index))
@@ -4628,12 +4638,14 @@
 
 ;; Patterns (CMD_PUSH_PATTERN): the plan renders the commands of a tile
   ;; at a scale of their own and repeats it at the pop. Each open pattern
-  ;; keeps an entry of $RASTER_PATTERN_ENTRY_BYTES: the scale, origin and
-  ;; scroll reference around it (f32 0, 4, 8, i32 12), the map of tile
+  ;; keeps an entry of $RASTER_PATTERN_ENTRY_BYTES: the scale and origin
+  ;; around it (f32 0, 4, 8, then a zero word), the map of tile
   ;; units to device pixels (f32 16..36), the device bounds of the
-  ;; repeated rectangle (f32 40..52), the tile in tile units (f32 56, 60)
-  ;; and the repeated rectangle in tile units (f32 64..76).
-  (global $RASTER_PATTERN_ENTRY_BYTES i32 (i32.const 80))
+  ;; repeated rectangle (f32 40..52), the tile in tile units (f32 56, 60),
+  ;; the repeated rectangle in tile units (f32 64..76), and the abut
+  ;; floats of the pop's instance (f32 80..92: all 0, or the third row of
+  ;; a projection and -1, src/shaders/image.wgsl).
+  (global $RASTER_PATTERN_ENTRY_BYTES i32 (i32.const 96))
   (global $RASTER_PATTERN_DEPTH_LIMIT i32 (i32.const 16))
   ;; The push payload: f32 the tile's texel width and height, then two
   ;; zero words.
@@ -4650,9 +4662,9 @@
   ;; the device pixels of a tile unit at its larger axis, rounded to whole
   ;; texels across its width, and its height at the same scale, no larger
   ;; than the plan's target (offsets 76 and 80, when set). The commands to
-  ;; the pop then pack at that scale, at the origin and without scroll.
-  ;; Returns the payload cursor after the push's payload, or -1 with the
-  ;; failure.
+  ;; the pop then pack at that scale and at the origin. A projection packs
+  ;; as $rasterProjectionBegin does. Returns the payload cursor after the
+  ;; push's payload, or -1 with the failure.
   (func $rasterPatternBegin (param $plan i32) (param $command i32) (param $record i32)
     (param $scrollReference i32) (param $payloadCursor i32) (result i32)
     (local $entry i32) (local $scale f32) (local $a f32) (local $b f32) (local $c f32) (local $d f32)
@@ -4665,6 +4677,9 @@
       (then (return (call $rasterPlanFail (global.get $RASTER_PLAN_FAILURE_PATTERN_DEPTH)
         (global.get $rasterPatternDepth) (global.get $RASTER_PATTERN_DEPTH_LIMIT)))))
     (local.set $entry (call $rasterPatternEntry (global.get $rasterPatternDepth)))
+    (if (call $rasterPatternProjective (local.get $command))
+      (then (return (call $rasterProjectionBegin (local.get $plan) (local.get $command) (local.get $record)
+        (local.get $scrollReference) (local.get $payloadCursor)))))
     (local.set $scale (global.get $rasterPlanScale))
     (local.set $a (f32.mul (f32.load offset=12 (local.get $command)) (local.get $scale)))
     (local.set $b (f32.mul (f32.load offset=16 (local.get $command)) (local.get $scale)))
@@ -4730,7 +4745,7 @@
     (f32.store (local.get $entry) (global.get $rasterPlanScale))
     (f32.store offset=4 (local.get $entry) (global.get $rasterPlanOriginX))
     (f32.store offset=8 (local.get $entry) (global.get $rasterPlanOriginY))
-    (i32.store offset=12 (local.get $entry) (local.get $scrollReference))
+    (i32.store offset=12 (local.get $entry) (i32.const 0))
     (f32.store offset=16 (local.get $entry) (local.get $a))
     (f32.store offset=20 (local.get $entry) (local.get $b))
     (f32.store offset=24 (local.get $entry) (local.get $c))
@@ -4744,10 +4759,21 @@
     (f32.store offset=56 (local.get $entry) (local.get $tileWidth))
     (f32.store offset=60 (local.get $entry) (local.get $tileHeight))
     (memory.copy (i32.add (local.get $entry) (i32.const 64)) (i32.add (local.get $command) (i32.const 36)) (i32.const 16))
-    (global.set $rasterPatternDepth (i32.add (global.get $rasterPatternDepth) (i32.const 1)))
-    (global.set $rasterPlanScale (local.get $texel))
+    (memory.fill (i32.add (local.get $entry) (i32.const 80)) (i32.const 0) (i32.const 16))
     (global.set $rasterPlanOriginX (f32.const 0))
     (global.set $rasterPlanOriginY (f32.const 0))
+    (call $rasterPatternOpen (local.get $plan) (local.get $record) (local.get $payloadCursor)
+      (local.get $texel) (local.get $width) (local.get $height)))
+
+  ;; Opens the entry at $rasterPatternDepth: the commands after it pack at
+  ;; $texel texels per tile unit, and the push of $record gets its payload,
+  ;; a tile of $width by $height texels. Returns the payload cursor after
+  ;; it.
+  (func $rasterPatternOpen (param $plan i32) (param $record i32) (param $payloadCursor i32)
+    (param $texel f32) (param $width f32) (param $height f32) (result i32)
+    (local $payload i32)
+    (global.set $rasterPatternDepth (i32.add (global.get $rasterPatternDepth) (i32.const 1)))
+    (global.set $rasterPlanScale (local.get $texel))
     (local.set $payload (i32.add (i32.add (local.get $plan) (i32.load offset=60 (local.get $plan))) (local.get $payloadCursor)))
     (f32.store (local.get $payload) (local.get $width))
     (f32.store offset=4 (local.get $payload) (local.get $height))
@@ -4756,15 +4782,176 @@
     (i32.store offset=20 (local.get $record) (global.get $RASTER_PLAN_PATTERN_PUSH_BYTES))
     (i32.add (local.get $payloadCursor) (global.get $RASTER_PLAN_PATTERN_PUSH_BYTES)))
 
+  ;; Whether the pattern push at $command is a projection's.
+  (func $rasterPatternProjective (param $command i32) (result i32)
+    (i32.or (f32.ne (f32.load offset=$CMD_PUSH_PATTERN_OFFSET_PROJECTION (local.get $command)) (f32.const 0))
+      (i32.or
+        (f32.ne (f32.load (i32.add (local.get $command) (i32.add (global.get $renderer_engine_CMD_PUSH_PATTERN_OFFSET_PROJECTION) (i32.const 4)))) (f32.const 0))
+        (f32.ne (f32.load (i32.add (local.get $command) (i32.add (global.get $renderer_engine_CMD_PUSH_PATTERN_OFFSET_PROJECTION) (i32.const 8)))) (f32.const 0)))))
+
+  ;; The largest side of a projection's tile where the plan has no target.
+  (global $RASTER_PROJECTION_TILE_LIMIT f64 (f64.const 4096))
+  ;; $rasterPatternBegin of a projection. The tile holds the part of the
+  ;; command's DEST that the map shows on the target, in front of the
+  ;; viewer, at the most device pixels per CSS px that the map gives
+  ;; there, but no larger than the target. Its commands keep the scroll
+  ;; reference of the push: the tile's origin takes that scroll away, so
+  ;; that a scroller inside the element scrolls by its own offset alone.
+  (func $rasterProjectionBegin (param $plan i32) (param $command i32) (param $record i32)
+    (param $scrollReference i32) (param $payloadCursor i32) (result i32)
+    (local $entry i32) (local $scale f64) (local $sx f64) (local $sy f64) (local $scrollX f64) (local $scrollY f64)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $e f64) (local $f f64)
+    (local $g f64) (local $h f64) (local $i f64)
+    (local $limitX f64) (local $limitY f64) (local $count i32) (local $source i32) (local $target i32) (local $index i32)
+    (local $x f64) (local $y f64) (local $w f64) (local $px f64) (local $py f64)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64)
+    (local $minimumX f64) (local $minimumY f64) (local $maximumX f64) (local $maximumY f64)
+    (local $texel f64) (local $width f64) (local $height f64)
+    (local.set $entry (call $rasterPatternEntry (global.get $rasterPatternDepth)))
+    (local.set $scale (f64.promote_f32 (global.get $rasterPlanScale)))
+    (local.set $sx (f64.promote_f32 (call $rasterPlanScrollX (local.get $scrollReference))))
+    (local.set $sy (f64.promote_f32 (call $rasterPlanScrollY (local.get $scrollReference))))
+    (f32.store (local.get $entry) (global.get $rasterPlanScale))
+    (f32.store offset=4 (local.get $entry) (global.get $rasterPlanOriginX))
+    (f32.store offset=8 (local.get $entry) (global.get $rasterPlanOriginY))
+    ;; The scroll of the reference alone, in CSS px.
+    (global.set $rasterPlanScale (f32.const 1))
+    (global.set $rasterPlanOriginX (f32.const 0))
+    (global.set $rasterPlanOriginY (f32.const 0))
+    (local.set $scrollX (f64.promote_f32 (call $rasterPlanScrollX (local.get $scrollReference))))
+    (local.set $scrollY (f64.promote_f32 (call $rasterPlanScrollY (local.get $scrollReference))))
+    ;; The map of the element's CSS px to device pixels.
+    (local.set $g (f64.promote_f32 (f32.load offset=52 (local.get $command))))
+    (local.set $h (f64.promote_f32 (f32.load offset=56 (local.get $command))))
+    (local.set $i (f64.promote_f32 (f32.load offset=60 (local.get $command))))
+    (local.set $a (f64.add (f64.mul (f64.promote_f32 (f32.load offset=12 (local.get $command))) (local.get $scale)) (f64.mul (local.get $sx) (local.get $g))))
+    (local.set $b (f64.add (f64.mul (f64.promote_f32 (f32.load offset=16 (local.get $command))) (local.get $scale)) (f64.mul (local.get $sy) (local.get $g))))
+    (local.set $c (f64.add (f64.mul (f64.promote_f32 (f32.load offset=20 (local.get $command))) (local.get $scale)) (f64.mul (local.get $sx) (local.get $h))))
+    (local.set $d (f64.add (f64.mul (f64.promote_f32 (f32.load offset=24 (local.get $command))) (local.get $scale)) (f64.mul (local.get $sy) (local.get $h))))
+    (local.set $e (f64.add (f64.mul (f64.promote_f32 (f32.load offset=28 (local.get $command))) (local.get $scale)) (f64.mul (local.get $sx) (local.get $i))))
+    (local.set $f (f64.add (f64.mul (f64.promote_f32 (f32.load offset=32 (local.get $command))) (local.get $scale)) (f64.mul (local.get $sy) (local.get $i))))
+    ;; DEST, cut by the near distance and the target (2 px past it).
+    (local.set $source (call $renderer_engine_projectionPolygon (i32.const 0)))
+    (local.set $target (call $renderer_engine_projectionPolygon (i32.const 1)))
+    (local.set $x (f64.promote_f32 (f32.load offset=36 (local.get $command))))
+    (local.set $y (f64.promote_f32 (f32.load offset=40 (local.get $command))))
+    (local.set $width (f64.promote_f32 (f32.load offset=44 (local.get $command))))
+    (local.set $height (f64.promote_f32 (f32.load offset=48 (local.get $command))))
+    (if (i32.and (f64.gt (local.get $width) (f64.const 0)) (f64.gt (local.get $height) (f64.const 0)))
+      (then (local.set $count (i32.const 4))))
+    (f64.store (local.get $source) (local.get $x)) (f64.store offset=8 (local.get $source) (local.get $y))
+    (f64.store offset=16 (local.get $source) (f64.add (local.get $x) (local.get $width))) (f64.store offset=24 (local.get $source) (local.get $y))
+    (f64.store offset=32 (local.get $source) (f64.add (local.get $x) (local.get $width))) (f64.store offset=40 (local.get $source) (f64.add (local.get $y) (local.get $height)))
+    (f64.store offset=48 (local.get $source) (local.get $x)) (f64.store offset=56 (local.get $source) (f64.add (local.get $y) (local.get $height)))
+    (local.set $count (call $renderer_engine_projectionClip (local.get $source) (local.get $target) (local.get $count)
+      (local.get $g) (local.get $h) (f64.sub (local.get $i) (global.get $renderer_engine_PROJECTION_NEAR))))
+    (local.set $limitX (f64.promote_f32 (f32.load offset=76 (local.get $plan))))
+    (local.set $limitY (f64.promote_f32 (f32.load offset=80 (local.get $plan))))
+    (if (i32.and (f64.gt (local.get $limitX) (f64.const 0)) (f64.gt (local.get $limitY) (f64.const 0)))
+      (then
+        (local.set $count (call $renderer_engine_projectionClip (local.get $target) (local.get $source) (local.get $count)
+          (f64.add (local.get $a) (f64.mul (f64.const 2) (local.get $g)))
+          (f64.add (local.get $c) (f64.mul (f64.const 2) (local.get $h)))
+          (f64.add (local.get $e) (f64.mul (f64.const 2) (local.get $i)))))
+        (local.set $count (call $renderer_engine_projectionClip (local.get $source) (local.get $target) (local.get $count)
+          (f64.add (local.get $b) (f64.mul (f64.const 2) (local.get $g)))
+          (f64.add (local.get $d) (f64.mul (f64.const 2) (local.get $h)))
+          (f64.add (local.get $f) (f64.mul (f64.const 2) (local.get $i)))))
+        (local.set $w (f64.add (local.get $limitX) (f64.const 2)))
+        (local.set $count (call $renderer_engine_projectionClip (local.get $target) (local.get $source) (local.get $count)
+          (f64.sub (f64.mul (local.get $w) (local.get $g)) (local.get $a))
+          (f64.sub (f64.mul (local.get $w) (local.get $h)) (local.get $c))
+          (f64.sub (f64.mul (local.get $w) (local.get $i)) (local.get $e))))
+        (local.set $w (f64.add (local.get $limitY) (f64.const 2)))
+        (local.set $count (call $renderer_engine_projectionClip (local.get $source) (local.get $target) (local.get $count)
+          (f64.sub (f64.mul (local.get $w) (local.get $g)) (local.get $b))
+          (f64.sub (f64.mul (local.get $w) (local.get $h)) (local.get $d))
+          (f64.sub (f64.mul (local.get $w) (local.get $i)) (local.get $f)))))
+      (else
+        (local.set $limitX (global.get $RASTER_PROJECTION_TILE_LIMIT))
+        (local.set $limitY (global.get $RASTER_PROJECTION_TILE_LIMIT))))
+    (local.set $left (f64.const inf)) (local.set $top (f64.const inf))
+    (local.set $right (f64.const -inf)) (local.set $bottom (f64.const -inf))
+    (local.set $minimumX (f64.const inf)) (local.set $minimumY (f64.const inf))
+    (local.set $maximumX (f64.const -inf)) (local.set $maximumY (f64.const -inf))
+    (block $pointsDone (loop $points
+      (br_if $pointsDone (i32.eq (local.get $index) (local.get $count)))
+      (local.set $x (f64.load (i32.add (local.get $target) (i32.shl (local.get $index) (i32.const 4)))))
+      (local.set $y (f64.load offset=8 (i32.add (local.get $target) (i32.shl (local.get $index) (i32.const 4)))))
+      (local.set $w (f64.add (f64.add (f64.mul (local.get $g) (local.get $x)) (f64.mul (local.get $h) (local.get $y))) (local.get $i)))
+      (local.set $px (f64.div (f64.add (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $c) (local.get $y))) (local.get $e)) (local.get $w)))
+      (local.set $py (f64.div (f64.add (f64.add (f64.mul (local.get $b) (local.get $x)) (f64.mul (local.get $d) (local.get $y))) (local.get $f)) (local.get $w)))
+      ;; The device pixels that a CSS px along each axis covers here.
+      (local.set $texel (f64.max (local.get $texel) (f64.div
+        (f64.sqrt (f64.max
+          (f64.add
+            (f64.mul (f64.sub (local.get $a) (f64.mul (local.get $px) (local.get $g))) (f64.sub (local.get $a) (f64.mul (local.get $px) (local.get $g))))
+            (f64.mul (f64.sub (local.get $b) (f64.mul (local.get $py) (local.get $g))) (f64.sub (local.get $b) (f64.mul (local.get $py) (local.get $g)))))
+          (f64.add
+            (f64.mul (f64.sub (local.get $c) (f64.mul (local.get $px) (local.get $h))) (f64.sub (local.get $c) (f64.mul (local.get $px) (local.get $h))))
+            (f64.mul (f64.sub (local.get $d) (f64.mul (local.get $py) (local.get $h))) (f64.sub (local.get $d) (f64.mul (local.get $py) (local.get $h)))))))
+        (local.get $w))))
+      (local.set $left (f64.min (local.get $left) (local.get $x)))
+      (local.set $top (f64.min (local.get $top) (local.get $y)))
+      (local.set $right (f64.max (local.get $right) (local.get $x)))
+      (local.set $bottom (f64.max (local.get $bottom) (local.get $y)))
+      (local.set $minimumX (f64.min (local.get $minimumX) (local.get $px)))
+      (local.set $minimumY (f64.min (local.get $minimumY) (local.get $py)))
+      (local.set $maximumX (f64.max (local.get $maximumX) (local.get $px)))
+      (local.set $maximumY (f64.max (local.get $maximumY) (local.get $py)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $points)))
+    ;; Nothing in view: a tile of one texel, drawn nowhere.
+    (if (i32.eqz (f64.gt (local.get $texel) (f64.const 0)))
+      (then
+        (local.set $texel (f64.const 1))
+        (local.set $left (f64.const 0)) (local.set $top (f64.const 0))
+        (local.set $right (f64.const 0)) (local.set $bottom (f64.const 0))
+        (local.set $minimumX (f64.const 1.5)) (local.set $minimumY (f64.const 1.5))
+        (local.set $maximumX (f64.const -1.5)) (local.set $maximumY (f64.const -1.5))))
+    ;; Four texels of the tile are the 2 px margin of the content, which
+    ;; the draw's edges blend into.
+    (local.set $texel (f64.min (local.get $texel) (f64.min
+      (f64.div (f64.max (f64.const 1) (f64.sub (local.get $limitX) (f64.const 5))) (f64.max (f64.const 1e-3) (f64.sub (local.get $right) (local.get $left))))
+      (f64.div (f64.max (f64.const 1) (f64.sub (local.get $limitY) (f64.const 5))) (f64.max (f64.const 1e-3) (f64.sub (local.get $bottom) (local.get $top)))))))
+    (local.set $width (f64.min (local.get $limitX) (f64.add (f64.const 4) (f64.ceil (f64.mul (f64.sub (local.get $right) (local.get $left)) (local.get $texel))))))
+    (local.set $height (f64.min (local.get $limitY) (f64.add (f64.const 4) (f64.ceil (f64.mul (f64.sub (local.get $bottom) (local.get $top)) (local.get $texel))))))
+    (local.set $left (f64.sub (local.get $left) (f64.div (f64.const 2) (local.get $texel))))
+    (local.set $top (f64.sub (local.get $top) (f64.div (f64.const 2) (local.get $texel))))
+    (i32.store offset=12 (local.get $entry) (i32.const 0))
+    (f32.store offset=16 (local.get $entry) (f32.demote_f64 (local.get $a)))
+    (f32.store offset=20 (local.get $entry) (f32.demote_f64 (local.get $b)))
+    (f32.store offset=24 (local.get $entry) (f32.demote_f64 (local.get $c)))
+    (f32.store offset=28 (local.get $entry) (f32.demote_f64 (local.get $d)))
+    (f32.store offset=32 (local.get $entry) (f32.demote_f64 (local.get $e)))
+    (f32.store offset=36 (local.get $entry) (f32.demote_f64 (local.get $f)))
+    (f32.store offset=40 (local.get $entry) (f32.demote_f64 (f64.sub (local.get $minimumX) (f64.const 1.5))))
+    (f32.store offset=44 (local.get $entry) (f32.demote_f64 (f64.sub (local.get $minimumY) (f64.const 1.5))))
+    (f32.store offset=48 (local.get $entry) (f32.demote_f64 (f64.add (local.get $maximumX) (f64.const 1.5))))
+    (f32.store offset=52 (local.get $entry) (f32.demote_f64 (f64.add (local.get $maximumY) (f64.const 1.5))))
+    (f32.store offset=56 (local.get $entry) (f32.demote_f64 (f64.div (local.get $width) (local.get $texel))))
+    (f32.store offset=60 (local.get $entry) (f32.demote_f64 (f64.div (local.get $height) (local.get $texel))))
+    (f32.store offset=64 (local.get $entry) (f32.demote_f64 (local.get $left)))
+    (f32.store offset=68 (local.get $entry) (f32.demote_f64 (local.get $top)))
+    (f32.store offset=72 (local.get $entry) (f32.load offset=56 (local.get $entry)))
+    (f32.store offset=76 (local.get $entry) (f32.load offset=60 (local.get $entry)))
+    (f32.store offset=80 (local.get $entry) (f32.demote_f64 (local.get $g)))
+    (f32.store offset=84 (local.get $entry) (f32.demote_f64 (local.get $h)))
+    (f32.store offset=88 (local.get $entry) (f32.demote_f64 (local.get $i)))
+    (f32.store offset=92 (local.get $entry) (f32.const -1))
+    (global.set $rasterPlanOriginX (f32.demote_f64 (f64.mul (f64.add (local.get $left) (local.get $scrollX)) (local.get $texel))))
+    (global.set $rasterPlanOriginY (f32.demote_f64 (f64.mul (f64.add (local.get $top) (local.get $scrollY)) (local.get $texel))))
+    (call $rasterPatternOpen (local.get $plan) (local.get $record) (local.get $payloadCursor)
+      (f32.demote_f64 (local.get $texel)) (f32.demote_f64 (local.get $width)) (f32.demote_f64 (local.get $height))))
+
   ;; Closes the innermost pattern before its pop's record is written: the
-  ;; scale and origin around it again. Returns its scroll reference.
-  (func $rasterPatternEnd (result i32)
+  ;; scale and origin around it again.
+  (func $rasterPatternEnd
     (local $entry i32)
     (local.set $entry (call $rasterPatternEntry (i32.sub (global.get $rasterPatternDepth) (i32.const 1))))
     (global.set $rasterPlanScale (f32.load (local.get $entry)))
     (global.set $rasterPlanOriginX (f32.load offset=4 (local.get $entry)))
-    (global.set $rasterPlanOriginY (f32.load offset=8 (local.get $entry)))
-    (i32.load offset=12 (local.get $entry)))
+    (global.set $rasterPlanOriginY (f32.load offset=8 (local.get $entry))))
 
   ;; The pop's record $record: one image instance (the layout of
   ;; $rasterPlanPackImage) that repeats the tile texture over the repeated
@@ -4784,7 +4971,7 @@
     (f32.store offset=28 (local.get $instance)
       (f32.div (f32.load offset=76 (local.get $entry)) (f32.load offset=60 (local.get $entry))))
     (memory.copy (i32.add (local.get $instance) (i32.const 32)) (i32.add (local.get $entry) (i32.const 16)) (i32.const 24))
-    (memory.fill (i32.add (local.get $instance) (i32.const 56)) (i32.const 0) (i32.const 16))
+    (memory.copy (i32.add (local.get $instance) (i32.const 56)) (i32.add (local.get $entry) (i32.const 80)) (i32.const 16))
     (i32.store offset=16 (local.get $record) (local.get $payloadCursor))
     (i32.store offset=20 (local.get $record) (global.get $RASTER_PLAN_IMAGE_INSTANCE_BYTES))
     (i32.store offset=24 (local.get $record) (i32.const 1))
@@ -4911,10 +5098,7 @@
             (then
               (i32.store8 (i32.add (local.get $orderStack) (local.get $orderDepth)) (local.get $opcode))
               (local.set $orderDepth (i32.add (local.get $orderDepth) (i32.const 1)))))))
-      ;; The commands of a pattern's tile scroll with nothing: the pop
-      ;; places the tile.
-      (if
-        (i32.and (i32.eq (local.get $opcode) (i32.const 20)) (i32.eqz (global.get $rasterPatternDepth)))
+      (if (i32.eq (local.get $opcode) (i32.const 20))
         (then
           (local.set $scrollReference
             (i32.load16_u offset=2 (local.get $command)))))
@@ -4924,7 +5108,10 @@
             (then
               (drop (call $rasterPlanFail (global.get $RASTER_PLAN_FAILURE_ORDER) (local.get $opcode) (i32.const 0)))
               (return (i32.const -1))))
-          (local.set $scrollReference (call $rasterPatternEnd))))
+          (call $rasterPatternEnd)))
+      ;; A tile's scale can change between two writes of the plan, and with
+      ;; it the bound of a text run in it.
+      (if (global.get $rasterPatternDepth) (then (f32.store (local.get $boundsEntry) (f32.const nan))))
       (local.set $payloadCursor
         (call $rasterPlanWriteRecord
           (local.get $plan) (local.get $command)
@@ -4940,8 +5127,7 @@
         (then
           (local.set $payloadCursor (call $rasterPatternBegin (local.get $plan) (local.get $command) (local.get $record)
             (local.get $scrollReference) (local.get $payloadCursor)))
-          (if (i32.lt_s (local.get $payloadCursor) (i32.const 0)) (then (return (i32.const -1))))
-          (local.set $scrollReference (i32.const 0))))
+          (if (i32.lt_s (local.get $payloadCursor) (i32.const 0)) (then (return (i32.const -1))))))
       (if (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_POP_PATTERN))
         (then
           (local.set $payloadCursor (call $rasterPatternPop (local.get $plan) (local.get $record) (local.get $payloadCursor)))))

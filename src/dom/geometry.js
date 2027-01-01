@@ -7,6 +7,7 @@
 // in live-geometry.js.
 import { boxSnapshotFor, GEOMETRY_FRAGMENT_SIZE } from "../dom-wasm/geometry-wire.js";
 import { layoutConstant } from "../wasm/layout-table.js";
+import { DOMRect } from "./geometry-interfaces.js";
 import { nodeMember } from "./node-members.js";
 
 // The codes that this file reads from WAT, by the names of their WAT
@@ -432,18 +433,15 @@ export function geometryBox(core, handle, node) {
   return { x: values[0], y: values[1], w: values[2], h: values[3] };
 }
 
-function rectangle(x, y, width, height) {
-  return { x, y, width, height, left: x, top: y, right: x + width, bottom: y + height };
-}
-
+// A node's transformed border box in the viewport, a DOMRect.
 export function geometryRect(core, handle, node) {
   const values = BOUNDS_FIELDS.map((field) => core.status("geometry_value", handle, node, field));
-  return rectangle(values[0], values[1], values[2], values[3]);
+  return new DOMRect(values[0], values[1], values[2], values[3]);
 }
 
-// A node's client rectangles: one per fragment of a box broken across
-// columns or lines, else its border box, each transformed; none without
-// a box.
+// A node's client rectangles, DOMRects: one per fragment of a box broken
+// across columns or lines, else its border box, each transformed; none
+// without a box.
 export function geometryClientRects(core, handle, node) {
   const count = core.status("geometry_client_rects", handle, node);
   // Without a rectangle the operation produces no output.
@@ -452,7 +450,7 @@ export function geometryClientRects(core, handle, node) {
   const rectangles = [];
   for (let index = 0; index < count; index++) {
     const at = index * GEOMETRY_FRAGMENT_SIZE;
-    rectangles.push(rectangle(
+    rectangles.push(new DOMRect(
       view.getFloat64(at + GEOMETRY.GEOMETRY_FRAGMENT_X, true),
       view.getFloat64(at + GEOMETRY.GEOMETRY_FRAGMENT_Y, true),
       view.getFloat64(at + GEOMETRY.GEOMETRY_FRAGMENT_WIDTH, true),
@@ -471,7 +469,7 @@ export function geometryRangeRects(core, handle, record, bounding) {
   const rectangles = [];
   for (let index = 0; index < count; index++) {
     const at = index * GEOMETRY_FRAGMENT_SIZE;
-    rectangles.push(rectangle(
+    rectangles.push(new DOMRect(
       view.getFloat64(at + GEOMETRY.GEOMETRY_FRAGMENT_X, true),
       view.getFloat64(at + GEOMETRY.GEOMETRY_FRAGMENT_Y, true),
       view.getFloat64(at + GEOMETRY.GEOMETRY_FRAGMENT_WIDTH, true),

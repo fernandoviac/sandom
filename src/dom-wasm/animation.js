@@ -692,7 +692,7 @@ export function isAnimationDependency(propertyId) {
 // effect. Each frame is { offset, easing, composite, value }: the value a
 // number in the property's canonical unit, a custom property's text, or
 // null for the underlying value of an implicit keyframe.
-export function setAnimationDependency({ animationId, element, property, order, now, timing, frames, transition = false }) {
+export function setAnimationDependency({ animationId, element, pseudo = 0, property, order, now, timing, frames, transition = false }) {
   // The element's core holds the animation and the element: every input is
   // allocated there. The easings call the core; the inputs below are
   // allocated after them, with no core call until animation_dependency_set
@@ -723,7 +723,7 @@ export function setAnimationDependency({ animationId, element, property, order, 
     view.setUint32(row + DEPENDENCY_FRAME.COMPOSITE_LENGTH, compositeLength, true);
   });
   animationStatusOn(native, () => `The ${property.name} effect of the animation`, "animation_dependency_set",
-    animationId, element._coreHandle, property.id, ...native.input(property.name), transition ? 1 : 0, order,
+    animationId, element._coreHandle, pseudo, property.id, ...native.input(property.name), transition ? 1 : 0, order,
     Number(timing.iterationStart ?? 0), now,
     ...native.input(String(timing.direction ?? "normal")), ...native.input(String(timing.fill ?? "none")),
     ...animationEasingAllocation(effectEasing, native), ...native.input(String(timing.composite ?? "replace")),

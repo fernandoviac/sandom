@@ -1,0 +1,382 @@
+  ;; Projective transforms (CSS Transforms 2 §6 and §12): a node whose
+  ;; `transform` has a perspective() function or a matrix3d() with a fourth
+  ;; row. Its map of the plane is
+  ;; ((a x + c y + e) / w, (b x + d y + f) / w), w = g x + h y + i,
+  ;; and shows only the points with w > 0, in front of the viewer. The
+  ;; affine of the paint walk ($curXform*) cannot hold it: the node's paint
+  ;; is in its own coordinates between a push and a pop of a pattern
+  ;; (CMD_PUSH_PATTERN, PROJECTION), which draws it once through the map.
+  ;; The map of a box in a 3D rendering context, or under a perspective
+  ;; property, comes from engine-scene.watpart; every other element flattens
+  ;; into the plane of its parent.
+
+  ;; A transform is a product of factors (NODE_TRANSFORM_KIND
+  ;; $TRANSFORM_KIND_FACTORS), each four rows x, y, z and w of f64: three
+  ;; columns, then the translation t0 + tw * width + th * height of the
+  ;; border box. The definition holds the count at 8 and the factors from
+  ;; 16 (core/dom/transform-perspective.watpart).
+  (global $PROJECTION_FACTOR_SIZE i32 (i32.const 192))
+  ;; Two products (16 f64 each), then the two polygons of $projectionClip.
+  (global $projectionScratch (mut i32) (i32.const 0))
+  (func $projectionScratchBase (result i32)
+    (if (i32.eqz (global.get $projectionScratch))
+      (then
+        (global.set $projectionScratch (call $hb_malloc (i32.const 736)))
+        (if (i32.eqz (global.get $projectionScratch)) (then (unreachable)))))
+    (global.get $projectionScratch))
+
+  ;; The product of the $count factors at $factors for a border box of
+  ;; $width x $height: 16 f64, the rows x, y, z and w of four columns.
+  (func $projectionProduct (param $factors i32) (param $count i32) (param $width f64) (param $height f64) (result i32)
+    (local $product i32) (local $next i32) (local $row i32) (local $column i32) (local $target i32) (local $entry i32)
+    (local $sum f64) (local $value f64) (local $k i32) (local $swap i32)
+    (local.set $product (call $projectionScratchBase))
+    (local.set $next (i32.add (local.get $product) (i32.const 128)))
+    (memory.fill (local.get $product) (i32.const 0) (i32.const 128))
+    (f64.store (local.get $product) (f64.const 1)) (f64.store offset=40 (local.get $product) (f64.const 1))
+    (f64.store offset=80 (local.get $product) (f64.const 1)) (f64.store offset=120 (local.get $product) (f64.const 1))
+    (block $done (loop $each
+      (br_if $done (i32.eqz (local.get $count)))
+      (local.set $row (i32.const 0))
+      (loop $rows
+        (local.set $column (i32.const 0))
+        (loop $columns
+          (local.set $sum (f64.const 0))
+          (local.set $k (i32.const 0))
+          (loop $terms
+            (local.set $entry (i32.add (local.get $factors) (i32.mul (local.get $k) (i32.const 48))))
+            (local.set $value (f64.load (i32.add (local.get $entry) (i32.shl (local.get $column) (i32.const 3)))))
+            (if (i32.eq (local.get $column) (i32.const 3))
+              (then (local.set $value (f64.add (local.get $value)
+                (f64.add (f64.mul (f64.load offset=32 (local.get $entry)) (local.get $width))
+                  (f64.mul (f64.load offset=40 (local.get $entry)) (local.get $height)))))))
+            (local.set $sum (f64.add (local.get $sum) (f64.mul (local.get $value)
+              (f64.load (i32.add (local.get $product)
+                (i32.shl (i32.add (i32.shl (local.get $row) (i32.const 2)) (local.get $k)) (i32.const 3)))))))
+            (local.set $k (i32.add (local.get $k) (i32.const 1)))
+            (br_if $terms (i32.lt_u (local.get $k) (i32.const 4))))
+          (local.set $target (i32.add (local.get $next)
+            (i32.shl (i32.add (i32.shl (local.get $row) (i32.const 2)) (local.get $column)) (i32.const 3))))
+          (f64.store (local.get $target) (local.get $sum))
+          (local.set $column (i32.add (local.get $column) (i32.const 1)))
+          (br_if $columns (i32.lt_u (local.get $column) (i32.const 4))))
+        (local.set $row (i32.add (local.get $row) (i32.const 1)))
+        (br_if $rows (i32.lt_u (local.get $row) (i32.const 4))))
+      (local.set $swap (local.get $product)) (local.set $product (local.get $next)) (local.set $next (local.get $swap))
+      (local.set $factors (i32.add (local.get $factors) (global.get $PROJECTION_FACTOR_SIZE)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br $each)))
+    (local.get $product))
+
+  ;; Two polygons of up to 15 points (f64 x, y): a rectangle that
+  ;; $projectionClip cuts from one into the other.
+  (func $projectionPolygon (param $side i32) (result i32)
+    (i32.add (call $projectionScratchBase) (i32.add (i32.const 256) (i32.mul (local.get $side) (i32.const 240)))))
+  (func $projectionPolygonRectangle (param $polygon i32) (param $left f64) (param $top f64) (param $right f64) (param $bottom f64)
+    (f64.store (local.get $polygon) (local.get $left)) (f64.store offset=8 (local.get $polygon) (local.get $top))
+    (f64.store offset=16 (local.get $polygon) (local.get $right)) (f64.store offset=24 (local.get $polygon) (local.get $top))
+    (f64.store offset=32 (local.get $polygon) (local.get $right)) (f64.store offset=40 (local.get $polygon) (local.get $bottom))
+    (f64.store offset=48 (local.get $polygon) (local.get $left)) (f64.store offset=56 (local.get $polygon) (local.get $bottom)))
+  ;; Cuts the polygon of $count points at $source by the half-plane
+  ;; $p x + $q y + $r >= 0 into $target. Returns its count of points.
+  (func $projectionClip (param $source i32) (param $target i32) (param $count i32)
+    (param $p f64) (param $q f64) (param $r f64) (result i32)
+    (local $index i32) (local $written i32)
+    (local $x f64) (local $y f64) (local $value f64) (local $lastX f64) (local $lastY f64) (local $lastValue f64)
+    (local $t f64) (local $point i32)
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (local.set $point (i32.add (local.get $source) (i32.shl (i32.sub (local.get $count) (i32.const 1)) (i32.const 4))))
+    (local.set $lastX (f64.load (local.get $point)))
+    (local.set $lastY (f64.load offset=8 (local.get $point)))
+    (local.set $lastValue (f64.add (f64.add (f64.mul (local.get $p) (local.get $lastX)) (f64.mul (local.get $q) (local.get $lastY))) (local.get $r)))
+    (loop $points
+      (local.set $point (i32.add (local.get $source) (i32.shl (local.get $index) (i32.const 4))))
+      (local.set $x (f64.load (local.get $point)))
+      (local.set $y (f64.load offset=8 (local.get $point)))
+      (local.set $value (f64.add (f64.add (f64.mul (local.get $p) (local.get $x)) (f64.mul (local.get $q) (local.get $y))) (local.get $r)))
+      (if (i32.ne (f64.ge (local.get $value) (f64.const 0)) (f64.ge (local.get $lastValue) (f64.const 0)))
+        (then
+          (local.set $t (f64.div (local.get $lastValue) (f64.sub (local.get $lastValue) (local.get $value))))
+          (local.set $point (i32.add (local.get $target) (i32.shl (local.get $written) (i32.const 4))))
+          (f64.store (local.get $point) (f64.add (local.get $lastX) (f64.mul (local.get $t) (f64.sub (local.get $x) (local.get $lastX)))))
+          (f64.store offset=8 (local.get $point) (f64.add (local.get $lastY) (f64.mul (local.get $t) (f64.sub (local.get $y) (local.get $lastY)))))
+          (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+      (if (f64.ge (local.get $value) (f64.const 0))
+        (then
+          (local.set $point (i32.add (local.get $target) (i32.shl (local.get $written) (i32.const 4))))
+          (f64.store (local.get $point) (local.get $x))
+          (f64.store offset=8 (local.get $point) (local.get $y))
+          (local.set $written (i32.add (local.get $written) (i32.const 1)))))
+      (local.set $lastX (local.get $x)) (local.set $lastY (local.get $y)) (local.set $lastValue (local.get $value))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $points (i32.lt_u (local.get $index) (local.get $count))))
+    (local.get $written))
+
+  ;; The third row of the matrix in the $resolvedXform* globals: 0, 0, 1
+  ;; for an affine.
+  (global $resolvedXformG (mut f32) (f32.const 0))
+  (global $resolvedXformH (mut f32) (f32.const 0))
+  (global $resolvedXformI (mut f32) (f32.const 1))
+  (func $resolvedXformAffine
+    (global.set $resolvedXformG (f32.const 0))
+    (global.set $resolvedXformH (f32.const 0))
+    (global.set $resolvedXformI (f32.const 1)))
+  (func $resolvedXformProjective (result i32)
+    (i32.or (i32.or (f32.ne (global.get $resolvedXformG) (f32.const 0)) (f32.ne (global.get $resolvedXformH) (f32.const 0)))
+      (f32.ne (global.get $resolvedXformI) (f32.const 1))))
+
+  ;; $resolvedXform* = translate($x, $y) · $resolvedXform* ·
+  ;; translate(-$x, -$y).
+  (func $projectionAbout (param $x f32) (param $y f32)
+    (global.set $resolvedXformE (f32.sub (global.get $resolvedXformE)
+      (f32.add (f32.mul (global.get $resolvedXformA) (local.get $x)) (f32.mul (global.get $resolvedXformC) (local.get $y)))))
+    (global.set $resolvedXformF (f32.sub (global.get $resolvedXformF)
+      (f32.add (f32.mul (global.get $resolvedXformB) (local.get $x)) (f32.mul (global.get $resolvedXformD) (local.get $y)))))
+    (global.set $resolvedXformI (f32.sub (global.get $resolvedXformI)
+      (f32.add (f32.mul (global.get $resolvedXformG) (local.get $x)) (f32.mul (global.get $resolvedXformH) (local.get $y)))))
+    (call $projectionPremultiply (f32.const 1) (f32.const 0) (f32.const 0) (f32.const 1) (local.get $x) (local.get $y)))
+
+  ;; $resolvedXform* = the affine ($a .. $f) · $resolvedXform*.
+  (func $projectionPremultiply (param $a f32) (param $b f32) (param $c f32) (param $d f32) (param $e f32) (param $f f32)
+    (local $x f32) (local $y f32)
+    (local.set $x (global.get $resolvedXformA)) (local.set $y (global.get $resolvedXformB))
+    (global.set $resolvedXformA (f32.add (f32.add (f32.mul (local.get $a) (local.get $x)) (f32.mul (local.get $c) (local.get $y))) (f32.mul (local.get $e) (global.get $resolvedXformG))))
+    (global.set $resolvedXformB (f32.add (f32.add (f32.mul (local.get $b) (local.get $x)) (f32.mul (local.get $d) (local.get $y))) (f32.mul (local.get $f) (global.get $resolvedXformG))))
+    (local.set $x (global.get $resolvedXformC)) (local.set $y (global.get $resolvedXformD))
+    (global.set $resolvedXformC (f32.add (f32.add (f32.mul (local.get $a) (local.get $x)) (f32.mul (local.get $c) (local.get $y))) (f32.mul (local.get $e) (global.get $resolvedXformH))))
+    (global.set $resolvedXformD (f32.add (f32.add (f32.mul (local.get $b) (local.get $x)) (f32.mul (local.get $d) (local.get $y))) (f32.mul (local.get $f) (global.get $resolvedXformH))))
+    (local.set $x (global.get $resolvedXformE)) (local.set $y (global.get $resolvedXformF))
+    (global.set $resolvedXformE (f32.add (f32.add (f32.mul (local.get $a) (local.get $x)) (f32.mul (local.get $c) (local.get $y))) (f32.mul (local.get $e) (global.get $resolvedXformI))))
+    (global.set $resolvedXformF (f32.add (f32.add (f32.mul (local.get $b) (local.get $x)) (f32.mul (local.get $d) (local.get $y))) (f32.mul (local.get $f) (global.get $resolvedXformI)))))
+
+  ;; $resolveCssTransform of a projective form (NODE_TRANSFORM_KIND 2 and
+  ;; above): $resolvedXform* about the centre of the box of $w x $h pixels,
+  ;; with ($dx, $dy) the transform-origin from that centre.
+  (func $projectionResolve (param $nodePtr i32) (param $w f32) (param $h f32) (param $dx f32) (param $dy f32)
+    (local $kind i32) (local $transform i32) (local $percent i32) (local $product i32) (local $x f32) (local $y f32)
+    (local.set $kind (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM_KIND))))
+    (local.set $transform (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM)))
+    (local.set $percent (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM_PERCENT)))
+    (if (i32.eq (local.get $kind) (global.get $TRANSFORM_KIND_FACTORS))
+      (then
+        (local.set $product (i32.load (local.get $percent)))
+        (local.set $product (call $projectionProduct (i32.add (local.get $product) (i32.const 16)) (i32.load offset=8 (local.get $product))
+          (f64.promote_f32 (local.get $w)) (f64.promote_f32 (local.get $h))))
+        (global.set $resolvedXformA (f32.demote_f64 (f64.load (local.get $product))))
+        (global.set $resolvedXformC (f32.demote_f64 (f64.load offset=8 (local.get $product))))
+        (global.set $resolvedXformE (f32.demote_f64 (f64.load offset=24 (local.get $product))))
+        (global.set $resolvedXformB (f32.demote_f64 (f64.load offset=32 (local.get $product))))
+        (global.set $resolvedXformD (f32.demote_f64 (f64.load offset=40 (local.get $product))))
+        (global.set $resolvedXformF (f32.demote_f64 (f64.load offset=56 (local.get $product))))
+        (global.set $resolvedXformG (f32.demote_f64 (f64.load offset=96 (local.get $product))))
+        (global.set $resolvedXformH (f32.demote_f64 (f64.load offset=104 (local.get $product))))
+        (global.set $resolvedXformI (f32.demote_f64 (f64.load offset=120 (local.get $product))))
+        (call $projectionAbout (local.get $dx) (local.get $dy))
+        (return)))
+    (global.set $resolvedXformA (f32.load (local.get $transform)))
+    (global.set $resolvedXformB (f32.load offset=4 (local.get $transform)))
+    (global.set $resolvedXformC (f32.load offset=8 (local.get $transform)))
+    (global.set $resolvedXformD (f32.load offset=12 (local.get $transform)))
+    (global.set $resolvedXformE (f32.load offset=16 (local.get $transform)))
+    (global.set $resolvedXformF (f32.load offset=20 (local.get $transform)))
+    (global.set $resolvedXformG (f32.load (local.get $percent)))
+    (global.set $resolvedXformH (f32.load offset=4 (local.get $percent)))
+    (if (i32.eq (local.get $kind) (global.get $TRANSFORM_KIND_FOLDED))
+      (then
+        (global.set $resolvedXformI (f32.load offset=8 (local.get $percent)))
+        (return)))
+    (global.set $resolvedXformI (f32.const 1))
+    (local.set $x (f32.mul (f32.load offset=8 (local.get $percent)) (local.get $w)))
+    (local.set $y (f32.mul (f32.load offset=12 (local.get $percent)) (local.get $h)))
+    (if (i32.eq (local.get $kind) (global.get $TRANSFORM_KIND_LEAD))
+      (then (call $projectionPremultiply (f32.const 1) (f32.const 0) (f32.const 0) (f32.const 1) (local.get $x) (local.get $y)))
+      (else
+        (global.set $resolvedXformE (f32.add (global.get $resolvedXformE) (local.get $x)))
+        (global.set $resolvedXformF (f32.add (global.get $resolvedXformF) (local.get $y)))))
+    (call $projectionAbout (local.get $dx) (local.get $dy)))
+
+  ;; Writes $resolvedXform*, about the centre of the box, as the form-0
+  ;; affine or the folded projective form of node $nodePtr.
+  (func $projectionStoreFolded (param $nodePtr i32)
+    (local $transform i32) (local $percent i32)
+    (local.set $transform (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM)))
+    (f32.store (local.get $transform) (global.get $resolvedXformA))
+    (f32.store offset=4 (local.get $transform) (global.get $resolvedXformB))
+    (f32.store offset=8 (local.get $transform) (global.get $resolvedXformC))
+    (f32.store offset=12 (local.get $transform) (global.get $resolvedXformD))
+    (f32.store offset=16 (local.get $transform) (global.get $resolvedXformE))
+    (f32.store offset=20 (local.get $transform) (global.get $resolvedXformF))
+    (if (i32.eqz (call $resolvedXformProjective))
+      (then
+        (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM_KIND)) (global.get $TRANSFORM_KIND_RESOLVED))
+        (return)))
+    (local.set $percent (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM_PERCENT)))
+    (f32.store (local.get $percent) (global.get $resolvedXformG))
+    (f32.store offset=4 (local.get $percent) (global.get $resolvedXformH))
+    (f32.store offset=8 (local.get $percent) (global.get $resolvedXformI))
+    (f32.store offset=12 (local.get $percent) (f32.const 0))
+    (i32.store8 (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM_KIND)) (global.get $TRANSFORM_KIND_FOLDED)))
+
+  ;; $resolvedXform* = the node's motion ($which 0) or its individual
+  ;; transforms (1), an affine about the centre of its box of $w x $h
+  ;; pixels, · $resolvedXform*.
+  (func $projectionApply (param $nodePtr i32) (param $w f32) (param $h f32) (param $which i32)
+    (local $a f32) (local $b f32) (local $c f32) (local $d f32) (local $e f32) (local $f f32)
+    (local $la f32) (local $lb f32) (local $lc f32) (local $ld f32) (local $le f32) (local $lf f32)
+    (local.set $a (global.get $resolvedXformA)) (local.set $b (global.get $resolvedXformB))
+    (local.set $c (global.get $resolvedXformC)) (local.set $d (global.get $resolvedXformD))
+    (local.set $e (global.get $resolvedXformE)) (local.set $f (global.get $resolvedXformF))
+    (global.set $resolvedXformA (f32.const 1)) (global.set $resolvedXformB (f32.const 0))
+    (global.set $resolvedXformC (f32.const 0)) (global.set $resolvedXformD (f32.const 1))
+    (global.set $resolvedXformE (f32.const 0)) (global.set $resolvedXformF (f32.const 0))
+    (if (local.get $which)
+      (then (call $individualTransformApply (local.get $nodePtr) (local.get $w) (local.get $h)))
+      (else (call $motionApply (local.get $nodePtr) (local.get $w) (local.get $h))))
+    (local.set $la (global.get $resolvedXformA)) (local.set $lb (global.get $resolvedXformB))
+    (local.set $lc (global.get $resolvedXformC)) (local.set $ld (global.get $resolvedXformD))
+    (local.set $le (global.get $resolvedXformE)) (local.set $lf (global.get $resolvedXformF))
+    (global.set $resolvedXformA (local.get $a)) (global.set $resolvedXformB (local.get $b))
+    (global.set $resolvedXformC (local.get $c)) (global.set $resolvedXformD (local.get $d))
+    (global.set $resolvedXformE (local.get $e)) (global.set $resolvedXformF (local.get $f))
+    (call $projectionPremultiply (local.get $la) (local.get $lb) (local.get $lc) (local.get $ld) (local.get $le) (local.get $lf)))
+
+  ;; The smallest w whose points count for bounds: near the plane of the
+  ;; viewer a point lies arbitrarily far away.
+  (global $PROJECTION_NEAR f64 (f64.const 0.00390625))
+  ;; The bounds of the part of a rectangle in front of the viewer, mapped
+  ;; through the projective $resolvedXform*; all 0 for no part.
+  (func $projectionMapBounds (param $left f32) (param $top f32) (param $right f32) (param $bottom f32)
+    (result f32 f32 f32 f32)
+    (local $count i32) (local $point i32) (local $x f64) (local $y f64) (local $w f64)
+    (local $minX f64) (local $minY f64) (local $maxX f64) (local $maxY f64)
+    (call $projectionPolygonRectangle (call $projectionPolygon (i32.const 0))
+      (f64.promote_f32 (local.get $left)) (f64.promote_f32 (local.get $top))
+      (f64.promote_f32 (local.get $right)) (f64.promote_f32 (local.get $bottom)))
+    (local.set $count (call $projectionClip (call $projectionPolygon (i32.const 0)) (call $projectionPolygon (i32.const 1)) (i32.const 4)
+      (f64.promote_f32 (global.get $resolvedXformG)) (f64.promote_f32 (global.get $resolvedXformH))
+      (f64.sub (f64.promote_f32 (global.get $resolvedXformI)) (global.get $PROJECTION_NEAR))))
+    (if (i32.eqz (local.get $count)) (then (return (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0))))
+    (local.set $minX (f64.const inf)) (local.set $minY (f64.const inf))
+    (local.set $maxX (f64.const -inf)) (local.set $maxY (f64.const -inf))
+    (local.set $point (call $projectionPolygon (i32.const 1)))
+    (loop $points
+      (local.set $x (f64.load (local.get $point))) (local.set $y (f64.load offset=8 (local.get $point)))
+      (local.set $w (f64.add (f64.add (f64.mul (f64.promote_f32 (global.get $resolvedXformG)) (local.get $x))
+        (f64.mul (f64.promote_f32 (global.get $resolvedXformH)) (local.get $y))) (f64.promote_f32 (global.get $resolvedXformI))))
+      (local.set $minX (f64.min (local.get $minX) (call $projectionQuotient (global.get $resolvedXformA) (global.get $resolvedXformC) (global.get $resolvedXformE) (local.get $x) (local.get $y) (local.get $w))))
+      (local.set $maxX (f64.max (local.get $maxX) (call $projectionQuotient (global.get $resolvedXformA) (global.get $resolvedXformC) (global.get $resolvedXformE) (local.get $x) (local.get $y) (local.get $w))))
+      (local.set $minY (f64.min (local.get $minY) (call $projectionQuotient (global.get $resolvedXformB) (global.get $resolvedXformD) (global.get $resolvedXformF) (local.get $x) (local.get $y) (local.get $w))))
+      (local.set $maxY (f64.max (local.get $maxY) (call $projectionQuotient (global.get $resolvedXformB) (global.get $resolvedXformD) (global.get $resolvedXformF) (local.get $x) (local.get $y) (local.get $w))))
+      (local.set $point (i32.add (local.get $point) (i32.const 16)))
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (br_if $points (local.get $count)))
+    (f32.demote_f64 (local.get $minX)) (f32.demote_f64 (local.get $minY))
+    (f32.demote_f64 (local.get $maxX)) (f32.demote_f64 (local.get $maxY)))
+  (func $projectionQuotient (param $p f32) (param $q f32) (param $r f32) (param $x f64) (param $y f64) (param $w f64) (result f64)
+    (f64.div (f64.add (f64.add (f64.mul (f64.promote_f32 (local.get $p)) (local.get $x)) (f64.mul (f64.promote_f32 (local.get $q)) (local.get $y)))
+      (f64.promote_f32 (local.get $r))) (local.get $w)))
+
+  ;; ---- Paint ----
+  ;; The projections around the paint in progress, innermost last: each
+  ;; the nine f32 of its map (a, b, c, d, e, f, g, h, i) from the node's
+  ;; coordinates, as laid out and scrolled, to those around it.
+  (global $PROJECTION_STACK_ENTRY_SIZE i32 (i32.const 36))
+  (global $projectionStack (mut i32) (i32.const 0))
+  (global $projectionCapacity (mut i32) (i32.const 0))
+  (global $projectionDepth (mut i32) (i32.const 0))
+  (func $projectionEntry (param $depth i32) (result i32)
+    (i32.add (global.get $projectionStack) (i32.mul (local.get $depth) (global.get $PROJECTION_STACK_ENTRY_SIZE))))
+  (func $projectionPush
+    (local $table i32) (local $capacity i32) (local $entry i32)
+    (if (i32.ge_u (global.get $projectionDepth) (global.get $projectionCapacity))
+      (then
+        (local.set $capacity (i32.add (i32.shl (global.get $projectionCapacity) (i32.const 1)) (i32.const 8)))
+        (local.set $table (call $hb_malloc (i32.mul (local.get $capacity) (global.get $PROJECTION_STACK_ENTRY_SIZE))))
+        (if (i32.eqz (local.get $table)) (then (unreachable)))
+        (if (global.get $projectionStack)
+          (then
+            (memory.copy (local.get $table) (global.get $projectionStack) (i32.mul (global.get $projectionDepth) (global.get $PROJECTION_STACK_ENTRY_SIZE)))
+            (call $hb_free (global.get $projectionStack))))
+        (global.set $projectionStack (local.get $table))
+        (global.set $projectionCapacity (local.get $capacity))))
+    (local.set $entry (call $projectionEntry (global.get $projectionDepth)))
+    (global.set $projectionDepth (i32.add (global.get $projectionDepth) (i32.const 1)))
+    (f32.store (local.get $entry) (global.get $resolvedXformA)) (f32.store offset=4 (local.get $entry) (global.get $resolvedXformB))
+    (f32.store offset=8 (local.get $entry) (global.get $resolvedXformC)) (f32.store offset=12 (local.get $entry) (global.get $resolvedXformD))
+    (f32.store offset=16 (local.get $entry) (global.get $resolvedXformE)) (f32.store offset=20 (local.get $entry) (global.get $resolvedXformF))
+    (f32.store offset=24 (local.get $entry) (global.get $resolvedXformG)) (f32.store offset=28 (local.get $entry) (global.get $resolvedXformH))
+    (f32.store offset=32 (local.get $entry) (global.get $resolvedXformI)))
+
+  ;; An area of the paint in progress in page pixels: mapped out through
+  ;; the projections around it.
+  (func $projectionMapOut (param $left f32) (param $top f32) (param $right f32) (param $bottom f32) (result f32 f32 f32 f32)
+    (local $depth i32) (local $entry i32)
+    (local.set $depth (global.get $projectionDepth))
+    (block $done (loop $each
+      (br_if $done (i32.eqz (local.get $depth)))
+      (br_if $done (i32.eqz (f32.lt (local.get $left) (local.get $right))))
+      (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))
+      (local.set $entry (call $projectionEntry (local.get $depth)))
+      (global.set $resolvedXformA (f32.load (local.get $entry))) (global.set $resolvedXformB (f32.load offset=4 (local.get $entry)))
+      (global.set $resolvedXformC (f32.load offset=8 (local.get $entry))) (global.set $resolvedXformD (f32.load offset=12 (local.get $entry)))
+      (global.set $resolvedXformE (f32.load offset=16 (local.get $entry))) (global.set $resolvedXformF (f32.load offset=20 (local.get $entry)))
+      (global.set $resolvedXformG (f32.load offset=24 (local.get $entry))) (global.set $resolvedXformH (f32.load offset=28 (local.get $entry)))
+      (global.set $resolvedXformI (f32.load offset=32 (local.get $entry)))
+      (call $damageMapBounds (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
+      (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
+      (br $each)))
+    (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
+
+  ;; Opens the projection in $resolvedXform* around the paint of a node,
+  ;; whose clip from outside is pushed: the push command, then the walk in
+  ;; the node's own coordinates, under no clip. Returns the offset of the
+  ;; command from the start of the buffer, for $projectionClose. The
+  ;; command's map takes positions that carry the scroll ambient, as every
+  ;; command does ($scrollAdjE): translate(ambient) · map ·
+  ;; translate(-ambient).
+  (func $projectionOpen (result i32)
+    (local $command i32) (local $x f32) (local $y f32)
+    (call $emitSetScroll)
+    (call $projectionPush)
+    (local.set $x (call $luToPx (global.get $scrollAmbX)))
+    (local.set $y (call $luToPx (global.get $scrollAmbY)))
+    (call $projectionAbout (local.get $x) (local.get $y))
+    (local.set $command (i32.sub (global.get $commandCursor) (global.get $COMMAND_BUFFER_BASE)))
+    (call $emitPushPattern (f32.const 0) (f32.const 0)
+      (global.get $resolvedXformA) (global.get $resolvedXformB) (global.get $resolvedXformC)
+      (global.get $resolvedXformD) (global.get $resolvedXformE) (global.get $resolvedXformF)
+      (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0)
+      (global.get $resolvedXformG) (global.get $resolvedXformH) (global.get $resolvedXformI))
+    (global.set $clipListBase (global.get $clipArenaTop))
+    (global.set $clipListCount (i32.const 0))
+    (global.set $clipPathListBase (global.get $clipArenaTop))
+    (global.set $clipPathListCount (i32.const 0))
+    (global.set $curXformA (f32.const 1)) (global.set $curXformB (f32.const 0))
+    (global.set $curXformC (f32.const 0)) (global.set $curXformD (f32.const 1))
+    (global.set $curXformE (f32.const 0)) (global.set $curXformF (f32.const 0))
+    (global.set $curXformActive (i32.const 0))
+    ;; The content is no single retained block.
+    (global.set $retainedInlineGeometryDepth (i32.add (global.get $retainedInlineGeometryDepth) (i32.const 1)))
+    (local.get $command))
+
+  ;; Closes the projection whose push command is at $offset: its DEST is
+  ;; the box of the paint in it ($projectionInk). A scroller or a sticky
+  ;; box in it moves paint without a new walk, so its paint counts as the
+  ;; clip around it.
+  (func $projectionClose (param $offset i32)
+    (local $command i32) (local $left f32) (local $top f32) (local $right f32) (local $bottom f32)
+    (global.set $retainedInlineGeometryDepth (i32.sub (global.get $retainedInlineGeometryDepth) (i32.const 1)))
+    (global.set $projectionDepth (i32.sub (global.get $projectionDepth) (i32.const 1)))
+    (if (i32.eqz (global.get $commandOverflow))
+      (then
+        (local.set $command (i32.add (global.get $COMMAND_BUFFER_BASE) (local.get $offset)))
+        (call $projectionInk (i32.add (local.get $command) (global.get $CMD_PUSH_PATTERN_SIZE)) (global.get $commandCursor)
+          (global.get $scrollRef) (global.get $SCROLL_TABLE_BASE) (global.get $SCROLL_TABLE_SIZE) (global.get $GLYPH_BUFFER_BASE))
+        (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
+        (f32.store offset=$CMD_PUSH_PATTERN_OFFSET_DEST_X (local.get $command) (local.get $left))
+        (f32.store offset=$CMD_PUSH_PATTERN_OFFSET_DEST_Y (local.get $command) (local.get $top))
+        (f32.store offset=$CMD_PUSH_PATTERN_OFFSET_DEST_WIDTH (local.get $command) (f32.sub (local.get $right) (local.get $left)))
+        (f32.store offset=$CMD_PUSH_PATTERN_OFFSET_DEST_HEIGHT (local.get $command) (f32.sub (local.get $bottom) (local.get $top)))
+        (f32.store offset=$CMD_PUSH_PATTERN_OFFSET_TILE_WIDTH (local.get $command) (f32.sub (local.get $right) (local.get $left)))
+        (f32.store offset=$CMD_PUSH_PATTERN_OFFSET_TILE_HEIGHT (local.get $command) (f32.sub (local.get $bottom) (local.get $top)))))
+    (call $emitPopPattern))

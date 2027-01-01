@@ -13,12 +13,14 @@ import { enterComponentCode } from "./component-code.js";
 import { beginHTMLDocumentParse } from "./html.js";
 import { DocumentTimers } from "./document-timers.js";
 import { fixDocumentClock } from "./document-clock.js";
+import { frameElementsParsed } from "./frame-content.js";
 import { microtaskCheckpoint } from "./microtask-checkpoint.js";
 import {
   createEvent,
   createEventUsing,
   dispatchEvent,
   dispatchWindowEventWithDocumentTarget,
+  PageTransitionEvent,
   SDErrorEvent,
   SDPromiseRejectionEvent,
 } from "./events.js";
@@ -162,16 +164,11 @@ function percentDecode(core, text) {
 }
 
 // "Erase all event listeners and handlers" for each shadow-including
-// inclusive descendant of `root`.
+// inclusive descendant of `root`. A node without a wrapper has none: a
+// listener or a handler, also one of an attribute, belongs to a wrapper.
 function eraseShadowIncludingListeners(root) {
   const core = root._domCore;
-  const pending = [root];
-  while (pending.length > 0) {
-    const node = pending.pop();
-    eraseEventListenersAndHandlers(node, core);
-    if (node._shadowRoot) pending.push(node._shadowRoot);
-    for (let child = node.lastChild; child !== null; child = child.previousSibling) pending.push(child);
-  }
+  for (const node of core.retainedWrappers(root._coreHandle)) eraseEventListenersAndHandlers(node, core);
 }
 
 function invalidState(message) {
@@ -212,6 +209,9 @@ class DocumentScripts {
     this.completelyLoaded = true;
     this.currentScript = null;
     this.ignoreDestructiveWrites = 0;
+    // Whether the document had its event pageshow and no pagehide since.
+    this.pageShowing = false;
+    this.unloaded = false;
     this.importMaps = [];
     // Core handle → script record (scriptRecord).
     this.scriptRecords = new Map();
@@ -220,6 +220,8 @@ class DocumentScripts {
     this.inputURL = document.URL;
     this.diagnosticRecords = [];
     this.waiters = new Set();
+    // The number of the delays of the load event (delayLoad).
+    this.loadDelays = 0;
     this.taskDepth = 0;
     this.tasks = [];
     this.runningTasks = false;
@@ -893,6 +895,7 @@ class DocumentScripts {
       activateHandlerElements(result.handlers);
     }
     this.document._imagesParsed();
+    frameElementsParsed(this.document);
     return result;
   }
 
@@ -950,6 +953,11 @@ class DocumentScripts {
         }
         const result = this.runParserStretch(parser, false);
         if (result.status === "script") {
+          // The end tag of a script performs a checkpoint before the script
+          // runs (HTML, 13.2.6.4.8): an observer of the markup before it
+          // comes first.
+          await microtaskCheckpoint();
+          if (parser !== this.parser || !parser.active || this.released) return;
           this.scriptEndTag(result.script, result);
           await microtaskCheckpoint();
           continue;
@@ -1018,7 +1026,7 @@ class DocumentScripts {
     } catch {
       // The render reports failed resources itself.
     }
-    await this.outsideTask(() => this.until(() => !this.document._imagesDelayLoadEvent));
+    await this.outsideTask(() => this.until(() => !this.document._imagesDelayLoadEvent && this.loadDelays === 0));
     if (this.parser !== null || this.released) return;
     this.setReadyState("complete");
     const window = this.window();
@@ -1028,8 +1036,9 @@ class DocumentScripts {
       this.fireAtWindowForDocument(window, createEvent("load"));
       this.fireAtWindowForDocument(
         window,
-        createEvent("pageshow", { bubbles: true, cancelable: true }, { persisted: false }),
+        createEventUsing(PageTransitionEvent, "pageshow", { bubbles: true, cancelable: true }),
       );
+      this.pageShowing = true;
     }
     this.completelyLoaded = true;
     await microtaskCheckpoint();
@@ -1046,6 +1055,34 @@ class DocumentScripts {
     this.parser.end();
     this.loading = this.runParser();
     await this.loading;
+  }
+
+  // Loads a live document from its complete input, as the network gives it to
+  // a page: the parser runs in its own tasks, and not in the caller's, so the
+  // microtasks of a script run before the next one. A document that its host
+  // opened keeps what the host put into it, such as its listeners.
+  loadInput(text) {
+    if (this.parser === null || !this.parser.active) this.open();
+    const { parser } = this;
+    parser.scriptCreated = false;
+    parser.insertionPoint = null;
+    parser.append(text);
+    parser.end();
+    this.loading = this.runParser();
+    this.loading.catch((error) => this.reportException(error, this.document.URL));
+  }
+
+  // Delays the load event of the document (HTML, "delay the load event"),
+  // as an iframe does until its document loaded. The result ends the delay.
+  delayLoad() {
+    this.loadDelays += 1;
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.loadDelays -= 1;
+      this.notify();
+    };
   }
 
   // The start of a load, from the document's input or from
@@ -1155,7 +1192,7 @@ class DocumentScripts {
       for (const added of record.addedNodes) prepareListed(added._coreHandle, SCRIPT_MUTATION_INSERTED);
     }
     if (effects & CALLBACK_EFFECT_SCRIPT_SRC) {
-      prepareListed(node._coreHandle, SCRIPT_MUTATION_SRC, Number(record.oldValue !== null));
+      prepareListed(node._coreHandle, SCRIPT_MUTATION_SRC, Number(record.hadValue));
     }
     if (effects & CALLBACK_EFFECT_EVENT_HANDLER) {
       const name = record.attributeName;
@@ -1212,8 +1249,7 @@ class DocumentScripts {
     return completion.value;
   }
 
-  // A click whose default action reaches a hyperlink: a javascript: URL
-  // runs; Sandom performs no other navigation.
+  // A click whose default action reaches a hyperlink.
   followHyperlink(target) {
     if (!this.scripting || this.released) return;
     const core = this.document._domCore;
@@ -1221,16 +1257,30 @@ class DocumentScripts {
     if (link === null) return;
     const url = URL.parse(link.getAttribute("href"), this.document.baseURI);
     if (url === null) return;
-    this.followURL(url.href);
+    this.followURL(link, url.href);
   }
 
-  // A followed hyperlink to serialized URL `href` (an input run's
-  // hyperlink effect, src/dom/input-activation.js): a javascript: URL
-  // runs.
-  followURL(href) {
+  // Hyperlink `link` followed to serialized URL `href` (an input run's
+  // hyperlink effect, src/dom/input-activation.js): a javascript: URL runs,
+  // and another URL goes to the navigation handler or the download handler of
+  // a host that has them.
+  followURL(link, href) {
     if (!this.scripting || this.released) return;
-    const core = this.document._domCore;
-    if (core.status("script_url_is_javascript", ...core.input(href)) === 1) this.queueJavaScriptURL(href);
+    const { document } = this;
+    const core = document._domCore;
+    if (core.status("script_url_is_javascript", ...core.input(href)) === 1) {
+      this.queueJavaScriptURL(href);
+      return;
+    }
+    // The realm of the document has its environment.
+    const handles = (environment) => Boolean(environment?.navigation || environment?.download);
+    if (handles(document._environmentOptions)) this.realm();
+    if (!handles(document._componentEnvironment)) return;
+    try {
+      document._componentEnvironment.followHyperlink(link, href);
+    } catch (error) {
+      this.reportException(error, document.URL);
+    }
   }
 
   // "Evaluate a javascript: URL" as a task of the document: the decoded
@@ -1267,6 +1317,26 @@ class DocumentScripts {
       this.open();
       this.write(completion.value);
       this.close();
+    }
+  }
+
+  // "Unload a document" (HTML): the document that goes hears pagehide, when
+  // it had its pageshow, visibilitychange and unload. A script writes no new
+  // document in the meantime.
+  unload() {
+    const window = this.window();
+    if (window === null || this.unloaded) return;
+    this.unloaded = true;
+    this.ignoreDestructiveWrites += 1;
+    try {
+      if (this.pageShowing) {
+        this.pageShowing = false;
+        this.fireAtWindowForDocument(window, createEventUsing(PageTransitionEvent, "pagehide", { bubbles: true, cancelable: true }));
+      }
+      this.document._setVisibilityState("hidden");
+      this.fireAtWindowForDocument(window, createEvent("unload"));
+    } finally {
+      this.ignoreDestructiveWrites -= 1;
     }
   }
 

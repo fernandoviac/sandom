@@ -153,7 +153,7 @@ export function composeRendererCore(
   // Engine names that resolve to a function outside the engine: the DOM
   // core's allocator, the grapheme segmentation that font fallback extends
   // a missing range with, the length expression and calc-size() evaluators,
-  // and the reset of the explicit frame stack that
+  // two functions of angles, and the reset of the explicit frame stack that
   // core/tools/explicit-stack.js generates.
   const domTargets = new Map([
     ["$hb_malloc", "$tryAllocate"],
@@ -164,6 +164,9 @@ export function composeRendererCore(
     ["$lengthCalcSizeLerp", "$lengthCalcSizeLerp"],
     ["$lengthCalcSizeBake", "$lengthCalcSizeBake"],
     ["$frameStackReset", "$frameStackReset"],
+    // The cosine and the arc tangent of f64 radians.
+    ["$interpolationCosine", "$interpolationCosine"],
+    ["$atan2", "$atan2"],
     // The default anchor of an absolutely positioned box and its position
     // options (core/dom/anchor-position.watpart).
     ...["$anchorQuery", "$anchorQueryRow", "$anchorQueryCount", "$anchorQueryOrder", "$anchorQueryNormal",

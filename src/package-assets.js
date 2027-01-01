@@ -50,7 +50,7 @@ const LIBRARY_MODULES = Object.freeze([
   "@sandom/image-codecs/jpeg.wasm",
   "@sandom/image-codecs/webp.wasm",
 ]);
-const FONT_SET_LOCATION = "https://cdn.urania-libs.com/set/103a4ecec19d8f16/sandom-fonts/";
+const FONT_SET_LOCATION = "https://cdn.urania-libs.com/set/e2499813e8123d0c/sandom-fonts/";
 // The font set's location as src/system-fonts.js resolves it: the
 // import-map target of FONT_SET_LOCATION, else the published set of the pin
 // (a realm without an import map, such as a dedicated worker). The npm

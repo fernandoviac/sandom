@@ -308,12 +308,8 @@
   ;; eased by the start keyframe's easing, is below 0.5, else its end
   ;; keyframe ("Discrete animation type").
   ;;
-  ;; The CSS animation's timing: $duration, $iterations and $delay in
-  ;; milliseconds, the direction and fill keyword text (unknown as normal
-  ;; and none), linear effect easing (CSS Animations 1 §3: the timing
-  ;; function applies to each keyframe), at host time $time of a record of
-  ;; the animation with start time $start and held time $hold, NaN for none
-  ;; ($animationContentLocalTime).
+  ;; $progress is the transformed progress of the animation, NaN when it
+  ;; has no effect.
   ;; A keyframe at offset 0 or 1 that no row holds is implicit: the
   ;; underlying content, eased by $implicitKind, $implicitPointer and
   ;; $implicitCount, the animation's timing function (CSS Animations 1
@@ -321,26 +317,9 @@
   ;; animation has no effect (Web Animations 1 §4.6): the underlying
   ;; content.
   (func $animationContentSample (param $p i32) (param $count i32)
-    (param $duration f64) (param $iterations f64) (param $start f64) (param $hold f64) (param $time f64) (param $delay f64)
-    (param $directionText i32) (param $directionLength i32) (param $fillText i32) (param $fillLength i32)
-    (param $implicitKind i32) (param $implicitPointer i32) (param $implicitCount i32) (result i32)
-    (local $localTime f64)
-    (local $direction i32) (local $fill i32) (local $linear i32) (local $progress f64)
+    (param $progress f64) (param $implicitKind i32) (param $implicitPointer i32) (param $implicitCount i32) (result i32)
     (local $implicit i32) (local $frames i32) (local $written i32) (local $i i32) (local $row i32) (local $frame i32)
     (local $easing i32) (local $chosen i32)
-    (local.set $localTime (call $animationContentLocalTime (local.get $start) (local.get $hold) (local.get $time)))
-    (local.set $direction (call $animationDirectionIndex (local.get $directionText) (local.get $directionLength)))
-    (if (i32.lt_s (local.get $direction) (i32.const 0)) (then (local.set $direction (i32.const 0))))
-    (local.set $fill (call $animationFillIndex (local.get $fillText) (local.get $fillLength)))
-    (if (i32.lt_s (local.get $fill) (i32.const 0)) (then (local.set $fill (i32.const 0))))
-    ;; The effect's linear easing: an easing record of kind 0.
-    (local.set $linear (call $allocateTransient (global.get $EASING_RECORD_HEADER_SIZE)))
-    (memory.fill (local.get $linear) (i32.const 0) (global.get $EASING_RECORD_HEADER_SIZE))
-    (local.set $progress (f64.load offset=$COMPUTED_TIMING_PROGRESS
-      (call $animationComputedTimingOf
-        (local.get $localTime)
-        (local.get $duration) (local.get $delay) (local.get $iterations) (i32.const 0)
-        (f64.const 0) (f64.const 0) (local.get $direction) (local.get $fill) (local.get $linear))))
     (if (f64.ne (local.get $progress) (local.get $progress)) (then (return (i32.const -1))))
     ;; The property-specific keyframes, 16 bytes each: offset f64, the row
     ;; index (-1 for an implicit keyframe) and the address of its easing
@@ -380,70 +359,6 @@
         (if (f64.ge (call $animationEasedProgress (global.get $animationIntervalDistance) (local.get $easing)) (f64.const 0.5))
           (then (local.set $chosen (global.get $animationIntervalTo))))))
     (i32.load offset=8 (local.get $chosen)))
-  ;; The local time at host time $time of a ::before or ::after content
-  ;; animation record with start time $start and held time $hold (NaN for
-  ;; none): its held time while it is paused (Web Animations 1 §4.4.11,
-  ;; "pause an animation"), else the time since its start. A record without
-  ;; a start time is pending (a read between frames started it): it is at
-  ;; its start.
-  (func $animationContentLocalTime (param $start f64) (param $hold f64) (param $time f64) (result f64)
-    (if (f64.eq (local.get $hold) (local.get $hold)) (then (return (local.get $hold))))
-    (if (f64.ne (local.get $start) (local.get $start)) (then (return (f64.const 0))))
-    (f64.sub (local.get $time) (local.get $start)))
-  ;; The start time and held time of a ::before or ::after content
-  ;; animation record after a style change, at frame time $time (NaN for a
-  ;; read between frames, whose time is the last frame's, $currentTime).
-  ;; Times are NaN for none. A new record ($previous 0) starts at $time and
-  ;; a paused one holds 0. A record of the same name and occurrence
-  ;; continues with the new definition, as a CSS animation whose other
-  ;; animation-* properties change does (CSS Animations 1 §2): it keeps its
-  ;; start time ($previousStart) and held time ($previousHold), and a play
-  ;; state that changes from $previousPaused to $paused pauses it at its
-  ;; current time or plays it on from its held time (Web Animations 1
-  ;; §4.4.11, §4.4.10). A record without a start time is pending: the next
-  ;; frame starts it at its held time. Result: transient memory with the
-  ;; start time f64 at CONTENT_TIMES_START and the held time at
-  ;; CONTENT_TIMES_HOLD.
-  (global $CONTENT_TIMES_SIZE i32 (i32.const 16))
-  (global $CONTENT_TIMES_START i32 (i32.const 0))
-  (global $CONTENT_TIMES_HOLD i32 (i32.const 8))
-  (func $animationContentTimes (param $previous i32) (param $previousStart f64) (param $previousHold f64)
-    (param $previousPaused i32) (param $paused i32) (param $time f64) (param $currentTime f64) (result i32)
-    (local $out i32) (local $start f64) (local $hold f64)
-    (local.set $start (local.get $time))
-    (local.set $hold (select (f64.const 0) (f64.const nan) (local.get $paused)))
-    (if (local.get $previous)
-      (then
-        (local.set $start (local.get $previousStart))
-        (local.set $hold (local.get $previousHold))
-        (if (i32.and (i32.ne (local.get $paused) (i32.const 0)) (i32.eqz (local.get $previousPaused)))
-          (then (local.set $hold (call $animationContentLocalTime (local.get $previousStart) (local.get $previousHold)
-            (select (local.get $currentTime) (local.get $time) (f64.ne (local.get $time) (local.get $time)))))))
-        (if (i32.and (i32.eqz (local.get $paused)) (i32.ne (local.get $previousPaused) (i32.const 0)))
-          (then
-            (local.set $start (f64.sub (local.get $time) (local.get $hold)))
-            (if (f64.eq (local.get $time) (local.get $time)) (then (local.set $hold (f64.const nan))))))))
-    (local.set $out (call $allocateTransient (global.get $CONTENT_TIMES_SIZE)))
-    (f64.store offset=$CONTENT_TIMES_START (local.get $out) (local.get $start))
-    (f64.store offset=$CONTENT_TIMES_HOLD (local.get $out) (local.get $hold))
-    (local.get $out))
-  ;; The times of a ::before or ::after content animation record at frame
-  ;; time $time: a running record without a start time, which a read
-  ;; between frames started or played on from its held time $hold (NaN for
-  ;; none, as 0), begins at this frame at that held time and holds no more.
-  ;; Another keeps $start and $hold. Result as $animationContentTimes.
-  (func $animationContentFrameStart (param $start f64) (param $hold f64) (param $paused i32) (param $time f64)
-    (result i32)
-    (local $out i32)
-    (if (i32.and (f64.ne (local.get $start) (local.get $start)) (i32.eqz (local.get $paused)))
-      (then
-        (local.set $start (f64.sub (local.get $time)
-          (select (local.get $hold) (f64.const 0) (f64.eq (local.get $hold) (local.get $hold)))))
-        (local.set $hold (f64.const nan))))
-    (local.set $out (call $allocateTransient (global.get $CONTENT_TIMES_SIZE)))
-    (f64.store offset=$CONTENT_TIMES_START (local.get $out) (local.get $start))
-    (f64.store offset=$CONTENT_TIMES_HOLD (local.get $out) (local.get $hold))
-    (local.get $out))
   ;; Writes property-specific keyframe $index of $animationContentSample.
   (func $animationContentFrame (param $frames i32) (param $index i32) (param $offset f64) (param $row i32) (param $easing i32)
     (local $frame i32)

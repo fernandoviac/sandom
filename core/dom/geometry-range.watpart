@@ -136,14 +136,92 @@
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $glyphs)))
     (local.get $i))
-  ;; The x of glyph $g with its text translation in $s, and of its far edge
-  ;; with $far.
-  (func $rangeGlyphX (param $s i32) (param $g i32) (param $far i32) (result f64)
+  ;; The x of glyph $g with its text translation, and of its far edge with
+  ;; $far, in the space of its text ($rangeRectMap).
+  (func $rangeGlyphX (param $g i32) (param $far i32) (result f64)
     (f64.add
       (f64.add (f64.load offset=24 (local.get $g))
         (select (f64.load offset=48 (local.get $g)) (f64.const 0) (local.get $far)))
-      (call $geometryTextTranslation (local.get $s) (f64.load offset=56 (local.get $g)) (f64.load offset=64 (local.get $g))
-        (i32.load offset=72 (local.get $g)) (i32.const 0))))
+      (f64.load offset=56 (local.get $g))))
+
+  ;; The record of the SVG text content element whose text node $node is, or
+  ;; 0 for other text: its glyphs are in the element's user space.
+  (func $rangeSvgText (param $s i32) (param $node i64) (result i32)
+    (local $parent i32)
+    (local.set $parent (call $slotFlatTreeParentIndex (i32.wrap_i64 (local.get $node))))
+    (if (i32.eqz (local.get $parent)) (then (return (i32.const 0))))
+    (local.set $parent (call $geometryFind (local.get $s) (call $handleForIndex (local.get $parent))))
+    (if (i32.lt_s (local.get $parent) (i32.const 0)) (then (return (i32.const 0))))
+    (local.set $parent (call $geometryRecord (local.get $s) (local.get $parent)))
+    (select (local.get $parent) (i32.const 0) (call $geometrySvgTextElement (local.get $parent))))
+  ;; Writes at $out the affine from the space of glyph $g of SVG text to
+  ;; client space with no scroll: its line's affine of $affines
+  ;; ($textStoreAffines, 0 for none), then its element's, record $svg.
+  (func $rangeSvgMatrix (param $g i32) (param $svg i32) (param $affines i32) (param $out i32)
+    (call $geometrySvgUserMatrix (local.get $svg) (local.get $out))
+    (if (i32.eqz (local.get $affines)) (then (return)))
+    (local.set $affines (i32.add (local.get $affines) (i32.mul (i32.sub (i32.load offset=76 (local.get $g)) (i32.const 1)) (i32.const 48))))
+    (call $geometrySvgCompose (local.get $out)
+      (f64.load (local.get $out)) (f64.load offset=8 (local.get $out)) (f64.load offset=16 (local.get $out))
+      (f64.load offset=24 (local.get $out)) (f64.load offset=32 (local.get $out)) (f64.load offset=40 (local.get $out))
+      (f64.load (local.get $affines)) (f64.load offset=8 (local.get $affines)) (f64.load offset=16 (local.get $affines))
+      (f64.load offset=24 (local.get $affines)) (f64.load offset=32 (local.get $affines)) (f64.load offset=40 (local.get $affines))))
+  ;; The scroll on $axis that a glyph of record $record has and the boxes
+  ;; around it lack: that of each svg around a foreignObject that holds the
+  ;; record, whose content keeps its user space as the svg scrolls.
+  (func $rangeForeignScroll (param $s i32) (param $record i32) (param $axis i32) (result f64)
+    (local $parent i32) (local $sum f64)
+    (block $done (loop $up
+      (br_if $done (i32.lt_s (i32.load offset=8 (local.get $record)) (i32.const 0)))
+      (local.set $parent (call $geometryRecord (local.get $s) (i32.load offset=8 (local.get $record))))
+      (if (i32.and (i32.load offset=712 (local.get $record)) (i32.const 1))
+        (then (if (i32.eq (call $sceneSvgTag (call $slotNode (i32.wrap_i64 (i64.load (local.get $record))))) (i32.const 19))
+          (then (local.set $sum (f64.add (local.get $sum)
+            (call $geometryScrollShift (local.get $s) (local.get $parent) (local.get $axis) (i32.const 0))))))))
+      (local.set $record (local.get $parent))
+      (br $up)))
+    (local.get $sum))
+  ;; Writes at $out the client rectangle of ($left, $top, $right, $bottom)
+  ;; in the space of the text of glyph $g: the bounds of the rectangle
+  ;; through the transforms of its boxes, less their scroll. That space is
+  ;; the user space of its element for SVG text ($svg and $affines,
+  ;; $rangeSvgMatrix), else scroll space.
+  (func $rangeRectMap (param $s i32) (param $g i32) (param $svg i32) (param $affines i32)
+    (param $left f64) (param $top f64) (param $right f64) (param $bottom f64) (param $out i32)
+    (local $record i32) (local $matrix i32)
+    (local.set $record (local.get $svg))
+    (if (local.get $svg)
+      (then
+        (local.set $matrix (call $allocateTransient (i32.const 80)))
+        (call $rangeSvgMatrix (local.get $g) (local.get $svg) (local.get $affines) (local.get $matrix))
+        (f64.store offset=48 (local.get $matrix) (local.get $left))
+        (f64.store offset=56 (local.get $matrix) (local.get $top))
+        (f64.store offset=64 (local.get $matrix) (local.get $right))
+        (f64.store offset=72 (local.get $matrix) (local.get $bottom))
+        (call $geometrySvgMap (local.get $matrix) (i32.add (local.get $matrix) (i32.const 48)))
+        (f64.store (local.get $out) (global.get $geometrySvgLeft))
+        (f64.store offset=8 (local.get $out) (global.get $geometrySvgTop))
+        (f64.store offset=16 (local.get $out) (f64.sub (global.get $geometrySvgRight) (global.get $geometrySvgLeft)))
+        (f64.store offset=24 (local.get $out) (f64.sub (global.get $geometrySvgBottom) (global.get $geometrySvgTop))))
+      (else
+        (if (i32.ge_s (i32.load offset=72 (local.get $g)) (i32.const 0))
+          (then
+            (local.set $record (call $geometryRecord (local.get $s) (i32.load offset=72 (local.get $g))))
+            (call $geometryClientBounds (local.get $s) (local.get $record)
+              (f64.sub (local.get $left) (call $rangeForeignScroll (local.get $s) (local.get $record) (i32.const 0)))
+              (f64.sub (local.get $top) (call $rangeForeignScroll (local.get $s) (local.get $record) (i32.const 1)))
+              (f64.sub (local.get $right) (local.get $left)) (f64.sub (local.get $bottom) (local.get $top)) (local.get $out))
+            (return))
+          (else
+            (f64.store (local.get $out) (local.get $left))
+            (f64.store offset=8 (local.get $out) (local.get $top))
+            (f64.store offset=16 (local.get $out) (f64.sub (local.get $right) (local.get $left)))
+            (f64.store offset=24 (local.get $out) (f64.sub (local.get $bottom) (local.get $top)))
+            (return)))))
+    (f64.store (local.get $out) (f64.sub (f64.load (local.get $out))
+      (call $geometryScrollShift (local.get $s) (local.get $record) (i32.const 0) (i32.const 1))))
+    (f64.store offset=8 (local.get $out) (f64.sub (f64.load offset=8 (local.get $out))
+      (call $geometryScrollShift (local.get $s) (local.get $record) (i32.const 1) (i32.const 1)))))
   ;; The end offset of the cluster of glyph $i of $s: the greatest end of
   ;; the glyphs of its node next to it with its start. A shaper can give a
   ;; cluster's offsets to one of its glyphs (a mark of zero width) and an
@@ -189,12 +267,39 @@
   ;; gives a rectangle of zero width at the caret's place, and those are
   ;; left out when the text gives a rectangle of nonzero width. Each
   ;; preserved line feed in the part also gives its own rectangle of zero
-  ;; width after its line's, as Blink's line break item does. Written at
+  ;; width after its line's, as Blink's line break item does. The glyphs of
+  ;; SVG text of character data alone have its first text node as theirs
+  ;; ($textCaptureOwner), with offsets in the data of its text nodes one
+  ;; after another: the part is then [$start, $end] past the nodes before
+  ;; $node. Written at
   ;; $out (only counted with $out 0); the count is the result.
   (func $geometryRangeTextWrite (param $s i32) (param $node i64) (param $start f64) (param $end f64) (param $out i32) (result i32)
     (local $i i32) (local $g i32) (local $count i32) (local $low f64) (local $high f64)
+    (local $svg i32) (local $affines i32) (local $first i32) (local $before f64) (local $limit f64)
     (local.set $count (i32.load offset=144 (local.get $s)))
     (local.set $low (f64.const inf)) (local.set $high (f64.const -inf))
+    (local.set $limit (f64.const inf))
+    (local.set $svg (call $rangeSvgText (local.get $s) (local.get $node)))
+    (if (local.get $svg)
+      (then
+        (local.set $first (call $selectionNode (i32.wrap_i64 (i64.load (local.get $svg)))))
+        (local.set $first (select (call $svgTextLeafFirst (local.get $first)) (i32.const 0)
+          (i32.eq (call $sceneSvgTag (local.get $first)) (i32.const 9))))
+        (if (local.get $first)
+          (then
+            (local.set $i (local.get $first))
+            (block $found (loop $before
+              (br_if $found (i32.or (i32.eqz (local.get $i)) (i32.eq (local.get $i) (i32.wrap_i64 (local.get $node)))))
+              (local.set $before (f64.add (local.get $before) (call $rangeDataLength (local.get $i))))
+              (local.set $i (call $svgTextDataNode (i32.load offset=32 (call $selectionNode (local.get $i)))))
+              (br $before)))
+            (if (i32.eqz (local.get $i)) (then (return (i32.const 0))))
+            (local.set $limit (f64.add (local.get $before) (call $rangeDataLength (local.get $i))))
+            (local.set $start (f64.add (local.get $start) (local.get $before)))
+            (local.set $end (f64.min (f64.add (local.get $end) (local.get $before)) (local.get $limit)))
+            (local.set $i (i32.const 0))
+            (local.set $node (call $handleForIndex (local.get $first)))))
+        (local.set $affines (call $textStoreAffines (call $textStoreOfSnapshot (local.get $s)) (local.get $node)))))
     (block $done (loop $glyphs
       (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
       (local.set $g (i32.add (call $geometryGlyphBase (local.get $s)) (i32.mul (local.get $i) (i32.const 80))))
@@ -206,15 +311,21 @@
           (local.set $high (f64.max (local.get $high) (call $rangeGlyphEnd (local.get $s) (local.get $i))))))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $glyphs)))
+    (local.set $low (f64.max (local.get $low) (local.get $before)))
+    (local.set $high (f64.min (local.get $high) (local.get $limit)))
     (if (f64.gt (local.get $low) (local.get $high)) (then (return (i32.const 0))))
     (local.set $start (call $rangeClusterEnd (local.get $s) (local.get $node)
       (f64.min (f64.max (local.get $start) (local.get $low)) (local.get $high))))
     (local.set $end (call $rangeClusterEnd (local.get $s) (local.get $node)
       (f64.min (f64.max (local.get $end) (local.get $low)) (local.get $high))))
     (local.set $count (call $rangeFragmentsWrite (local.get $s) (local.get $node) (local.get $start) (local.get $end)
-      (i32.const 0) (i32.const 0)))
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
     (call $rangeFragmentsWrite (local.get $s) (local.get $node) (local.get $start) (local.get $end)
-      (local.get $out) (i32.eqz (local.get $count))))
+      (local.get $out) (i32.eqz (local.get $count)) (local.get $svg) (local.get $affines)))
+  ;; The UTF-16 length of the data of text node index $index.
+  (func $rangeDataLength (param $index i32) (result f64)
+    (local.set $index (call $selectionNode (local.get $index)))
+    (f64.convert_i32_u (call $sceneUtf16Units (i32.load offset=76 (local.get $index)) (i32.load offset=80 (local.get $index)))))
   ;; $offset of text node $node, moved to the end of the glyph cluster of
   ;; snapshot $s that holds it inside.
   (func $rangeClusterEnd (param $s i32) (param $node i64) (param $offset f64) (result f64)
@@ -231,13 +342,15 @@
     (local.get $offset))
   ;; The fragment rectangles of $geometryRangeTextWrite for the clamped part
   ;; [$start, $end], the ones of zero width only with $keepEmpty, and the
-  ;; line feed rectangles, written at $out (only counted with $out 0). The
-  ;; count is the result.
+  ;; line feed rectangles, written at $out (only counted with $out 0),
+  ;; through the transforms of the text ($rangeRectMap, $svg and $affines).
+  ;; SVG text has no LayoutUnit grid in its user space. The count is the
+  ;; result.
   (func $rangeFragmentsWrite (param $s i32) (param $node i64) (param $start f64) (param $end f64)
-    (param $out i32) (param $keepEmpty i32) (result i32)
+    (param $out i32) (param $keepEmpty i32) (param $svg i32) (param $affines i32) (result i32)
     (local $i i32) (local $j i32) (local $next i32) (local $g i32) (local $count i32) (local $written i32)
     (local $itemStart f64) (local $itemEnd f64) (local $from f64) (local $to f64)
-    (local $left f64) (local $right f64) (local $rtl i32) (local $rect i32) (local $translationY f64) (local $tab i32)
+    (local $left f64) (local $right f64) (local $rtl i32) (local $rect i32) (local $tab i32)
     (local.set $count (i32.load offset=144 (local.get $s)))
     (block $done (loop $fragments
       (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
@@ -279,39 +392,35 @@
                 (if (i32.and (f64.lt (f64.load offset=8 (local.get $g)) (local.get $to))
                       (f64.gt (call $rangeGlyphEnd (local.get $s) (local.get $j)) (local.get $from)))
                   (then
-                    (local.set $left (f64.min (local.get $left) (call $rangeGlyphX (local.get $s) (local.get $g) (i32.const 0))))
-                    (local.set $right (f64.max (local.get $right) (call $rangeGlyphX (local.get $s) (local.get $g) (i32.const 1)))))))
+                    (local.set $left (f64.min (local.get $left) (call $rangeGlyphX (local.get $g) (i32.const 0))))
+                    (local.set $right (f64.max (local.get $right) (call $rangeGlyphX (local.get $g) (i32.const 1)))))))
               (else
                 ;; The caret's place: the start edge of the glyph that starts
                 ;; at the offset, else the end edge of the one that ends there.
                 (if (f64.eq (f64.load offset=8 (local.get $g)) (local.get $from))
                   (then
-                    (local.set $left (call $rangeGlyphX (local.get $s) (local.get $g) (local.get $rtl)))
+                    (local.set $left (call $rangeGlyphX (local.get $g) (local.get $rtl)))
                     (br $edgesDone)))
                 (if (f64.eq (f64.load offset=16 (local.get $g)) (local.get $from))
-                  (then (local.set $left (call $rangeGlyphX (local.get $s) (local.get $g) (i32.eqz (local.get $rtl))))))))
+                  (then (local.set $left (call $rangeGlyphX (local.get $g) (i32.eqz (local.get $rtl))))))))
             (local.set $j (i32.add (local.get $j) (i32.const 1)))
             (br $edges)))
-          (if (f64.lt (local.get $from) (local.get $to))
+          (if (i32.eqz (local.get $svg))
             (then
               (local.set $left (call $rangeSnap (local.get $left) (i32.const 0)))
-              (local.set $right (call $rangeSnap (local.get $right) (i32.const 1))))
-            (else
-              (local.set $left (call $rangeSnap (local.get $left) (i32.const 0)))
-              (local.set $right (local.get $left))))
+              (local.set $right (call $rangeSnap (local.get $right) (i32.const 1)))))
+          (if (f64.ge (local.get $from) (local.get $to))
+            (then (local.set $right (local.get $left))))
           (if (i32.and (f64.lt (local.get $left) (f64.const inf))
               (i32.or (i32.or (local.get $keepEmpty) (local.get $tab)) (f64.gt (local.get $right) (local.get $left))))
             (then
               (if (local.get $out)
                 (then
                   (local.set $g (i32.add (call $geometryGlyphBase (local.get $s)) (i32.mul (local.get $i) (i32.const 80))))
-                  (local.set $translationY (call $geometryTextTranslation (local.get $s) (f64.load offset=56 (local.get $g)) (f64.load offset=64 (local.get $g))
-                    (i32.load offset=72 (local.get $g)) (i32.const 1)))
                   (local.set $rect (i32.add (local.get $out) (i32.shl (local.get $written) (i32.const 5))))
-                  (f64.store (local.get $rect) (local.get $left))
-                  (f64.store offset=8 (local.get $rect) (f64.add (f64.load offset=32 (local.get $g)) (local.get $translationY)))
-                  (f64.store offset=16 (local.get $rect) (f64.sub (local.get $right) (local.get $left)))
-                  (f64.store offset=24 (local.get $rect) (f64.sub (f64.load offset=40 (local.get $g)) (f64.load offset=32 (local.get $g))))))
+                  (call $rangeRectMap (local.get $s) (local.get $g) (local.get $svg) (local.get $affines)
+                    (local.get $left) (f64.add (f64.load offset=32 (local.get $g)) (f64.load offset=64 (local.get $g)))
+                    (local.get $right) (f64.add (f64.load offset=40 (local.get $g)) (f64.load offset=64 (local.get $g))) (local.get $rect))))
               (local.set $written (i32.add (local.get $written) (i32.const 1)))))))
       ;; A line feed after a tab can be a fragment without visible glyphs.
       (local.set $j (local.get $i))
@@ -324,13 +433,12 @@
           (then
             (if (local.get $out)
               (then
-                (local.set $translationY (call $geometryTextTranslation (local.get $s) (f64.load offset=56 (local.get $g)) (f64.load offset=64 (local.get $g))
-                  (i32.load offset=72 (local.get $g)) (i32.const 1)))
+                (local.set $left (call $rangeGlyphX (local.get $g) (i32.const 0)))
+                (if (i32.eqz (local.get $svg)) (then (local.set $left (call $rangeSnap (local.get $left) (i32.const 1)))))
                 (local.set $rect (i32.add (local.get $out) (i32.shl (local.get $written) (i32.const 5))))
-                (f64.store (local.get $rect) (call $rangeSnap (call $rangeGlyphX (local.get $s) (local.get $g) (i32.const 0)) (i32.const 1)))
-                (f64.store offset=8 (local.get $rect) (f64.add (f64.load offset=32 (local.get $g)) (local.get $translationY)))
-                (f64.store offset=16 (local.get $rect) (f64.const 0))
-                (f64.store offset=24 (local.get $rect) (f64.sub (f64.load offset=40 (local.get $g)) (f64.load offset=32 (local.get $g))))))
+                (call $rangeRectMap (local.get $s) (local.get $g) (local.get $svg) (local.get $affines)
+                  (local.get $left) (f64.add (f64.load offset=32 (local.get $g)) (f64.load offset=64 (local.get $g)))
+                  (local.get $left) (f64.add (f64.load offset=40 (local.get $g)) (f64.load offset=64 (local.get $g))) (local.get $rect))))
             (local.set $written (i32.add (local.get $written) (i32.const 1)))))
         (local.set $j (i32.add (local.get $j) (i32.const 1)))
         (br $lineFeeds)))
@@ -542,15 +650,28 @@
         (then (return (i32.const 1))))
       (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $records)))
     (i32.const 0))
-  ;; The child box record of record $index of $s that a point at client y
-  ;; $y descends into (Blink's LayoutBlock::PositionForPoint over block
+  ;; Client point ($x, $y) in the scroll space of the content of record $r
+  ;; of $s, as $geometryLocalX and $geometryLocalY: its box's space
+  ;; ($geometryLocalPoint) and its own scroll. 0 when a singular transform
+  ;; gives the content no area.
+  (func $caretContentPoint (param $s i32) (param $r i32) (param $x f64) (param $y f64) (result i32)
+    (if (i32.eqz (call $geometryLocalPoint (local.get $s) (local.get $r) (local.get $x) (local.get $y)))
+      (then (return (i32.const 0))))
+    (global.set $geometryLocalX (f64.add (global.get $geometryLocalX) (f64.load offset=608 (local.get $r))))
+    (global.set $geometryLocalY (f64.add (global.get $geometryLocalY) (f64.load offset=616 (local.get $r))))
+    (i32.const 1))
+  ;; The child box record of record $index of $s that a point at client
+  ;; ($x, $y) descends into (Blink's LayoutBlock::PositionForPoint over block
   ;; children): of the candidates ($caretCandidate) among the in-flow block
   ;; boxes, the last when the point is not above its top, else the first
   ;; whose bottom is below the point. -1 without one; -2 when record
   ;; $index has no in-flow block box child, its content being inline.
-  (func $caretBlockChild (param $s i32) (param $index i32) (param $y f64) (result i32)
-    (local $i i32) (local $r i32) (local $blocks i32) (local $last i32) (local $top f64)
+  (func $caretBlockChild (param $s i32) (param $index i32) (param $x f64) (param $y f64) (result i32)
+    (local $i i32) (local $r i32) (local $blocks i32) (local $last i32)
     (local.set $last (i32.const -1))
+    (if (i32.eqz (call $caretContentPoint (local.get $s) (call $geometryRecord (local.get $s) (local.get $index)) (local.get $x) (local.get $y)))
+      (then (return (i32.const -1))))
+    (local.set $y (global.get $geometryLocalY))
     (local.set $i (i32.add (local.get $index) (i32.const 1)))
     (block $done (loop $records
       (br_if $done (i32.ge_u (local.get $i) (i32.load offset=56 (local.get $s))))
@@ -565,7 +686,7 @@
     (if (i32.eqz (local.get $blocks)) (then (return (i32.const -2))))
     (if (i32.lt_s (local.get $last) (i32.const 0)) (then (return (i32.const -1))))
     (local.set $r (call $geometryRecord (local.get $s) (local.get $last)))
-    (if (f64.ge (local.get $y) (f64.sub (f64.load offset=40 (local.get $r)) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 0))))
+    (if (f64.ge (local.get $y) (f64.load offset=40 (local.get $r)))
       (then (return (local.get $last))))
     (local.set $i (i32.add (local.get $index) (i32.const 1)))
     (block $found (loop $candidates
@@ -575,19 +696,21 @@
             (call $caretCandidate (local.get $s) (local.get $r)))
           (call $caretInFlowBlock (local.get $s) (local.get $r) (local.get $index)))
         (then
-          (local.set $top (f64.sub (f64.load offset=40 (local.get $r)) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 0))))
-          (if (f64.lt (local.get $y) (f64.add (local.get $top) (f64.load offset=56 (local.get $r))))
+          (if (f64.lt (local.get $y) (f64.add (f64.load offset=40 (local.get $r)) (f64.load offset=56 (local.get $r))))
             (then (return (local.get $i))))))
       (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $candidates)))
     (i32.const -1))
   ;; Whether a caret stop of record $record of $s can answer for record
   ;; $index: the record lies inside it, is not in skipped contents (flag
   ;; 2048), and its nearest element ancestor is visible ($elementRenderedState).
+  ;; The stops of a text control's value have the control as their record, and
+  ;; answer for it alone.
   (func $caretStopEligible (param $s i32) (param $record i32) (param $index i32) (result i32)
     (local $p i32) (local $r i32) (local $visibility i32)
     (if (i32.lt_s (local.get $record) (i32.const 0)) (then (return (i32.const 0))))
-    (if (i32.and (i32.load offset=16 (call $geometryRecord (local.get $s) (local.get $record))) (i32.const 2048))
-      (then (return (i32.const 0))))
+    (local.set $r (call $geometryRecord (local.get $s) (local.get $record)))
+    (if (i32.and (i32.load offset=16 (local.get $r)) (i32.const 2048)) (then (return (i32.const 0))))
+    (if (call $caretElementRecord (local.get $r)) (then (return (i32.eq (local.get $record) (local.get $index)))))
     (local.set $p (i32.load offset=8 (call $geometryRecord (local.get $s) (local.get $record))))
     (block $done (loop $up
       (br_if $done (i32.lt_s (local.get $p) (i32.const 0)))
@@ -608,14 +731,22 @@
     (if (i64.eqz (i64.load (local.get $r))) (then (return (i32.const 0))))
     (local.set $node (call $requireNode (i64.load (local.get $r))))
     (i32.and (i32.ne (local.get $node) (i32.const 0)) (i32.eq (i32.load (local.get $node)) (i32.const 1))))
+  ;; Caret stop $r's coordinate $field (1 x, 2 top, 3 bottom) in the scroll
+  ;; space of its record's content.
+  (func $caretStopCoordinate (param $r i32) (param $field i32) (result f64)
+    (f64.add (f64.load (i32.add (i32.add (local.get $r) (i32.const 8)) (i32.shl (local.get $field) (i32.const 3))))
+      (f64.load (i32.add (local.get $r) (select (i32.const 48) (i32.const 56) (i32.eq (local.get $field) (i32.const 1)))))))
   ;; The caret stop of $s nearest client point ($x, $y) among those that
   ;; can answer for record $index ($caretStopEligible): on a line box that
   ;; holds the point (from its top, up to its bottom), else at the least
   ;; vertical distance to its line box; then the least horizontal
   ;; distance, the first in wire order on a tie. A point below the last
   ;; line takes the end of that line, its stop of the greatest x, as Blink
-  ;; places it. 0 without one.
-  (func $caretNearestStop (param $s i32) (param $index i32) (param $x f64) (param $y f64) (result i32)
+  ;; places it. Each record's stops measure in the space of its content
+  ;; ($caretContentPoint). With $oneLine the point is above the lines
+  ;; whatever its y. 0 without a stop.
+  (func $caretNearestStop (param $s i32) (param $index i32) (param $clientX f64) (param $clientY f64) (param $oneLine i32) (result i32)
+    (local $x f64) (local $y f64) (local $bestY f64) (local $textRecord i32)
     (local $r i32) (local $i i32) (local $best i32) (local $dx f64) (local $dy f64) (local $bx f64) (local $by f64)
     (local $record i32) (local $decided i32) (local $eligible i32)
     (local.set $bx (f64.const inf)) (local.set $by (f64.const inf))
@@ -627,27 +758,38 @@
       (if (i32.ne (local.get $record) (local.get $decided))
         (then
           (local.set $eligible (call $caretStopEligible (local.get $s) (local.get $record) (local.get $index)))
+          (if (local.get $eligible)
+            (then
+              (local.set $eligible (call $caretContentPoint (local.get $s) (call $geometryRecord (local.get $s) (local.get $record))
+                (local.get $clientX) (local.get $clientY)))
+              (local.set $textRecord (call $geometryRecord (local.get $s) (local.get $record)))
+              (local.set $x (f64.add (global.get $geometryLocalX) (call $rangeForeignScroll (local.get $s) (local.get $textRecord) (i32.const 0))))
+              (local.set $y (select (f64.const -1e9)
+                (f64.add (global.get $geometryLocalY) (call $rangeForeignScroll (local.get $s) (local.get $textRecord) (i32.const 1)))
+                (local.get $oneLine)))))
           (local.set $decided (local.get $record))))
       (if (local.get $eligible)
         (then
           ;; -1 on a line box that holds the point.
           (local.set $dy (select (f64.const -1)
             (f64.max
-              (f64.sub (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 2)) (local.get $y))
-              (f64.sub (local.get $y) (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 3))))
+              (f64.sub (call $caretStopCoordinate (local.get $r) (i32.const 2)) (local.get $y))
+              (f64.sub (local.get $y) (call $caretStopCoordinate (local.get $r) (i32.const 3))))
             (i32.and
-              (f64.ge (local.get $y) (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 2)))
-              (f64.lt (local.get $y) (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 3))))))
-          (local.set $dx (f64.abs (f64.sub (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 1)) (local.get $x))))
+              (f64.ge (local.get $y) (call $caretStopCoordinate (local.get $r) (i32.const 2)))
+              (f64.lt (local.get $y) (call $caretStopCoordinate (local.get $r) (i32.const 3))))))
+          (local.set $dx (f64.abs (f64.sub (call $caretStopCoordinate (local.get $r) (i32.const 1)) (local.get $x))))
           (if (i32.or (f64.lt (local.get $dy) (local.get $by))
               (i32.and (f64.eq (local.get $dy) (local.get $by)) (f64.lt (local.get $dx) (local.get $bx))))
-            (then (local.set $best (local.get $r)) (local.set $bx (local.get $dx)) (local.set $by (local.get $dy))))))
+            (then
+              (local.set $best (local.get $r)) (local.set $bx (local.get $dx)) (local.set $by (local.get $dy))
+              (local.set $bestY (local.get $y))))))
       (local.set $r (i32.add (local.get $r) (i32.const 64))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $stops)))
     (if (i32.eqz (local.get $best)) (then (return (i32.const 0))))
-    (if (f64.lt (local.get $y) (call $geometryCaretCoordinate (local.get $s) (local.get $best) (i32.const 3)))
+    (if (f64.lt (local.get $bestY) (call $caretStopCoordinate (local.get $best) (i32.const 3)))
       (then (return (local.get $best))))
-    (local.set $by (call $geometryCaretCoordinate (local.get $s) (local.get $best) (i32.const 2)))
-    (local.set $bx (call $geometryCaretCoordinate (local.get $s) (local.get $best) (i32.const 1)))
+    (local.set $by (call $caretStopCoordinate (local.get $best) (i32.const 2)))
+    (local.set $bx (call $caretStopCoordinate (local.get $best) (i32.const 1)))
     (local.set $decided (i32.const -2))
     (local.set $i (i32.const 0))
     (local.set $r (call $geometryCaretBase (local.get $s)))
@@ -659,13 +801,84 @@
           (local.set $eligible (call $caretStopEligible (local.get $s) (local.get $record) (local.get $index)))
           (local.set $decided (local.get $record))))
       (if (i32.and (local.get $eligible)
-          (i32.and (f64.eq (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 2)) (local.get $by))
-            (f64.gt (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 1)) (local.get $bx))))
+          (i32.and (f64.eq (call $caretStopCoordinate (local.get $r) (i32.const 2)) (local.get $by))
+            (f64.gt (call $caretStopCoordinate (local.get $r) (i32.const 1)) (local.get $bx))))
         (then
           (local.set $best (local.get $r))
-          (local.set $bx (call $geometryCaretCoordinate (local.get $s) (local.get $r) (i32.const 1)))))
+          (local.set $bx (call $caretStopCoordinate (local.get $r) (i32.const 1)))))
       (local.set $r (i32.add (local.get $r) (i32.const 64))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $ends)))
     (local.get $best))
+
+  ;; The place of a caret in the text of SVG text content element $element
+  ;; nearest client point ($x, $y), in $caretSvgNode (a node index) and
+  ;; $caretSvgOffset: of the glyph whose box, in its line's space, is
+  ;; nearest the point, the edge on the point's side of its middle. 0
+  ;; without a glyph.
+  (global $caretSvgNode (mut i32) (i32.const 0))
+  (global $caretSvgOffset (mut f64) (f64.const 0))
+  (func $caretSvgText (param $s i32) (param $element i64) (param $x f64) (param $y f64) (result i32)
+    (local $i i32) (local $end i32) (local $g i32) (local $node i64) (local $last i64) (local $svg i32) (local $affines i32)
+    (local $matrix i32) (local $rtl i32) (local $dx f64) (local $dy f64) (local $distance f64) (local $offset f64)
+    (local $clientX f64) (local $clientY f64) (local $found i32) (local $length f64)
+    (local.set $distance (f64.const inf))
+    (local.set $matrix (call $allocateTransient (i32.const 48)))
+    (block $done (loop $fragments
+      (br_if $done (i32.ge_u (local.get $i) (i32.load offset=144 (local.get $s))))
+      (local.set $g (i32.add (call $geometryGlyphBase (local.get $s)) (i32.mul (local.get $i) (i32.const 80))))
+      (local.set $node (i64.load (local.get $g)))
+      (local.set $end (call $rangeFragmentEnd (local.get $s) (local.get $node) (local.get $i)))
+      (if (i64.ne (local.get $node) (local.get $last))
+        (then
+          (local.set $last (local.get $node))
+          (local.set $svg (select (call $rangeSvgText (local.get $s) (local.get $node)) (i32.const 0)
+            (call $sceneFlatContains (i32.wrap_i64 (local.get $element)) (i32.wrap_i64 (local.get $node)))))
+          (if (local.get $svg)
+            (then
+              (local.set $affines (call $textStoreAffines (call $textStoreOfSnapshot (local.get $s)) (local.get $node)))
+              (call $geometryAffinePoint (local.get $s) (local.get $svg) (local.get $x) (local.get $y))
+              (local.set $clientY) (local.set $clientX)))))
+      (if (local.get $svg)
+        (then
+          (call $rangeSvgMatrix (local.get $g) (local.get $svg) (local.get $affines) (local.get $matrix))
+          (local.set $rtl (f64.gt (f64.load offset=8 (local.get $g))
+            (f64.load offset=8 (i32.add (call $geometryGlyphBase (local.get $s)) (i32.mul (i32.sub (local.get $end) (i32.const 1)) (i32.const 80))))))
+          (if (call $geometrySvgUnmap (local.get $matrix) (local.get $clientX) (local.get $clientY))
+            (then
+              (block $measured (loop $glyphs
+                (br_if $measured (i32.ge_u (local.get $i) (local.get $end)))
+                (local.set $g (i32.add (call $geometryGlyphBase (local.get $s)) (i32.mul (local.get $i) (i32.const 80))))
+                (local.set $dx (f64.max (f64.const 0) (f64.max
+                  (f64.sub (f64.load offset=24 (local.get $g)) (global.get $geometrySvgX))
+                  (f64.sub (global.get $geometrySvgX) (f64.add (f64.load offset=24 (local.get $g)) (f64.load offset=48 (local.get $g)))))))
+                (local.set $dy (f64.max (f64.const 0) (f64.max
+                  (f64.sub (f64.load offset=32 (local.get $g)) (global.get $geometrySvgY))
+                  (f64.sub (global.get $geometrySvgY) (f64.load offset=40 (local.get $g))))))
+                (local.set $dx (f64.add (f64.mul (local.get $dx) (local.get $dx)) (f64.mul (local.get $dy) (local.get $dy))))
+                (if (f64.lt (local.get $dx) (local.get $distance))
+                  (then
+                    (local.set $distance (local.get $dx))
+                    (local.set $found (i32.wrap_i64 (local.get $node)))
+                    (local.set $offset (f64.load (i32.add (local.get $g) (select (i32.const 8) (i32.const 16)
+                      (i32.ne (local.get $rtl) (f64.lt (global.get $geometrySvgX)
+                        (f64.add (f64.load offset=24 (local.get $g)) (f64.mul (f64.const 0.5) (f64.load offset=48 (local.get $g))))))))))))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $glyphs)))))))
+      (local.set $i (local.get $end))
+      (br $fragments)))
+    (if (i32.eqz (local.get $found)) (then (return (i32.const 0))))
+    ;; The node of character data alone that holds the offset
+    ;; ($textCaptureOwner).
+    (block $placed (loop $nodes
+      (local.set $length (call $rangeDataLength (local.get $found)))
+      (br_if $placed (f64.le (local.get $offset) (local.get $length)))
+      (local.set $i (call $svgTextDataNode (i32.load offset=32 (call $selectionNode (local.get $found)))))
+      (br_if $placed (i32.eqz (local.get $i)))
+      (local.set $offset (f64.sub (local.get $offset) (local.get $length)))
+      (local.set $found (local.get $i))
+      (br $nodes)))
+    (global.set $caretSvgNode (local.get $found))
+    (global.set $caretSvgOffset (local.get $offset))
+    (i32.const 1))
 
   (func (export "geometry_caret_position") (param $h i64) (param $x f64) (param $y f64) (result i32)
     (call $beginOperation) (call $geometry_caret_position (local.get $h) (local.get $x) (local.get $y)))
@@ -697,25 +910,43 @@
       (br $roots)))
     (local.set $index (call $geometryFind (local.get $s) (local.get $node)))
     (if (i32.lt_s (local.get $index) (i32.const 0)) (then (call $geometryError) (return (i32.const 0))))
+    ;; SVG text places a caret in its user space ($caretSvgText).
+    (if (call $geometrySvgTextElement (call $geometryRecord (local.get $s) (local.get $index)))
+      (then
+        (if (call $caretSvgText (local.get $s) (local.get $node) (local.get $x) (local.get $y))
+          (then
+            (local.set $out (call $allocateTransient (i32.const 16)))
+            (i64.store (local.get $out) (call $handleForIndex (global.get $caretSvgNode)))
+            (f64.store offset=8 (local.get $out) (global.get $caretSvgOffset))
+            (call $setStringOutput (local.get $out) (i32.const 16))
+            (return (i32.const 1))))))
     (block $placed (loop $descend
       (br_if $placed (call $caretSkipsContents (local.get $s) (local.get $index)))
       ;; A text control's caret stops are its own: its field
       ;; (::field-content) is no block to descend into.
       (if (call $inputTextControl (i32.wrap_i64 (i64.load (call $geometryRecord (local.get $s) (local.get $index)))))
         (then
-          (local.set $stop (call $caretNearestStop (local.get $s) (local.get $index) (local.get $x) (local.get $y)))
+          ;; A text field has one line, which a point above or below it
+          ;; takes too, as a press does.
+          (local.set $stop (call $caretNearestStop (local.get $s) (local.get $index) (local.get $x) (local.get $y)
+            (i32.eqz (call $inputControlTag (i32.wrap_i64 (i64.load (call $geometryRecord (local.get $s) (local.get $index)))) (i32.const 0x036e5500) (i32.const 8)))))
           (br $placed)))
-      (local.set $child (call $caretBlockChild (local.get $s) (local.get $index) (local.get $y)))
+      (local.set $child (call $caretBlockChild (local.get $s) (local.get $index) (local.get $x) (local.get $y)))
       (br_if $placed (i32.eq (local.get $child) (i32.const -1)))
       (if (i32.ge_s (local.get $child) (i32.const 0))
         (then (local.set $index (local.get $child)) (br $descend)))
-      (local.set $stop (call $caretNearestStop (local.get $s) (local.get $index) (local.get $x) (local.get $y)))))
+      (local.set $stop (call $caretNearestStop (local.get $s) (local.get $index) (local.get $x) (local.get $y) (i32.const 0)))))
     (local.set $out (call $allocateTransient (i32.const 16)))
     (if (i32.eqz (local.get $out)) (then (return (i32.const 0))))
     (if (local.get $stop)
       (then
         (i64.store (local.get $out) (i64.load (local.get $stop)))
-        (f64.store offset=8 (local.get $out) (f64.load offset=8 (local.get $stop))))
+        (f64.store offset=8 (local.get $out) (f64.load offset=8 (local.get $stop)))
+        ;; A placeholder is not in the value.
+        (local.set $index (i32.wrap_i64 (i64.load (local.get $stop))))
+        (if (call $inputTextControl (local.get $index))
+          (then (f64.store offset=8 (local.get $out) (f64.min (f64.load offset=8 (local.get $out))
+            (f64.convert_i32_u (call $inputControlValueLength (local.get $index))))))))
       (else
         (i64.store (local.get $out) (i64.load (call $geometryRecord (local.get $s) (local.get $index))))
         (f64.store offset=8 (local.get $out) (f64.const 0))))

@@ -1,5 +1,6 @@
-// SVGGraphicsElement getBBox, getCTM and getScreenCTM, and the SVGMatrix
-// and SVGRect objects they return. The core computes every value
+// SVGGraphicsElement getBBox, getCTM and getScreenCTM, SVGGeometryElement
+// getTotalLength, getPointAtLength, isPointInFill and isPointInStroke, and
+// the SVGMatrix, SVGRect and SVGPoint objects they return. The core computes every value
 // (core/dom/svg-graphics.watpart); these bindings convert WebIDL
 // arguments and carry the values.
 import { sharedDomCore } from "../dom-wasm/core.js";
@@ -19,6 +20,11 @@ const SVG_MATRIX_FLIP_X = layoutConstant("SVG_MATRIX_FLIP_X");
 const SVG_MATRIX_FLIP_Y = layoutConstant("SVG_MATRIX_FLIP_Y");
 const SVG_MATRIX_SKEW_X = layoutConstant("SVG_MATRIX_SKEW_X");
 const SVG_MATRIX_SKEW_Y = layoutConstant("SVG_MATRIX_SKEW_Y");
+
+const SVG_GEOMETRY_TOTAL_LENGTH = layoutConstant("SVG_GEOMETRY_TOTAL_LENGTH");
+const SVG_GEOMETRY_POINT_AT_LENGTH = layoutConstant("SVG_GEOMETRY_POINT_AT_LENGTH");
+const SVG_GEOMETRY_POINT_IN_FILL = layoutConstant("SVG_GEOMETRY_POINT_IN_FILL");
+const SVG_GEOMETRY_POINT_IN_STROKE = layoutConstant("SVG_GEOMETRY_POINT_IN_STROKE");
 
 function outputValues(core, operation, count) {
   const view = core.output(operation);
@@ -169,6 +175,48 @@ for (const [interfaceObject, name] of [[SDSVGMatrix, "SVGMatrix"], [SDSVGRect, "
   Object.defineProperty(interfaceObject.prototype, Symbol.toStringTag, { value: name, configurable: true });
 }
 
+const pointValues = new WeakMap();
+
+class SDSVGPoint {
+  constructor() {
+    throw new TypeError("Illegal constructor");
+  }
+}
+
+function createSVGPoint(values) {
+  const point = Object.create(SDSVGPoint.prototype);
+  pointValues.set(point, values);
+  return point;
+}
+
+function coordinatesOf(point) {
+  const values = pointValues.get(point);
+  if (values === undefined) throw illegalInvocation();
+  return values;
+}
+
+for (const [index, name] of ["x", "y"].entries()) {
+  Object.defineProperty(SDSVGPoint.prototype, name, {
+    get() { return coordinatesOf(this)[index]; },
+    set(value) { coordinatesOf(this)[index] = Math.fround(+value); },
+    enumerable: true,
+    configurable: true,
+  });
+}
+Object.defineProperty(SDSVGPoint.prototype, "matrixTransform", {
+  value: function matrixTransform(matrix) {
+    const [x, y] = coordinatesOf(this);
+    if (!matrixValues.has(matrix)) {
+      throw new TypeError("Failed to execute 'matrixTransform' on 'SVGPoint': parameter 1 is not of type 'SVGMatrix'.");
+    }
+    // The matrix after a translation to the point maps the origin to it.
+    const { e, f } = matrixOperation(matrix, SVG_MATRIX_TRANSLATE, x, y);
+    return createSVGPoint([Math.fround(e), Math.fround(f)]);
+  },
+  writable: true, enumerable: true, configurable: true,
+});
+Object.defineProperty(SDSVGPoint.prototype, Symbol.toStringTag, { value: "SVGPoint", configurable: true });
+
 export const SVGMatrix = SDSVGMatrix;
 export const SVGRect = SDSVGRect;
 
@@ -191,5 +239,43 @@ export const svgGraphicsRuntime = {
   },
   getScreenCTM(node, options) {
     return graphicsMatrix(node, options, true);
+  },
+};
+
+function geometryQuery(node, options, query, x = 0, y = 0) {
+  return withLiveGeometry(node, options, ({ core, handle }) => {
+    const answer = core.status("svg_geometry_query", handle, node._coreHandle, query, x, y);
+    return query === SVG_GEOMETRY_TOTAL_LENGTH ? Math.fround(outputValues(core, "svg_geometry_query", 1)[0])
+      : query === SVG_GEOMETRY_POINT_AT_LENGTH ? createSVGPoint(outputValues(core, "svg_geometry_query", 2).map(Math.fround))
+      : answer !== 0;
+  });
+}
+
+// WebIDL DOMPointInit, of which a plane has x and y.
+function pointInit(value, name) {
+  if (value === undefined || value === null) return [0, 0];
+  if (typeof value !== "object" && typeof value !== "function") {
+    throw new TypeError(`Failed to execute '${name}' on 'SVGGeometryElement': The provided value is not of type 'DOMPointInit'.`);
+  }
+  const { x = 0, y = 0 } = value;
+  return [+x, +y];
+}
+
+export const svgGeometryRuntime = {
+  getTotalLength(node, options) {
+    return geometryQuery(node, options, SVG_GEOMETRY_TOTAL_LENGTH);
+  },
+  getPointAtLength(node, distance, options) {
+    const value = +distance;
+    if (!Number.isFinite(value)) {
+      throw new TypeError("Failed to execute 'getPointAtLength' on 'SVGGeometryElement': The provided float value is non-finite.");
+    }
+    return geometryQuery(node, options, SVG_GEOMETRY_POINT_AT_LENGTH, value);
+  },
+  isPointInFill(node, point, options) {
+    return geometryQuery(node, options, SVG_GEOMETRY_POINT_IN_FILL, ...pointInit(point, "isPointInFill"));
+  },
+  isPointInStroke(node, point, options) {
+    return geometryQuery(node, options, SVG_GEOMETRY_POINT_IN_STROKE, ...pointInit(point, "isPointInStroke"));
   },
 };

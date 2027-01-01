@@ -92,7 +92,7 @@
     (memory.fill (local.get $target) (i32.const 0) (i32.const 64))
     (local.set $kind (i32.load8_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_KIND))))
     ;; An svg root, and text content that holds elements, hit and outline
-    ;; as a group.
+    ;; as a group; its own text then hits ($geometrySvgCaptureText).
     (if (i32.or (i32.eq (i32.load8_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_DISPLAY))) (global.get $ENGINE_DISPLAY_SVG_ROOT))
           (i32.eq (local.get $kind) (global.get $ENGINE_SVG_KIND_TEXT)))
       (then (local.set $kind (global.get $ENGINE_SVG_KIND_GROUP))))
@@ -134,6 +134,50 @@
       (local.set $index (call $svgPathHeldWord (local.get $path)))))
     (call $geometrySvgOutlineKeep (local.get $slot) (local.get $kind) (local.get $fillRule) (local.get $index))
     (i32.store (local.get $target) (local.get $index)))
+  ;; Makes entry $target of record $record hit in the text that text content
+  ;; with elements (SVG_KIND_TEXT) holds itself: the box of each of its
+  ;; segments, through the segment's place on a textPath's path. The outline
+  ;; starts with the diagonal of $bounds, which encloses no area, so its
+  ;; bounds stay those of the whole content (getBBox). $scratch holds the
+  ;; rows' boxes and own affines; those of the children are not composed
+  ;; yet. Another record, and one without a segment, keeps its entry.
+  (func $geometrySvgCaptureText (param $record i32) (param $target i32) (param $bounds i32) (param $scratch i32)
+    (local $child i32) (local $end i32) (local $entry i32) (local $corner i32) (local $x f64) (local $y f64) (local $written i32)
+    (if (i32.or (i32.ne (i32.load8_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_DISPLAY))) (global.get $ENGINE_DISPLAY_SVG_SHAPE))
+          (i32.ne (i32.load8_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_KIND))) (global.get $ENGINE_SVG_KIND_TEXT)))
+      (then (return)))
+    (local.set $end (i32.load16_u (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_CHILD_COUNT))))
+    (if (i32.eqz (local.get $end)) (then (return)))
+    (local.set $child (call $renderer_engine_nodeFirstChildIdx (local.get $record)))
+    (local.set $end (i32.add (local.get $child) (local.get $end)))
+    (global.set $svgPathTextLength (i32.const 0))
+    (call $svgPathTextPoint (i32.const 77) (f64.load (local.get $bounds)) (f64.load offset=8 (local.get $bounds)))
+    (call $svgPathTextPoint (i32.const 76) (f64.load offset=16 (local.get $bounds)) (f64.load offset=24 (local.get $bounds)))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $child) (local.get $end)))
+      (local.set $entry (i32.add (local.get $scratch) (i32.mul (local.get $child) (global.get $GEOMETRY_SVG_SCRATCH))))
+      (if (i32.and (i32.load offset=84 (local.get $entry)) (call $geometrySvgText (call $renderer_engine_nodePtrOf (local.get $child))))
+        (then
+          (local.set $written (i32.const 1))
+          (local.set $corner (i32.const 0))
+          (loop $corners
+            (local.set $x (f64.load (i32.add (local.get $entry)
+              (select (i32.const 16) (i32.const 0) (i32.or (i32.eq (local.get $corner) (i32.const 1)) (i32.eq (local.get $corner) (i32.const 2)))))))
+            (local.set $y (f64.load (i32.add (local.get $entry) (select (i32.const 24) (i32.const 8) (i32.ge_u (local.get $corner) (i32.const 2))))))
+            (call $svgPathTextPoint (select (i32.const 76) (i32.const 77) (local.get $corner))
+              (f64.add (f64.add (f64.mul (f64.load offset=32 (local.get $entry)) (local.get $x)) (f64.mul (f64.load offset=48 (local.get $entry)) (local.get $y)))
+                (f64.load offset=64 (local.get $entry)))
+              (f64.add (f64.add (f64.mul (f64.load offset=40 (local.get $entry)) (local.get $x)) (f64.mul (f64.load offset=56 (local.get $entry)) (local.get $y)))
+                (f64.load offset=72 (local.get $entry))))
+            (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
+            (br_if $corners (i32.lt_u (local.get $corner) (i32.const 4))))
+          (call $svgPathTextCommand (i32.const 90))))
+      (local.set $child (i32.add (local.get $child) (i32.const 1)))
+      (br $children)))
+    (if (i32.eqz (local.get $written)) (then (return)))
+    (i32.store offset=8 (local.get $target) (i32.const 1))
+    (i32.store (local.get $target) (call $svgPathHeldWord (call $svgPathEntryFor (global.get $svgPathText) (global.get $svgPathTextLength)
+      (call $geometrySvgRequest) (i32.const 0)))))
   ;; A measurement-only entry for an outermost svg or an svg text element:
   ;; its object bounding box at $bounds as a rectangle path in its user
   ;; space, and the affine from that space. getBBox reads it; hit testing
@@ -224,9 +268,36 @@
       (local.set $cursor (i32.add (local.get $cursor) (i32.add (local.get $length) (i32.const 1))))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $names)))
     (i32.const 0))
+  ;; The path entry of the stroke of path entry $path with the computed
+  ;; stroke of $node, whose style record is $engineStoreRecord, whether or
+  ;; not a paint shows it. -1 with the error, if any, without one.
+  (func $geometrySvgStrokeEntry (param $node i32) (param $path i32) (result i32)
+    (local $request i32) (local $entry i32) (local $pathLength f64)
+    (local.set $request (call $geometrySvgRequest))
+    (local.set $entry (call $svgPathEntry (local.get $path)))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_fillRule)) (i32.load offset=8 (local.get $entry)))
+    (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_width))
+      (call $enginePixels (call $engineScalar (i32.const 0x03607e60) (i32.const 11)) (f64.const 1)))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_cap))
+      (call $engineSvgStrokeKeyword (i32.const 0x03601800) (i32.const 13) (i32.const 0x03601820)))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_join))
+      (call $engineSvgStrokeKeyword (i32.const 0x03601840) (i32.const 14) (i32.const 0x03601860)))
+    (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_miterLimit))
+      (call $enginePixels (call $engineScalar (i32.const 0x036018a0) (i32.const 16)) (f64.const 4)))
+    (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_dashPhase))
+      (call $enginePixels (call $engineScalar (i32.const 0x036018c0) (i32.const 16)) (f64.const 0)))
+    (local.set $pathLength (call $svgPathLengthAttribute (local.get $node)))
+    (if (if (result i32) (call $engineSvgStrokeDashes (local.get $request))
+          (then (if (result i32) (f64.ge (local.get $pathLength) (f64.const 0))
+            (then (call $svgDashesScaleToPath (local.get $request) (local.get $path) (f64.div (f64.const 1) (local.get $pathLength))))
+            (else (i32.const 1))))
+          (else (i32.const 0))) (then
+      (local.set $path (call $svgPathEntryFor (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $request) (i32.const 1)))
+      (if (i32.eqz (global.get $errorKind)) (then (return (local.get $path))))))
+    (i32.const -1))
   (func $geometrySvgStyle (param $record i32) (param $node i32) (result i32)
-    (local $flags i32) (local $mode i32) (local $fill i32) (local $stroke i32) (local $request i32) (local $entry i32)
-    (local $savedStore i32) (local $path i32) (local $nonScaling i32) (local $pathLength f64)
+    (local $flags i32) (local $mode i32) (local $fill i32) (local $stroke i32)
+    (local $savedStore i32) (local $path i32) (local $nonScaling i32)
     (local.set $flags (i32.and (i32.load offset=712 (local.get $record)) (i32.const 7)))
     (if (i32.eqz (local.get $flags)) (then (return (i32.const 1))))
     (if (i32.eqz (local.get $node)) (then (call $geometryError) (return (i32.const 0))))
@@ -249,6 +320,10 @@
     ;; none: it has no fill or stroke (Blink's SVG image hit rules).
     (if (i32.eq (call $sceneSvgTag (local.get $node)) (i32.const 21))
       (then (local.set $fill (i32.ne (local.get $mode) (i32.const 1))) (local.set $stroke (i32.const 0))))
+    ;; Text takes the pointer in its character boxes, whichever of its fill
+    ;; and stroke the value asks for (SVG 2 §15.4).
+    (if (call $sceneSvgTextContentElement (local.get $node))
+      (then (local.set $fill (i32.or (local.get $fill) (local.get $stroke))) (local.set $stroke (i32.const 0))))
     (if (i32.eq (local.get $mode) (i32.const 10)) (then (local.set $flags (i32.or (local.get $flags) (i32.const 64)))))
     (if (i32.le_u (local.get $mode) (i32.const 5)) (then (local.set $flags (i32.or (local.get $flags) (i32.const 32)))))
     (if (i32.and (local.get $flags) (i32.const 2)) (then (local.set $fill (i32.const 0))))
@@ -266,38 +341,173 @@
       (drop (call $svgHitContours (local.get $path)))
       (if (global.get $errorKind) (then (global.set $engineStoreRecord (local.get $savedStore)) (return (i32.const 0))))
       (if (local.get $stroke) (then
-        (local.set $request (call $geometrySvgRequest))
-        (local.set $entry (call $svgPathEntry (local.get $path)))
-        (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_fillRule)) (i32.load offset=8 (local.get $entry)))
-        (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_width))
-          (call $enginePixels (call $engineScalar (i32.const 0x03607e60) (i32.const 11)) (f64.const 1)))
-        (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_cap))
-          (call $engineSvgStrokeKeyword (i32.const 0x03601800) (i32.const 13) (i32.const 0x03601820)))
-        (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_join))
-          (call $engineSvgStrokeKeyword (i32.const 0x03601840) (i32.const 14) (i32.const 0x03601860)))
-        (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_miterLimit))
-          (call $enginePixels (call $engineScalar (i32.const 0x036018a0) (i32.const 16)) (f64.const 4)))
-        (f64.store (i32.add (local.get $request) (global.get $EngineSvgRequest_dashPhase))
-          (call $enginePixels (call $engineScalar (i32.const 0x036018c0) (i32.const 16)) (f64.const 0)))
-        (local.set $pathLength (call $svgPathLengthAttribute (local.get $node)))
-        (if (if (result i32) (call $engineSvgStrokeDashes (local.get $request))
-              (then (if (result i32) (f64.ge (local.get $pathLength) (f64.const 0))
-                (then (call $svgDashesScaleToPath (local.get $request) (local.get $path) (f64.div (f64.const 1) (local.get $pathLength))))
-                (else (i32.const 1))))
-              (else (i32.const 0))) (then
-          (local.set $stroke (call $svgPathEntryFor (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)) (local.get $request) (i32.const 1)))
-          (if (i32.eqz (global.get $errorKind)) (then
-            (if (if (result i32) (local.get $nonScaling) (then (i32.const 1)) (else (call $svgHitStrokePrepare (local.get $stroke)))) (then
-              (i32.store offset=708 (local.get $record) (call $svgPathHeldWord (local.get $stroke)))))))))))))
+        (local.set $stroke (call $geometrySvgStrokeEntry (local.get $node) (local.get $path)))
+        (if (i32.ge_s (local.get $stroke) (i32.const 0)) (then
+          (if (if (result i32) (local.get $nonScaling) (then (i32.const 1)) (else (call $svgHitStrokePrepare (local.get $stroke)))) (then
+            (i32.store offset=708 (local.get $record) (call $svgPathHeldWord (local.get $stroke)))))))))))
     (global.set $engineStoreRecord (local.get $savedStore))
     (i32.eqz (global.get $errorKind)))
+  ;; ---- The clip-path shapes of SVG content (CSS Masking 1 §5.1) ----
+  ;; Whether record $r is SVG content, whose shape is in its user space: any
+  ;; SVG record but that of an outermost svg, which has a CSS box.
+  (func $geometrySvgContent (param $r i32) (result i32)
+    (local $flags i32)
+    (local.set $flags (i32.load offset=712 (local.get $r)))
+    (if (i32.eqz (i32.and (local.get $flags) (i32.const 1))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (local.get $flags) (i32.const 4))) (then (return (i32.const 1))))
+    (i32.eqz (call $titleIsSvgRoot (call $slotLiveIndexForHandle (i64.load (local.get $r))))))
+  ;; Writes at $out the affine from the user space of SVG record $r to
+  ;; client space: its box affine after its source-user-space affine.
+  (func $geometrySvgUserMatrix (param $r i32) (param $out i32)
+    (f64.store (local.get $out) (f64.add (f64.mul (f64.load offset=464 (local.get $r)) (f64.load offset=720 (local.get $r))) (f64.mul (f64.load offset=480 (local.get $r)) (f64.load offset=728 (local.get $r)))))
+    (f64.store offset=8 (local.get $out) (f64.add (f64.mul (f64.load offset=472 (local.get $r)) (f64.load offset=720 (local.get $r))) (f64.mul (f64.load offset=488 (local.get $r)) (f64.load offset=728 (local.get $r)))))
+    (f64.store offset=16 (local.get $out) (f64.add (f64.mul (f64.load offset=464 (local.get $r)) (f64.load offset=736 (local.get $r))) (f64.mul (f64.load offset=480 (local.get $r)) (f64.load offset=744 (local.get $r)))))
+    (f64.store offset=24 (local.get $out) (f64.add (f64.mul (f64.load offset=472 (local.get $r)) (f64.load offset=736 (local.get $r))) (f64.mul (f64.load offset=488 (local.get $r)) (f64.load offset=744 (local.get $r)))))
+    (f64.store offset=32 (local.get $out) (f64.add (f64.add (f64.mul (f64.load offset=464 (local.get $r)) (f64.load offset=752 (local.get $r))) (f64.mul (f64.load offset=480 (local.get $r)) (f64.load offset=760 (local.get $r)))) (f64.load offset=496 (local.get $r))))
+    (f64.store offset=40 (local.get $out) (f64.add (f64.add (f64.mul (f64.load offset=472 (local.get $r)) (f64.load offset=752 (local.get $r))) (f64.mul (f64.load offset=488 (local.get $r)) (f64.load offset=760 (local.get $r)))) (f64.load offset=504 (local.get $r)))))
+  ;; The point that affine $m maps to ($x, $y), in $geometrySvgX and
+  ;; $geometrySvgY. Returns 0 when $m has no inverse.
+  (global $geometrySvgX (mut f64) (f64.const 0))
+  (global $geometrySvgY (mut f64) (f64.const 0))
+  (func $geometrySvgUnmap (param $m i32) (param $x f64) (param $y f64) (result i32)
+    (local $determinant f64)
+    (local.set $determinant (f64.sub (f64.mul (f64.load offset=0 (local.get $m)) (f64.load offset=24 (local.get $m))) (f64.mul (f64.load offset=8 (local.get $m)) (f64.load offset=16 (local.get $m)))))
+    (if (f64.eq (local.get $determinant) (f64.const 0)) (then (return (i32.const 0))))
+    (local.set $x (f64.sub (local.get $x) (f64.load offset=32 (local.get $m))))
+    (local.set $y (f64.sub (local.get $y) (f64.load offset=40 (local.get $m))))
+    (global.set $geometrySvgX (f64.div (f64.sub (f64.mul (f64.load offset=24 (local.get $m)) (local.get $x)) (f64.mul (f64.load offset=16 (local.get $m)) (local.get $y))) (local.get $determinant)))
+    (global.set $geometrySvgY (f64.div (f64.sub (f64.mul (f64.load offset=0 (local.get $m)) (local.get $y)) (f64.mul (f64.load offset=8 (local.get $m)) (local.get $x))) (local.get $determinant)))
+    (i32.const 1))
+  ;; Half the width of the stroke of SVG record $r, 0 without a stroke.
+  (func $geometrySvgStrokeHalf (param $r i32) (result f64)
+    (local $saved i32) (local $half f64)
+    (local.set $saved (global.get $engineStoreRecord))
+    (global.set $engineStoreRecord (call $geometryStyle (local.get $r)))
+    (if (global.get $engineStoreRecord)
+      (then
+        (if (if (result i32) (call $engineScalar (i32.const 0x03607e58) (i32.const 6))
+              (then (i32.eqz (call $engineScalarIs (i32.const 0x03607e58) (i32.const 6) (i32.const 0x036e7250) (i32.const 4)))) (else (i32.const 0)))
+          (then (local.set $half (f64.mul (f64.const 0.5) (call $enginePixels (call $engineScalar (i32.const 0x03607e60) (i32.const 11)) (f64.const 1))))))))
+    (global.set $engineStoreRecord (local.get $saved))
+    (local.get $half))
+  ;; The reference box of SVG record $r in its user space, in
+  ;; $geometrySvgBox*: $box 0 its fill bounding box, 1 its stroke bounding
+  ;; box (the fill boxes of its shapes outset by half their strokes), 2 the
+  ;; viewport of its outermost svg. Returns 0 without one.
+  (global $geometrySvgBoxLeft (mut f64) (f64.const 0))
+  (global $geometrySvgBoxTop (mut f64) (f64.const 0))
+  (global $geometrySvgBoxRight (mut f64) (f64.const 0))
+  (global $geometrySvgBoxBottom (mut f64) (f64.const 0))
+  (func $geometrySvgReferenceBox (param $s i32) (param $r i32) (param $box i32) (result i32)
+    (local $index i32) (local $shape i32) (local $parent i32) (local $path i32) (local $corner i32)
+    (local $toUser i32) (local $fromShape i32) (local $half f64) (local $x f64) (local $y f64)
+    (global.set $geometrySvgBoxLeft (f64.const inf)) (global.set $geometrySvgBoxTop (f64.const inf))
+    (global.set $geometrySvgBoxRight (f64.const -inf)) (global.set $geometrySvgBoxBottom (f64.const -inf))
+    (if (i32.eqz (local.get $box))
+      (then
+        (local.set $path (i32.load offset=704 (local.get $r)))
+        (if (i32.eqz (local.get $path)) (then (return (i32.const 0))))
+        (local.set $path (call $svgPathEntry (call $svgPathHeldIndex (local.get $path))))
+        (global.set $geometrySvgBoxLeft (f64.load offset=48 (local.get $path)))
+        (global.set $geometrySvgBoxTop (f64.load offset=56 (local.get $path)))
+        (global.set $geometrySvgBoxRight (f64.load offset=64 (local.get $path)))
+        (global.set $geometrySvgBoxBottom (f64.load offset=72 (local.get $path)))
+        (return (i32.const 1))))
+    (if (i32.eq (local.get $box) (i32.const 2))
+      (then
+        (block $root (loop $ancestors
+          (if (i32.lt_s (i32.load offset=8 (local.get $r)) (i32.const 0)) (then (return (i32.const 0))))
+          (local.set $r (call $geometryRecord (local.get $s) (i32.load offset=8 (local.get $r))))
+          (br_if $root (i32.eqz (call $geometrySvgContent (local.get $r))))
+          (br $ancestors)))
+        (if (i32.or (f64.eq (f64.load offset=720 (local.get $r)) (f64.const 0)) (f64.eq (f64.load offset=744 (local.get $r)) (f64.const 0))) (then (return (i32.const 0))))
+        (global.set $geometrySvgBoxLeft (f64.const 0)) (global.set $geometrySvgBoxTop (f64.const 0))
+        (global.set $geometrySvgBoxRight (f64.div (f64.sub (f64.load offset=48 (local.get $r)) (f64.add (f64.add (f64.load offset=328 (local.get $r)) (f64.load offset=344 (local.get $r))) (f64.add (f64.load offset=360 (local.get $r)) (f64.load offset=376 (local.get $r))))) (f64.load offset=720 (local.get $r))))
+        (global.set $geometrySvgBoxBottom (f64.div (f64.sub (f64.load offset=56 (local.get $r)) (f64.add (f64.add (f64.load offset=320 (local.get $r)) (f64.load offset=336 (local.get $r))) (f64.add (f64.load offset=352 (local.get $r)) (f64.load offset=368 (local.get $r))))) (f64.load offset=744 (local.get $r))))
+        (return (i32.const 1))))
+    (local.set $toUser (call $allocateTransient (i32.const 96)))
+    (local.set $fromShape (i32.add (local.get $toUser) (i32.const 48)))
+    (call $geometrySvgUserMatrix (local.get $r) (local.get $toUser))
+    (block $done (loop $records
+      (br_if $done (i32.ge_u (local.get $index) (i32.load offset=56 (local.get $s))))
+      (local.set $shape (call $geometryRecord (local.get $s) (local.get $index)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $records (i32.eqz (i32.and (i32.load offset=712 (local.get $shape)) (i32.const 1))))
+      ;; A group has the boxes of its shapes; a text element is one.
+      (br_if $records (i32.and (i32.ne (i32.and (i32.load offset=712 (local.get $shape)) (i32.const 2)) (i32.const 0))
+        (i32.or (i32.eqz (i32.and (i32.load offset=712 (local.get $shape)) (i32.const 4))) (i32.eqz (call $geometrySvgContent (local.get $shape))))))
+      (local.set $path (i32.load offset=704 (local.get $shape)))
+      (br_if $records (i32.eqz (local.get $path)))
+      (local.set $parent (local.get $shape))
+      (block $inside (loop $ancestors
+        (br_if $inside (i32.eq (local.get $parent) (local.get $r)))
+        (br_if $records (i32.lt_s (i32.load offset=8 (local.get $parent)) (i32.const 0)))
+        (local.set $parent (call $geometryRecord (local.get $s) (i32.load offset=8 (local.get $parent))))
+        (br $ancestors)))
+      (local.set $half (call $geometrySvgStrokeHalf (local.get $shape)))
+      (local.set $path (call $svgPathEntry (call $svgPathHeldIndex (local.get $path))))
+      (call $geometrySvgUserMatrix (local.get $shape) (local.get $fromShape))
+      (local.set $corner (i32.const 0))
+      (loop $corners
+        (local.set $x (if (result f64) (i32.and (local.get $corner) (i32.const 1))
+          (then (f64.add (f64.load offset=64 (local.get $path)) (local.get $half))) (else (f64.sub (f64.load offset=48 (local.get $path)) (local.get $half)))))
+        (local.set $y (if (result f64) (i32.and (local.get $corner) (i32.const 2))
+          (then (f64.add (f64.load offset=72 (local.get $path)) (local.get $half))) (else (f64.sub (f64.load offset=56 (local.get $path)) (local.get $half)))))
+        (if (i32.eqz (call $geometrySvgUnmap (local.get $toUser)
+              (f64.add (f64.add (f64.mul (f64.load offset=0 (local.get $fromShape)) (local.get $x)) (f64.mul (f64.load offset=16 (local.get $fromShape)) (local.get $y))) (f64.load offset=32 (local.get $fromShape)))
+              (f64.add (f64.add (f64.mul (f64.load offset=8 (local.get $fromShape)) (local.get $x)) (f64.mul (f64.load offset=24 (local.get $fromShape)) (local.get $y))) (f64.load offset=40 (local.get $fromShape)))))
+          (then (return (i32.const 0))))
+        (global.set $geometrySvgBoxLeft (f64.min (global.get $geometrySvgBoxLeft) (global.get $geometrySvgX)))
+        (global.set $geometrySvgBoxTop (f64.min (global.get $geometrySvgBoxTop) (global.get $geometrySvgY)))
+        (global.set $geometrySvgBoxRight (f64.max (global.get $geometrySvgBoxRight) (global.get $geometrySvgX)))
+        (global.set $geometrySvgBoxBottom (f64.max (global.get $geometrySvgBoxBottom) (global.get $geometrySvgY)))
+        (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
+        (br_if $corners (i32.lt_u (local.get $corner) (i32.const 4))))
+      (br $records)))
+    (f64.le (global.get $geometrySvgBoxLeft) (global.get $geometrySvgBoxRight)))
+  ;; Whether client point ($x, $y) is inside clip-path shape $definition of
+  ;; SVG record $r. border-box and margin-box are the stroke bounding box,
+  ;; padding-box and content-box the fill bounding box.
+  (func $geometrySvgClipHolds (param $s i32) (param $r i32) (param $definition i32) (param $x f64) (param $y f64) (result i32)
+    (local $reference i32) (local $matrix i32) (local $width f64) (local $height f64) (local $path i32)
+    (local.set $reference (i32.load offset=12 (local.get $definition)))
+    (if (i32.eqz (call $geometrySvgReferenceBox (local.get $s) (local.get $r)
+          (select (i32.const 2) (i32.or (i32.eqz (local.get $reference)) (i32.eq (local.get $reference) (i32.const 3)))
+            (i32.eq (local.get $reference) (i32.const 4)))))
+      (then (return (i32.const 0))))
+    (local.set $matrix (call $allocateTransient (i32.const 48)))
+    (call $geometrySvgUserMatrix (local.get $r) (local.get $matrix))
+    (if (i32.eqz (call $geometrySvgUnmap (local.get $matrix)
+          (call $geometryAffinePoint (local.get $s) (local.get $r) (local.get $x) (local.get $y))))
+      (then (return (i32.const 0))))
+    (local.set $width (f64.sub (global.get $geometrySvgBoxRight) (global.get $geometrySvgBoxLeft)))
+    (local.set $height (f64.sub (global.get $geometrySvgBoxBottom) (global.get $geometrySvgBoxTop)))
+    (if (i32.eq (i32.load offset=20 (local.get $definition)) (i32.const 6))
+      (then (return (call $geometryInside (global.get $geometrySvgX) (global.get $geometrySvgY)
+        (global.get $geometrySvgBoxLeft) (global.get $geometrySvgBoxTop) (local.get $width) (local.get $height)))))
+    (local.set $path (call $clipDefinitionPath (local.get $definition) (global.get $geometrySvgBoxLeft) (global.get $geometrySvgBoxTop)
+      (local.get $width) (local.get $height)))
+    (if (i32.eqz (call $svgHitContours (local.get $path))) (then (return (i32.const 0))))
+    (call $svgHitFill (local.get $path) (global.get $geometrySvgX) (global.get $geometrySvgY)))
+  ;; Whether the non-scaling stroke $path of SVG record $r holds point
+  ;; ($x, $y) of its user space. The linear part of the box matrix times
+  ;; the SVG affine maps the user space to host pixels; the stroke area
+  ;; does not depend on the translation.
+  (func $geometrySvgNonScalingStrokeHit (param $r i32) (param $path i32) (param $x f64) (param $y f64) (result i32)
+    (local $matrix i32) (local $a f64) (local $b f64) (local $c f64) (local $d f64)
+    (local.set $matrix (call $allocateTransient (i32.const 48)))
+    (call $geometrySvgUserMatrix (local.get $r) (local.get $matrix))
+    (local.set $a (f64.load (local.get $matrix))) (local.set $b (f64.load offset=8 (local.get $matrix)))
+    (local.set $c (f64.load offset=16 (local.get $matrix))) (local.set $d (f64.load offset=24 (local.get $matrix)))
+    (call $svgHitStrokeMapped (local.get $path) (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+      (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $c) (local.get $y)))
+      (f64.add (f64.mul (local.get $b) (local.get $x)) (f64.mul (local.get $d) (local.get $y)))))
   (func $geometrySvgTakesPoint (param $snapshot i32) (param $record i32) (param $x f64) (param $y f64) (result i32)
     (local $flags i32) (local $path i32) (local $entry i32) (local $determinant f64)
     (local $translatedX f64) (local $translatedY f64) (local $localX f64) (local $localY f64)
-    (local $a f64) (local $b f64) (local $c f64) (local $d f64)
     (local.set $flags (i32.load offset=712 (local.get $record)))
-    (local.set $x (f64.add (local.get $x) (call $geometryScrollShift (local.get $snapshot) (local.get $record) (i32.const 0) (i32.const 1))))
-    (local.set $y (f64.add (local.get $y) (call $geometryScrollShift (local.get $snapshot) (local.get $record) (i32.const 1) (i32.const 1))))
+    (call $geometryAffinePoint (local.get $snapshot) (local.get $record) (local.get $x) (local.get $y))
+    (local.set $y) (local.set $x)
     (local.set $determinant (f64.sub (f64.mul (f64.load offset=464 (local.get $record)) (f64.load offset=488 (local.get $record)))
       (f64.mul (f64.load offset=472 (local.get $record)) (f64.load offset=480 (local.get $record)))))
     (if (f64.eq (local.get $determinant) (f64.const 0)) (then (return (i32.const 0))))
@@ -329,19 +539,6 @@
     (if (local.get $path) (then
       (if (i32.and (local.get $flags) (i32.const 16)) (then
         (if (i32.and (local.get $flags) (i32.const 128)) (then
-          ;; The linear part of the box matrix times the SVG affine: the map
-          ;; from the stroke's user space to host pixels, without its
-          ;; translation, which the stroke area does not depend on.
-          (local.set $a (f64.add (f64.mul (f64.load offset=464 (local.get $record)) (f64.load offset=720 (local.get $record)))
-            (f64.mul (f64.load offset=480 (local.get $record)) (f64.load offset=728 (local.get $record)))))
-          (local.set $b (f64.add (f64.mul (f64.load offset=472 (local.get $record)) (f64.load offset=720 (local.get $record)))
-            (f64.mul (f64.load offset=488 (local.get $record)) (f64.load offset=728 (local.get $record)))))
-          (local.set $c (f64.add (f64.mul (f64.load offset=464 (local.get $record)) (f64.load offset=736 (local.get $record)))
-            (f64.mul (f64.load offset=480 (local.get $record)) (f64.load offset=744 (local.get $record)))))
-          (local.set $d (f64.add (f64.mul (f64.load offset=472 (local.get $record)) (f64.load offset=736 (local.get $record)))
-            (f64.mul (f64.load offset=488 (local.get $record)) (f64.load offset=744 (local.get $record)))))
-          (return (call $svgHitStrokeMapped (call $svgPathHeldIndex (local.get $path)) (local.get $a) (local.get $b) (local.get $c) (local.get $d)
-            (f64.add (f64.mul (local.get $a) (local.get $localX)) (f64.mul (local.get $c) (local.get $localY)))
-            (f64.add (f64.mul (local.get $b) (local.get $localX)) (f64.mul (local.get $d) (local.get $localY)))))))
+          (return (call $geometrySvgNonScalingStrokeHit (local.get $record) (call $svgPathHeldIndex (local.get $path)) (local.get $localX) (local.get $localY)))))
         (return (call $svgHitStroke (call $svgPathHeldIndex (local.get $path)) (local.get $localX) (local.get $localY)))))))
     (i32.const 0))

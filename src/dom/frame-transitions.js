@@ -135,8 +135,9 @@ export class FrameTransitions {
     this.onEngineEvent = null;
     // The count of the live CSS animations at the last update, of those
     // that need a later frame at the last frame, of those that run on a
-    // scroll or view timeline, and of the ::before and ::after content
-    // animations (frame-css-content-animations.watpart).
+    // scroll or view timeline, and of those whose keyframes declare the
+    // content of a ::before or ::after
+    // (frame-css-content-animations.watpart).
     this.liveAnimations = 0;
     this.animationFrames = 0;
     this.scrollDrivenAnimations = 0;
@@ -178,18 +179,12 @@ export class FrameTransitions {
     return this.liveAnimations;
   }
   // The counts that `operation` wrote as its output: the live CSS
-  // animations that run on a scroll or view timeline, and the content
-  // animations.
+  // animations that run on a scroll or view timeline, and those whose
+  // keyframes declare content.
   _readCounts(operation) {
     const counts = this._core.output(operation);
     this.scrollDrivenAnimations = counts.getUint32(0, true);
     this.contentAnimations = counts.getUint32(4, true);
-  }
-  // The content animations of the frame at `time`: a running one that a
-  // read between frames started, or played on, begins at the frame
-  // (frame_css_animations_content_start).
-  contentAnimationsFrameStart(time) {
-    if (this.contentAnimations > 0) this._core.status("frame_css_animations_content_start", this._handle, time);
   }
   // The content of the animated ::before and ::after at `time`, which the
   // scene builds of the document up to its next publication take
@@ -197,14 +192,11 @@ export class FrameTransitions {
   writeAnimatedContent(time) {
     if (this.contentAnimations > 0) this._core.status("frame_css_animations_content", this._handle, time);
   }
-  // The count of the content animations that owe frames at `time`.
-  contentAnimationsActive(time) {
-    return this.contentAnimations === 0 ? 0 : this._core.status("frame_css_animations_content_active", this._handle, time);
-  }
-  // The content animations as inspection rows, in the surface's order:
-  // element, pseudo-element, play state, start time, timing, name,
-  // direction, fill and keyframes (offset, easing text, and content, null
-  // for a keyframe without content).
+  // The animations whose keyframes declare content as inspection rows, in
+  // the surface's order: animation record, element, pseudo-element,
+  // whether it runs, start time, timing, name, direction, fill and
+  // keyframes (offset, easing text, and content, null for a keyframe
+  // without content).
   contentAnimationRows() {
     if (this.contentAnimations === 0) return [];
     const core = this._core;
@@ -213,23 +205,24 @@ export class FrameTransitions {
     const rows = Array.from({ length: count }, (_, index) => {
       const at = index * CONTENT_ROW_SIZE;
       const text = (field) =>
-        view.memoryText(textDecoder, view.getUint32(at + 52 + field * 8, true), view.getUint32(at + 56 + field * 8, true));
-      const startTime = view.getFloat64(at + 16, true);
+        view.memoryText(textDecoder, view.getUint32(at + 60 + field * 8, true), view.getUint32(at + 64 + field * 8, true));
+      const startTime = view.getFloat64(at + 24, true);
       return {
-        element: core.wrapperFor(view.getBigUint64(at, true)),
-        pseudoElement: PSEUDO_ELEMENT_NAMES[view.getUint32(at + 8, true)],
-        paused: view.getUint32(at + 12, true) !== 0,
+        animation: view.getBigUint64(at, true),
+        element: core.wrapperFor(view.getBigUint64(at + 8, true)),
+        pseudoElement: PSEUDO_ELEMENT_NAMES[view.getUint32(at + 16, true)],
+        running: view.getUint32(at + 20, true) !== 0,
         startTime: Number.isNaN(startTime) ? null : startTime,
-        duration: view.getFloat64(at + 24, true),
-        delay: view.getFloat64(at + 32, true),
-        iterations: view.getFloat64(at + 40, true),
+        duration: view.getFloat64(at + 32, true),
+        delay: view.getFloat64(at + 40, true),
+        iterations: view.getFloat64(at + 48, true),
         name: text(0),
         direction: text(1),
         fill: text(2),
       };
     });
-    return rows.map((row, index) => {
-      const keyframeCount = core.status("frame_css_animations_content_keyframes", this._handle, index);
+    return rows.map((row) => {
+      const keyframeCount = core.status("frame_css_animations_content_keyframes", this._handle, row.animation);
       const keyframes = keyframeCount === 0 ? null : core.output("frame_css_animations_content_keyframes");
       row.keyframes = Array.from({ length: keyframeCount }, (_, keyframe) => {
         const at = keyframe * CONTENT_KEYFRAME_ROW_SIZE;

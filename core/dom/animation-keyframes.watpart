@@ -93,8 +93,11 @@
   (data (i32.const 0x036dca20) "\0dletterSpacing")
   (data (i32.const 0x036dca40) "\0cword-spacing")
   (data (i32.const 0x036dca60) "\0bwordSpacing")
+  ;; 41: perspective, a pixel scalar in computed resolution, -1 for none.
+  (data (i32.const 0x036dca80) "\0bperspective")
+  (data (i32.const 0x036dcaa0) "\0bperspective")
   ;; The count of animation property ids.
-  (global $animationPropertyCount i32 (i32.const 40))
+  (global $animationPropertyCount i32 (i32.const 41))
   ;; The dictionary entry of property id $property (1 to the count).
   (func $animationPropertyEntry (param $property i32) (result i32)
     (if (i32.ge_u (local.get $property) (i32.const 39))
@@ -107,10 +110,18 @@
   (func (export "animation_property") (param $p i32) (param $n i32) (result i32)
     (call $beginOperation)
     (call $animationPropertyId (local.get $p) (local.get $n)))
-  ;; The id of the animation property named $p (its CSS or IDL spelling),
-  ;; with its canonical CSS name as the string output; 0 for none.
+  ;; The id of the animation property named $p (its CSS or IDL spelling, or
+  ;; one of its -webkit- alias), with its canonical CSS name as the string output; 0 for none.
   (func $animationPropertyId (param $p i32) (param $n i32) (result i32)
     (local $property i32) (local $word i32)
+    ;; "-w", "we" and "We".
+    (if (i32.gt_u (local.get $n) (i32.const 8))
+      (then
+        (local.set $word (i32.load16_u (local.get $p)))
+        (if (i32.or (i32.eq (local.get $word) (i32.const 0x772d)) (i32.eq (i32.or (local.get $word) (i32.const 32)) (i32.const 0x6577)))
+          (then
+            (local.set $p (call $cascadeIdlName (local.get $p) (i32.const 0) (local.get $n)))
+            (local.set $n (global.get $cascadeIdlLength))))))
     (local.set $property (i32.const 1))
     (block $done (loop $names
       (br_if $done (i32.gt_u (local.get $property) (global.get $animationPropertyCount)))
@@ -268,10 +279,10 @@
         (call $slotReconcilePending)
         (local.set $node (call $scopeRequireElement (local.get $element)))
         (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
-        (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
-        (local.set $record (i32.load offset=184 (local.get $node)))
+        (local.set $record (call $animationContextRecord (local.get $node)))
+        (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
         (local.set $length (call $animationKebab (local.get $p) (local.get $n)))
-        (if (i32.and (i32.ne (local.get $record) (i32.const 0)) (i32.ne (local.get $length) (i32.const 0)))
+        (if (local.get $length)
           (then
             (local.set $length (call $animationPhysicalName (global.get $ANIMATION_LOGICAL_NAME) (local.get $length)
               (i32.load offset=88 (local.get $record)) (i32.load offset=84 (local.get $record))))
@@ -287,7 +298,21 @@
     (global.set $outputPointer (i32.add (local.get $word) (i32.const 1)))
     (global.set $outputLength (i32.load8_u (local.get $word)))
     (i32.const 1))
-  ;; Loads the computed context of the element $element into the length
+  ;; The pseudo-element of the element whose keyframe values compute (1
+  ;; ::before, 2 ::after, 7 ::marker), or 0 for the element itself: set
+  ;; around the computation of an animation's keyframes
+  ;; ($frameCssKeyframes, $frameScriptKeyframes).
+  (global $animationValuePseudo (mut i32) (i32.const 0))
+  ;; The computed record that keyframe values on element $node compute
+  ;; against: the element's, or its pseudo-element's. 0 with the error set.
+  (func $animationContextRecord (param $node i32) (result i32)
+    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
+    (if (global.get $animationValuePseudo)
+      (then (return (call $computedPseudoRecord (local.get $node) (call $handleForIndex (call $nodeIndexFromPointer (local.get $node)))
+        (global.get $animationValuePseudo)))))
+    (i32.load offset=184 (local.get $node)))
+  ;; Loads the computed context of the element $element, or of its
+  ;; pseudo-element ($animationContextRecord), into the length
   ;; and color state (contextLoad): the values that the same operation
   ;; parses after it compute against the element's font sizes, the
   ;; rendering viewport and the element's color. A keyframe value is a
@@ -295,13 +320,14 @@
   ;; web-animations-1 section 5.3.4). $element 0 loads nothing. Result: 0
   ;; with the error set for a stale or non-element handle, otherwise 1.
   (func $animationElementContext (param $element i64) (result i32)
-    (local $node i32)
+    (local $node i32) (local $record i32)
     (if (i64.eqz (local.get $element)) (then (return (i32.const 1))))
     (call $slotReconcilePending)
     (local.set $node (call $scopeRequireElement (local.get $element)))
     (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
-    (if (i32.eqz (call $styleElementResolve (local.get $node))) (then (return (i32.const 0))))
-    (call $contextLoad (i32.load offset=184 (local.get $node)))
+    (local.set $record (call $animationContextRecord (local.get $node)))
+    (if (i32.eqz (local.get $record)) (then (return (i32.const 0))))
+    (call $contextLoad (local.get $record))
     (i32.const 1))
   ;; A keyframe length in the loaded context, as a 32-byte envelope:
   ;; pixels:f64, percentage:f64, kind:u32@16, unit:u32@20 (normal=0,
@@ -346,9 +372,9 @@
   ;; takes, computed against the element $element (animationElementContext).
   ;; Output envelope (48 bytes): shape u32 (1 scalar, 2 length-percentage, 3
   ;; colour, 4 transform list, 5 keyword, 8 line height, 9 translate, 10
-  ;; scale), unit u32@4 (a line height's unit; for a transform list 0 for
-  ;; none, 1 for a list that transform_parse gives), f64 a, b, c, d @8..40,
-  ;; the trimmed value text pointer/length @40/44 (a keyword's text).
+  ;; scale, 11 rotate), unit u32@4 (a line height's unit; for a transform list 0 for
+  ;; none, 1 for a list that transform_parse gives), six f64 @8..56,
+  ;; the trimmed value text pointer/length @56/60 (a keyword's text).
   ;; Opacity is a number or a percentage, NaN otherwise. A colour that names
   ;; currentcolor needs the colour it stands for: without it ($hasCurrent
   ;; 0) the result is 2 (the element's colour) or 3 (its parent's, for the
@@ -366,9 +392,9 @@
   (global $KEYFRAME_VALUE_SHAPE i32 (i32.const 0))
   (global $KEYFRAME_VALUE_UNIT i32 (i32.const 4))
   (global $KEYFRAME_VALUE_NUMBERS i32 (i32.const 8))
-  (global $KEYFRAME_VALUE_TEXT_POINTER i32 (i32.const 40))
-  (global $KEYFRAME_VALUE_TEXT_LENGTH i32 (i32.const 44))
-  (global $KEYFRAME_VALUE_SHADOWS i32 (i32.const 48))
+  (global $KEYFRAME_VALUE_TEXT_POINTER i32 (i32.const 56))
+  (global $KEYFRAME_VALUE_TEXT_LENGTH i32 (i32.const 60))
+  (global $KEYFRAME_VALUE_SHADOWS i32 (i32.const 64))
   (global $KEYFRAME_SHADOW_SIZE i32 (i32.const 72))
   (global $KEYFRAME_SHADOW_OFFSET_X i32 (i32.const 0))
   (global $KEYFRAME_SHADOW_OFFSET_Y i32 (i32.const 8))
@@ -455,7 +481,10 @@
     (if (i64.ne (local.get $element) (i64.const 0))
       (then
         (local.set $node (call $scopeRequireElement (local.get $element)))
-        (local.set $parentIndex (call $slotFlatTreeParentIndex (call $nodeIndexFromPointer (local.get $node))))
+        ;; The parent of a pseudo-element is its element.
+        (local.set $parentIndex (if (result i32) (global.get $animationValuePseudo)
+          (then (call $nodeIndexFromPointer (local.get $node)))
+          (else (call $slotFlatTreeParentIndex (call $nodeIndexFromPointer (local.get $node))))))
         (if (local.get $parentIndex)
           (then
             (local.set $parentNode (call $scopeNode (local.get $parentIndex)))
@@ -472,7 +501,7 @@
     (if (i32.eqz (call $cssValueHasSubstitution (local.get $p) (i32.const 0) (i32.sub (local.get $end) (local.get $p))))
       (then (return (i32.const -1))))
     (if (i32.eqz (call $computedSubstituteValue
-          (i32.load offset=184 (call $scopeRequireElement (local.get $element))) (local.get $p) (local.get $end)))
+          (call $animationContextRecord (call $scopeRequireElement (local.get $element))) (local.get $p) (local.get $end)))
       (then (return (i32.const 0))))
     (global.set $animationSubstitutedLength (global.get $computedBufferLength))
     (local.set $out (call $allocateTransient (i32.add (global.get $computedBufferLength) (i32.const 1))))
@@ -519,11 +548,16 @@
     (local.set $kind (call $animationPropertyValueKind (local.get $property)))
     (if (i32.eq (local.get $kind) (i32.const 3))
       (then
+        ;; outline-color (31) auto animates as the current color.
+        (if (i32.and (i32.eq (local.get $property) (i32.const 31))
+              (call $selectorStringEqual (local.get $p) (local.get $n) (i32.const 0x036ac04a) (i32.const 4) (i32.const 1)))
+          (then (local.set $p (i32.const 0x036ce8b0)) (local.set $n (i32.const 12))))
         ;; The color property of an element without a parent element
         ;; inherits the initial colour, CanvasText: opaque black.
         (if (i32.and (i32.eqz (local.get $hasCurrent)) (call $animationNamesCurrentColor (local.get $p) (local.get $n)))
           (then
-            (if (i32.and (i32.eq (local.get $property) (i32.const 16)) (i32.eqz (call $animationParentElement (local.get $element))))
+            (if (i32.and (i32.and (i32.eq (local.get $property) (i32.const 16)) (i32.eqz (global.get $animationValuePseudo)))
+                  (i32.eqz (call $animationParentElement (local.get $element))))
               (then
                 (local.set $hasCurrent (i32.const 1))
                 (local.set $r (f64.const 0)) (local.set $g (f64.const 0)) (local.set $b (f64.const 0)) (local.set $a (f64.const 1)))
@@ -608,41 +642,55 @@
         (if (i32.eqz (global.get $fieldParts)) (then (global.set $fieldParts (call $allocate (i32.const 64)))))
         (if (i32.eq (local.get $property) (i32.const 33))
           (then
-            (if (i32.eqz (call $fieldTransformAngle (local.get $p) (local.get $n)))
+            (if (i32.eqz (call $fieldRotateValue (local.get $p) (local.get $n)))
               (then (call $setError (i32.const 2) (i32.const 0x036ce880) (i32.const 21) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
-            (local.set $r (global.get $fieldValueA))
-            (local.set $out (call $animationValueOut (i32.const 1) (local.get $p) (local.get $n)))
-            (f64.store offset=8 (local.get $out) (local.get $r))
+            ;; The angle, then the axis.
+            (local.set $out (call $animationValueOut (i32.const 11) (local.get $p) (local.get $n)))
+            (f64.store offset=8 (local.get $out) (global.get $fieldValueD))
+            (f64.store offset=16 (local.get $out) (global.get $fieldValueA))
+            (f64.store offset=24 (local.get $out) (global.get $fieldValueB))
+            (f64.store offset=32 (local.get $out) (global.get $fieldValueC))
             (return (i32.const 1))))
         (local.set $count (call $fieldSplitParts (local.get $p) (local.get $end)))
         (if (i32.eq (local.get $property) (i32.const 26))
           (then
-            (if (i32.or (i32.lt_u (local.get $count) (i32.const 1)) (i32.gt_u (local.get $count) (i32.const 2)))
+            (if (i32.or (i32.lt_u (local.get $count) (i32.const 1)) (i32.gt_u (local.get $count) (i32.const 3)))
               (then (call $setError (i32.const 2) (i32.const 0x036ce840) (i32.const 24) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
             (if (i32.eqz (call $fieldLengthPercentage (call $fieldPart (i32.const 0)) (call $fieldPartLength (i32.const 0))))
               (then (call $setError (i32.const 2) (i32.const 0x036ce840) (i32.const 24) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
             (local.set $r (global.get $fieldValueA)) (local.set $g (global.get $fieldValueB))
             (local.set $b (f64.const 0)) (local.set $a (f64.const 0))
-            (if (i32.eq (local.get $count) (i32.const 2))
+            (if (i32.ge_u (local.get $count) (i32.const 2))
               (then
                 (if (i32.eqz (call $fieldLengthPercentage (call $fieldPart (i32.const 1)) (call $fieldPartLength (i32.const 1))))
                   (then (call $setError (i32.const 2) (i32.const 0x036ce840) (i32.const 24) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
                 (local.set $b (global.get $fieldValueA)) (local.set $a (global.get $fieldValueB))))
+            (if (i32.eq (local.get $count) (i32.const 3))
+              (then (if (i32.eqz (call $fieldDepthLength))
+                (then (call $setError (i32.const 2) (i32.const 0x036ce840) (i32.const 24) (i32.const 0) (i32.const 0)) (return (i32.const 0)))))
+              (else (global.set $fieldValueA (f64.const 0))))
             (local.set $out (call $animationValueOut (i32.const 9) (local.get $p) (local.get $n)))
+            (f64.store offset=40 (local.get $out) (global.get $fieldValueA))
             (f64.store offset=8 (local.get $out) (local.get $r)) (f64.store offset=16 (local.get $out) (local.get $g))
             (f64.store offset=24 (local.get $out) (local.get $b)) (f64.store offset=32 (local.get $out) (local.get $a))
             (return (i32.const 1))))
-        (if (i32.or (i32.lt_u (local.get $count) (i32.const 1)) (i32.gt_u (local.get $count) (i32.const 2)))
+        (if (i32.or (i32.lt_u (local.get $count) (i32.const 1)) (i32.gt_u (local.get $count) (i32.const 3)))
           (then (call $setError (i32.const 2) (i32.const 0x036ce860) (i32.const 20) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
         (if (i32.eqz (call $fieldScaleFactor (call $fieldPart (i32.const 0)) (call $fieldPartLength (i32.const 0))))
           (then (call $setError (i32.const 2) (i32.const 0x036ce860) (i32.const 20) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
-        (local.set $r (global.get $fieldValueA)) (local.set $g (local.get $r))
-        (if (i32.eq (local.get $count) (i32.const 2))
+        (local.set $r (global.get $fieldValueA)) (local.set $g (local.get $r)) (local.set $b (f64.const 1))
+        (if (i32.eq (local.get $count) (i32.const 3))
+          (then
+            (if (i32.eqz (call $fieldScaleFactor (call $fieldPart (i32.const 2)) (call $fieldPartLength (i32.const 2))))
+              (then (call $setError (i32.const 2) (i32.const 0x036ce860) (i32.const 20) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
+            (local.set $b (global.get $fieldValueA))))
+        (if (i32.ge_u (local.get $count) (i32.const 2))
           (then
             (if (i32.eqz (call $fieldScaleFactor (call $fieldPart (i32.const 1)) (call $fieldPartLength (i32.const 1))))
               (then (call $setError (i32.const 2) (i32.const 0x036ce860) (i32.const 20) (i32.const 0) (i32.const 0)) (return (i32.const 0))))
             (local.set $g (global.get $fieldValueA))))
         (local.set $out (call $animationValueOut (i32.const 10) (local.get $p) (local.get $n)))
+        (f64.store offset=24 (local.get $out) (local.get $b))
         (f64.store offset=8 (local.get $out) (local.get $r)) (f64.store offset=16 (local.get $out) (local.get $g))
         (return (i32.const 1))))
     ;; letter-spacing and word-spacing: normal is a spacing of 0 px, which
@@ -652,6 +700,12 @@
       (then
         (local.set $out (call $animationValueOut (i32.const 1) (local.get $p) (local.get $n)))
         (f64.store offset=8 (local.get $out) (f64.const 0))
+        (return (i32.const 1))))
+    (if (i32.and (i32.eq (local.get $property) (global.get $renderer_engine_ANIMATION_PROPERTY_PERSPECTIVE))
+          (call $selectorStringEqual (local.get $p) (local.get $n) (i32.const 0x03602920) (i32.const 4) (i32.const 1)))
+      (then
+        (local.set $out (call $animationValueOut (i32.const 1) (local.get $p) (local.get $n)))
+        (f64.store offset=8 (local.get $out) (f64.const -1))
         (return (i32.const 1))))
     ;; The lengths and the other properties: a length-percentage, or the
     ;; keyword text of a value that does not interpolate.
@@ -669,26 +723,26 @@
   ;; trimmed text [$p, $p + $n), published as the standard output.
   (func $animationValueOut (param $shape i32) (param $p i32) (param $n i32) (result i32)
     (local $out i32)
-    (local.set $out (call $allocateTransient (i32.const 48)))
-    (memory.fill (local.get $out) (i32.const 0) (i32.const 48))
+    (local.set $out (call $allocateTransient (global.get $KEYFRAME_VALUE_SHADOWS)))
+    (memory.fill (local.get $out) (i32.const 0) (global.get $KEYFRAME_VALUE_SHADOWS))
     (i32.store (local.get $out) (local.get $shape))
-    (i32.store offset=40 (local.get $out) (local.get $p))
-    (i32.store offset=44 (local.get $out) (local.get $n))
-    (global.set $outputPointer (local.get $out)) (global.set $outputLength (i32.const 48))
+    (i32.store offset=$KEYFRAME_VALUE_TEXT_POINTER (local.get $out) (local.get $p))
+    (i32.store offset=$KEYFRAME_VALUE_TEXT_LENGTH (local.get $out) (local.get $n))
+    (global.set $outputPointer (local.get $out)) (global.set $outputLength (global.get $KEYFRAME_VALUE_SHADOWS))
     (local.get $out))
 
   ;; A shadow list envelope (shape 7) of $count shadows: the envelope, then
-  ;; at byte 48 one 72-byte record per shadow: f64 offset-x, offset-y, blur,
+  ;; from KEYFRAME_VALUE_SHADOWS one 72-byte record per shadow: f64 offset-x, offset-y, blur,
   ;; spread, red, green, blue, alpha, then u32 inset. The count is at 4.
   (func $animationShadowOut (param $count i32) (param $p i32) (param $n i32) (result i32)
     (local $out i32) (local $size i32)
-    (local.set $size (i32.add (i32.const 48) (i32.mul (local.get $count) (i32.const 72))))
+    (local.set $size (i32.add (global.get $KEYFRAME_VALUE_SHADOWS) (i32.mul (local.get $count) (i32.const 72))))
     (local.set $out (call $allocateTransient (local.get $size)))
     (memory.fill (local.get $out) (i32.const 0) (local.get $size))
     (i32.store (local.get $out) (i32.const 7))
     (i32.store offset=4 (local.get $out) (local.get $count))
-    (i32.store offset=40 (local.get $out) (local.get $p))
-    (i32.store offset=44 (local.get $out) (local.get $n))
+    (i32.store offset=$KEYFRAME_VALUE_TEXT_POINTER (local.get $out) (local.get $p))
+    (i32.store offset=$KEYFRAME_VALUE_TEXT_LENGTH (local.get $out) (local.get $n))
     (global.set $outputPointer (local.get $out)) (global.set $outputLength (local.get $size))
     (local.get $out))
 
@@ -772,7 +826,7 @@
       (local.set $item (i32.add (local.get $item) (i32.const 1)))
       (br $items)))
     (local.set $out (call $animationShadowOut (local.get $count) (local.get $p) (local.get $n)))
-    (memory.copy (i32.add (local.get $out) (i32.const 48)) (local.get $records) (i32.mul (local.get $count) (i32.const 72)))
+    (memory.copy (i32.add (local.get $out) (global.get $KEYFRAME_VALUE_SHADOWS)) (local.get $records) (i32.mul (local.get $count) (i32.const 72)))
     (i32.const 1))
   (func $animationShadowFail (result i32)
     (call $setError (i32.const 2) (i32.const 0x036ce8c0) (i32.const 20) (i32.const 0) (i32.const 0))

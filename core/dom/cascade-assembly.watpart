@@ -2,7 +2,8 @@
   ;; and the flattening of one stylesheet's active rules into a cascade plan.
   ;;
   ;; The media environment is host state set before evaluation: viewport
-  ;; size, media type (0 screen, 1 print, 2 other), color scheme (0 light, 1
+  ;; size, resolution (device pixels per CSS px), media type (0 screen, 1
+  ;; print, 2 other), color scheme (0 light, 1
   ;; dark), reduced motion (0/1), color gamut (0 srgb, 1 p3, 2 rec2020),
   ;; dynamic range (0 standard, 1 high), hover capability (0 none, 1 hover),
   ;; pointer accuracy (0 none, 1 coarse, 2 fine), and the scrollbar style (0
@@ -11,6 +12,7 @@
   ;; classic bar takes layout space.
   (global $mediaViewportWidth (mut f64) (f64.const 1280))
   (global $mediaViewportHeight (mut f64) (f64.const 720))
+  (global $mediaResolution (mut f64) (f64.const 1))
   (global $mediaType (mut i32) (i32.const 0))
   (global $mediaColorScheme (mut i32) (i32.const 0))
   (global $mediaReducedMotion (mut i32) (i32.const 0))
@@ -31,7 +33,7 @@
   ;; range high (else standard), hover none (else hover), pointer none,
   ;; coarse or fine (else fine) and scrollbars classic (else overlay).
   (func (export "media_environment_set")
-    (param $width f64) (param $height f64)
+    (param $width f64) (param $height f64) (param $resolution f64)
     (param $type i32) (param $typeLength i32) (param $scheme i32) (param $schemeLength i32)
     (param $reducedMotion i32) (param $gamut i32) (param $gamutLength i32)
     (param $range i32) (param $rangeLength i32) (param $hover i32) (param $hoverLength i32)
@@ -48,6 +50,7 @@
           (call $mediaKeyword (local.get $forced) (local.get $forcedLength) (i32.const 0x0360580b) (i32.const 4))))))
     (global.set $mediaViewportWidth (local.get $width))
     (global.set $mediaViewportHeight (local.get $height))
+    (global.set $mediaResolution (local.get $resolution))
     (global.set $mediaType
       (if (result i32) (call $mediaKeyword (local.get $type) (local.get $typeLength) (i32.const 0x03605800) (i32.const 6))
         (then (i32.const 0))
@@ -112,6 +115,91 @@
     (global.set $mediaNumber (global.get $lengthPixels))
     (i32.const 1))
 
+  ;; The feature resolution (Media Queries 4 §5.1) and its alias
+  ;; -webkit-device-pixel-ratio, whose value is a number of dppx, with their
+  ;; prefixed names (Compatibility §3.2.1).
+  (data (i32.const 0x03604900) "min-resolution")
+  (data (i32.const 0x03604910) "max-resolution")
+  (data (i32.const 0x03604920) "-webkit-device-pixel-ratio")
+  (data (i32.const 0x03604940) "-webkit-min-device-pixel-ratio")
+  (data (i32.const 0x03604960) "-webkit-max-device-pixel-ratio")
+  (data (i32.const 0x03604980) "infinite")
+
+  ;; The features with a range of numbers: 1 width, 2 height (the feature
+  ;; codes of viewport-conditions.watpart), 6 resolution, 7
+  ;; -webkit-device-pixel-ratio; 0 for another name.
+  (func $mediaRangeFeature (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605914) (i32.const 5))
+      (then (return (i32.const 1))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605934) (i32.const 6))
+      (then (return (i32.const 2))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03604904) (i32.const 10))
+      (then (return (i32.const 6))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03604920) (i32.const 26))
+      (then (return (i32.const 7))))
+    (i32.const 0))
+
+  ;; The value of range feature $feature in the environment.
+  (func $mediaRangeActual (param $feature i32) (result f64)
+    (if (i32.eq (local.get $feature) (i32.const 1)) (then (return (global.get $mediaViewportWidth))))
+    (if (i32.eq (local.get $feature) (i32.const 2)) (then (return (global.get $mediaViewportHeight))))
+    (global.get $mediaResolution))
+
+  ;; Reads [start, end) as a value of range feature $feature into
+  ;; $mediaNumber; 0 for a value outside its grammar. The value infinite is
+  ;; larger than each resolution.
+  (func $mediaRangeValue (param $feature i32) (param $pointer i32) (param $start i32) (param $end i32) (result i32)
+    (local $accepted i32)
+    (if (i32.lt_u (local.get $feature) (i32.const 6))
+      (then (return (call $mediaLengthValue (local.get $pointer) (local.get $start) (local.get $end)))))
+    (if (i32.eq (local.get $feature) (i32.const 6))
+      (then
+        (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03604980) (i32.const 8))
+          (then (global.set $mediaNumber (f64.const inf)) (return (i32.const 1))))))
+    (call $lengthInitialContextEnter)
+    (if (i32.eq (local.get $feature) (i32.const 6))
+      (then (local.set $accepted (call $lengthResolutionResolve (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))))
+      (else
+        (local.set $accepted (i32.eq (call $lengthResolve (i32.add (local.get $pointer) (local.get $start)) (i32.sub (local.get $end) (local.get $start)))
+          (global.get $LENGTH_RESULT_PIXELS)))
+        (local.set $accepted (i32.and (local.get $accepted) (global.get $lengthUnitless)))))
+    (call $lengthInitialContextLeave)
+    (global.set $mediaNumber (global.get $lengthPixels))
+    (local.get $accepted))
+
+  ;; The result of comparing range feature $feature with $value, on its
+  ;; left when $featureLeft, else on its right. A size comparison enters
+  ;; the record of the viewport conditions.
+  (func $mediaRangeCompare (param $feature i32) (param $featureLeft i32) (param $operator i32) (param $value f64) (result i32)
+    (local $actual f64) (local $result i32)
+    (local.set $actual (call $mediaRangeActual (local.get $feature)))
+    (local.set $result
+      (if (result i32) (local.get $featureLeft)
+        (then (call $mediaCompare (local.get $actual) (local.get $value) (local.get $operator)))
+        (else (call $mediaCompare (local.get $value) (local.get $actual) (local.get $operator)))))
+    (if (i32.ge_u (local.get $feature) (i32.const 6)) (then (return (local.get $result))))
+    (call $conditionViewport (local.get $feature) (local.get $featureLeft) (local.get $operator) (local.get $value) (local.get $result)))
+
+  ;; A resolution feature with the value [valueStart, valueEnd) after a
+  ;; colon: 1 or 0, or -1 for another name or an invalid value.
+  (func $mediaResolutionFeature (param $pointer i32) (param $nameStart i32) (param $nameEnd i32)
+    (param $valueStart i32) (param $valueEnd i32) (result i32)
+    (local $feature i32) (local $operator i32)
+    (local.set $operator (i32.const 5))
+    (local.set $feature (call $mediaRangeFeature (local.get $pointer) (local.get $nameStart) (local.get $nameEnd)))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03604900) (i32.const 14))
+      (then (local.set $feature (i32.const 6)) (local.set $operator (i32.const 4))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03604910) (i32.const 14))
+      (then (local.set $feature (i32.const 6)) (local.set $operator (i32.const 2))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03604940) (i32.const 30))
+      (then (local.set $feature (i32.const 7)) (local.set $operator (i32.const 4))))
+    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03604960) (i32.const 30))
+      (then (local.set $feature (i32.const 7)) (local.set $operator (i32.const 2))))
+    (if (i32.lt_u (local.get $feature) (i32.const 6)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $mediaRangeValue (local.get $feature) (local.get $pointer) (local.get $valueStart) (local.get $valueEnd)))
+      (then (return (i32.const -1))))
+    (call $mediaRangeCompare (local.get $feature) (i32.const 1) (local.get $operator) (global.get $mediaNumber)))
+
   ;; Comparison codes: 1 <, 2 <=, 3 >, 4 >=, 5 =.
   (global $mediaOperatorEnd (mut i32) (i32.const 0))
   (func $mediaOperator (param $pointer i32) (param $start i32) (param $end i32) (result i32)
@@ -158,8 +246,8 @@
     (local $operator i32)
     (local $secondOperator i32)
     (local $dimension i32)
-    (local $firstValue f64)
-    (local $viewportValue f64)
+    (local $firstStart i32)
+    (local $firstEnd i32)
     (local $firstResult i32)
     (local.set $start (call $mediaTrim (local.get $pointer) (local.get $start) (local.get $end)))
     (local.set $end (global.get $mediaTrimEnd))
@@ -278,27 +366,23 @@
             (if (call $mediaWordIs (local.get $pointer) (local.get $valueStart) (local.get $valueEnd) (i32.const 0x03605be8) (i32.const 4))
               (then (return (i32.eqz (global.get $mediaPointerAccuracy)))))
             (return (i32.const -1))))
-        (return (i32.const -1))))
+        (return (call $mediaResolutionFeature (local.get $pointer) (local.get $nameStart) (local.get $nameEnd)
+          (local.get $valueStart) (local.get $valueEnd)))))
 
     ;; Range syntax. A min-/max- prefixed feature is invalid here.
     (local.set $operator (call $mediaOperator (local.get $pointer) (local.get $separator) (local.get $end)))
     (if (i32.eqz (local.get $operator)) (then (return (i32.const -1))))
     (local.set $valueStart (call $mediaTrim (local.get $pointer) (global.get $mediaOperatorEnd) (local.get $end)))
     (local.set $valueEnd (global.get $mediaTrimEnd))
-    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605914) (i32.const 5))
+    (local.set $dimension (call $mediaRangeFeature (local.get $pointer) (local.get $nameStart) (local.get $nameEnd)))
+    (if (local.get $dimension)
       (then
-        (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
-        (return (call $conditionViewport (i32.const 1) (i32.const 1) (local.get $operator) (global.get $mediaNumber)
-          (call $mediaCompare (global.get $mediaViewportWidth) (global.get $mediaNumber) (local.get $operator))))))
-    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605934) (i32.const 6))
-      (then
-        (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
-        (return (call $conditionViewport (i32.const 2) (i32.const 1) (local.get $operator) (global.get $mediaNumber)
-          (call $mediaCompare (global.get $mediaViewportHeight) (global.get $mediaNumber) (local.get $operator))))))
+        (if (i32.eqz (call $mediaRangeValue (local.get $dimension) (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+        (return (call $mediaRangeCompare (local.get $dimension) (i32.const 1) (local.get $operator) (global.get $mediaNumber)))))
 
-    ;; Value-first range: value <op> width|height [<op> value].
-    (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $nameStart) (local.get $nameEnd))) (then (return (i32.const -1))))
-    (local.set $firstValue (global.get $mediaNumber))
+    ;; Value-first range: value <op> feature [<op> value].
+    (local.set $firstStart (local.get $nameStart))
+    (local.set $firstEnd (local.get $nameEnd))
     (local.set $nameStart (local.get $valueStart))
     (local.set $nameEnd (local.get $nameStart))
     (block $foundNameEnd
@@ -314,20 +398,12 @@
                 (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 61))))))
         (local.set $nameEnd (i32.add (local.get $nameEnd) (i32.const 1)))
         (br $scanNameEnd)))
-    (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605914) (i32.const 5))
-      (then
-        (local.set $dimension (i32.const 1))
-        (local.set $viewportValue (global.get $mediaViewportWidth)))
-      (else
-        (if (call $mediaWordIs (local.get $pointer) (local.get $nameStart) (local.get $nameEnd) (i32.const 0x03605934) (i32.const 6))
-          (then
-            (local.set $dimension (i32.const 2))
-            (local.set $viewportValue (global.get $mediaViewportHeight))))))
+    (local.set $dimension (call $mediaRangeFeature (local.get $pointer) (local.get $nameStart) (local.get $nameEnd)))
     (if (i32.eqz (local.get $dimension)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $mediaRangeValue (local.get $dimension) (local.get $pointer) (local.get $firstStart) (local.get $firstEnd))) (then (return (i32.const -1))))
     ;; While recording, the second comparison evaluates even when the
     ;; first fails, so that its threshold enters the record.
-    (local.set $firstResult (call $conditionViewport (local.get $dimension) (i32.const 0) (local.get $operator) (local.get $firstValue)
-      (call $mediaCompare (local.get $firstValue) (local.get $viewportValue) (local.get $operator))))
+    (local.set $firstResult (call $mediaRangeCompare (local.get $dimension) (i32.const 0) (local.get $operator) (global.get $mediaNumber)))
     (if (i32.and (i32.eqz (local.get $firstResult)) (i32.eqz (global.get $conditionMediaWalk)))
       (then (return (i32.const 0))))
     (local.set $secondOperator (call $mediaOperator (local.get $pointer) (local.get $nameEnd) (local.get $end)))
@@ -338,18 +414,17 @@
         (return (i32.const -1))))
     (local.set $valueStart (call $mediaTrim (local.get $pointer) (global.get $mediaOperatorEnd) (local.get $end)))
     (local.set $valueEnd (global.get $mediaTrimEnd))
-    (if (i32.eqz (call $mediaLengthValue (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
+    (if (i32.eqz (call $mediaRangeValue (local.get $dimension) (local.get $pointer) (local.get $valueStart) (local.get $valueEnd))) (then (return (i32.const -1))))
     (i32.and (local.get $firstResult)
-      (call $conditionViewport (local.get $dimension) (i32.const 1) (local.get $secondOperator) (global.get $mediaNumber)
-        (call $mediaCompare (local.get $viewportValue) (global.get $mediaNumber) (local.get $secondOperator)))))
+      (call $mediaRangeCompare (local.get $dimension) (i32.const 1) (local.get $secondOperator) (global.get $mediaNumber))))
 
   ;; A feature in a boolean context, [$start, $end) its trimmed name: 1 or
   ;; 0, or -1 for a feature that is unknown or not implemented.
   (func $mediaBooleanFeature (param $pointer i32) (param $start i32) (param $end i32) (result i32)
-    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605914) (i32.const 5))
-      (then (return (f64.ne (global.get $mediaViewportWidth) (f64.const 0)))))
-    (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605934) (i32.const 6))
-      (then (return (f64.ne (global.get $mediaViewportHeight) (f64.const 0)))))
+    (local $feature i32)
+    (local.set $feature (call $mediaRangeFeature (local.get $pointer) (local.get $start) (local.get $end)))
+    (if (local.get $feature)
+      (then (return (f64.ne (call $mediaRangeActual (local.get $feature)) (f64.const 0)))))
     (if (call $mediaWordIs (local.get $pointer) (local.get $start) (local.get $end) (i32.const 0x03605978) (i32.const 22))
       (then (return (i32.ne (global.get $mediaReducedMotion) (i32.const 0)))))
     (if (i32.or
@@ -774,7 +849,11 @@
               (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $end) (i32.const 1)))) (i32.const 41))))
           (else (i32.const 0)))
       (then
-        (return (call $selectorCompileValidate (local.get $pointer) (i32.add (local.get $start) (i32.const 9)) (i32.sub (local.get $end) (i32.const 1))))))
+        ;; A selector with an unknown -webkit- pseudo-element is valid, but
+        ;; not supported (CSS Conditional 4 §2.1).
+        (return (i32.and
+          (call $selectorCompileValidate (local.get $pointer) (i32.add (local.get $start) (i32.const 9)) (i32.sub (local.get $end) (i32.const 1)))
+          (i32.eqz (global.get $selectorUnknownWebkit))))))
     (i32.const 0))
 
   (func (export "supports_condition") (param $pointer i32) (param $length i32) (result i32)
@@ -786,9 +865,10 @@
   ;; CSS property name to IDL name in a transient buffer; length in
   ;; $cascadeIdlLength. Custom properties are copied verbatim. A -webkit-
   ;; name takes its webkit-cased attribute (CSSOM 6.7.1): -webkit-box-orient
-  ;; is webkitBoxOrient. A legacy name alias (CSS Cascade 5, 3.2: grid-gap,
+  ;; is webkitBoxOrient. A legacy name alias (CSS Cascade 5, 3.1: grid-gap,
   ;; grid-row-gap, grid-column-gap; color-adjust, which Firefox and Safari
-  ;; take for print-color-adjust) is the property it aliases.
+  ;; take for print-color-adjust; the -webkit- names of
+  ;; $cascadeWebkitAlias) is the property it aliases.
   (global $cascadeIdlLength (mut i32) (i32.const 0))
   (func $cascadeIdlName (param $pointer i32) (param $start i32) (param $end i32) (result i32)
     (local $output i32)
@@ -823,14 +903,71 @@
         (br $bytes)))
     (global.set $cascadeIdlLength (local.get $write))
     (if (i32.and (i32.gt_u (local.get $write) (i32.const 7))
-          (i32.eq (i32.load8_u (local.get $output)) (i32.const 87)))
+          (i32.eq (i32.or (i32.load8_u (local.get $output)) (i32.const 32)) (i32.const 119)))
       (then
         (if (call $stringsEqual (local.get $output) (i32.const 6) (i32.const 0x036eaacc) (i32.const 6))
-          (then (i32.store8 (local.get $output) (i32.const 119))))))
+          (then (i32.store8 (local.get $output) (i32.const 119))))
+        (if (call $stringsEqual (local.get $output) (i32.const 6) (i32.const 0x036db000) (i32.const 6))
+          (then (return (call $cascadeWebkitAlias (local.get $output)))))))
     (local.set $output (call $cascadeLegacyAlias (local.get $output) (i32.const 0x036078f0) (i32.const 13) (i32.const 0x0360790f) (i32.const 9)))
     (local.set $output (call $cascadeLegacyAlias (local.get $output) (i32.const 0x036078fd) (i32.const 10) (i32.const 0x03607918) (i32.const 6)))
     (local.set $output (call $cascadeLegacyAlias (local.get $output) (i32.const 0x03607907) (i32.const 7) (i32.const 0x0360791e) (i32.const 3)))
     (call $cascadeLegacyAlias (local.get $output) (i32.const 0x03607921) (i32.const 11) (i32.const 0x0360792c) (i32.const 16)))
+
+  ;; The -webkit- legacy name aliases (Compatibility Standard §3.4.1; CSS
+  ;; UI 4 §6.1 and §7.2, user-select and appearance): the IDL names of the
+  ;; properties, length-prefixed. mask-border, which is no property here,
+  ;; has no alias.
+  (data (i32.const 0x036db000) "webkit")
+  (data (i32.const 0x036db010)
+    "\0calignContent\0aalignItems\09alignSelf\09animation\0eanimationDelay\12animationDirection\11animationDuration"
+    "\11animationFillMode\17animationIterationCount\0danimationName\12animationPlayState\17animationTimingFunction"
+    "\0aappearance\12backfaceVisibility\0ebackgroundClip\10backgroundOrigin\0ebackgroundSize\16borderBottomLeftRadius"
+    "\17borderBottomRightRadius\0cborderRadius\13borderTopLeftRadius\14borderTopRightRadius\09boxShadow\09boxSizing\06filter"
+    "\04flex\09flexBasis\0dflexDirection\08flexFlow\08flexGrow\0aflexShrink\08flexWrap\0ejustifyContent\04mask\08maskClip"
+    "\0dmaskComposite\09maskImage\0amaskOrigin\0cmaskPosition\0amaskRepeat\08maskSize\05order\0bperspective"
+    "\11perspectiveOrigin\09transform\0ftransformOrigin\0etransformStyle\0atransition\0ftransitionDelay\12transitionDuration"
+    "\12transitionProperty\18transitionTimingFunction\0auserSelect\0etextSizeAdjust\00")
+  ;; The property that the IDL name at $output ($cascadeIdlLength bytes,
+  ;; "webkit" first) aliases, in the same bytes; $output itself for no
+  ;; alias.
+  (func $cascadeWebkitAlias (param $output i32) (result i32)
+    (local $name i32) (local $length i32) (local $first i32) (local $entry i32)
+    (local.set $name (i32.add (local.get $output) (i32.const 6)))
+    (local.set $length (i32.sub (global.get $cascadeIdlLength) (i32.const 6)))
+    (local.set $first (i32.load8_u (local.get $name)))
+    (if (i32.ge_u (i32.sub (local.get $first) (i32.const 65)) (i32.const 26)) (then (return (local.get $output))))
+    (i32.store8 (local.get $name) (i32.or (local.get $first) (i32.const 32)))
+    (local.set $entry (i32.const 0x036db010))
+    (block $done (loop $names
+      (br_if $done (i32.eqz (i32.load8_u (local.get $entry))))
+      (if (call $stringsEqual (local.get $name) (local.get $length) (i32.add (local.get $entry) (i32.const 1)) (i32.load8_u (local.get $entry)))
+        (then
+          (global.set $cascadeIdlLength (local.get $length))
+          (return (local.get $name))))
+      (local.set $entry (i32.add (local.get $entry) (i32.add (i32.load8_u (local.get $entry)) (i32.const 1))))
+      (br $names)))
+    (i32.store8 (local.get $name) (local.get $first))
+    (local.get $output))
+  ;; The property that the CSS name [$pointer, +$length), in any case,
+  ;; names in a value (transition-property, will-change): the name without
+  ;; -webkit- for an alias, else the name; its length in
+  ;; $cascadeAliasLength.
+  (global $cascadeAliasLength (mut i32) (i32.const 0))
+  (func $cascadeAliasedName (param $pointer i32) (param $length i32) (result i32)
+    (local $idl i32)
+    (global.set $cascadeAliasLength (local.get $length))
+    (if (i32.le_u (local.get $length) (i32.const 8)) (then (return (local.get $pointer))))
+    ;; "-webkit-" with bit 5 set.
+    (if (i64.ne (i64.or (i64.load align=1 (local.get $pointer)) (i64.const 0x2020202020202020)) (i64.const 0x2d74696b6265772d))
+      (then (return (local.get $pointer))))
+    (local.set $idl (call $cascadeIdlName (call $cssPropertyNameLower (local.get $pointer) (local.get $length)) (i32.const 0) (local.get $length)))
+    (if (i32.gt_u (global.get $cascadeIdlLength) (i32.const 6))
+      (then
+        (if (call $stringsEqual (local.get $idl) (i32.const 6) (i32.const 0x036db000) (i32.const 6))
+          (then (return (local.get $pointer))))))
+    (global.set $cascadeAliasLength (i32.sub (local.get $length) (i32.const 8)))
+    (i32.add (local.get $pointer) (i32.const 8)))
 
   ;; The IDL name at $output ($cascadeIdlLength bytes), or [$target,
   ;; +$targetLength) in its place when it is the alias [$alias,
@@ -864,7 +1001,7 @@
     (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036d8150) (i32.const 9) (i32.const 0)) (then (return (i32.const 1))))
     (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036d8160) (i32.const 9) (i32.const 0)) (then (return (i32.const 1))))
     (if (call $selectorStringEqual (local.get $pointer) (local.get $length) (i32.const 0x036c3620) (i32.const 7) (i32.const 0)) (then (return (i32.const 1))))
-    (i32.const 0))
+    (call $allNamed (local.get $pointer) (local.get $length)))
 
   ;; Layer registry entries: 0 origin, 4 name offset (plan arena), 8 name
   ;; length, 12 order. The order of a named layer is its registration index

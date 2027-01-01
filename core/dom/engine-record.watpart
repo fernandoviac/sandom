@@ -434,6 +434,8 @@
       (then (return (global.get $ENGINE_SIZE_TAG_MAX_CONTENT))))
     (if (call $engineSlotIsString (local.get $slot) (i32.const 0x03606bf4) (i32.const 11))
       (then (return (global.get $ENGINE_SIZE_TAG_FIT_CONTENT))))
+    (if (call $engineSlotIsString (local.get $slot) (i32.const 0x036d4040) (i32.const 7))
+      (then (return (global.get $ENGINE_SIZE_TAG_CONTENT))))
     (global.get $ENGINE_SIZE_TAG_AUTO))
   ;; The program of the calc-size() that $engineSizeTag read, or 0.
   (global $engineSizeCalcProgram (mut f64) (f64.const 0))
@@ -681,14 +683,67 @@
   (func $engineOverflowScrolls (param $axis i32) (result i32)
     (i32.and (i32.ne (local.get $axis) (i32.const 0)) (i32.ne (local.get $axis) (i32.const 2))))
 
+  ;; The word of an alignment keyword slot, past safe or unsafe (CSS Box
+  ;; Alignment 3 §4.4), and that overflow alignment: 0 none, 1 safe,
+  ;; 2 unsafe. Returns 0 for a slot that is not a keyword.
+  (global $engineAlignmentWord (mut i32) (i32.const 0))
+  (global $engineAlignmentWordLength (mut i32) (i32.const 0))
+  (global $engineAlignmentOverflow (mut i32) (i32.const 0))
+  (func $engineAlignmentRead (param $slot i32) (result i32)
+    (global.set $engineAlignmentOverflow (i32.const 0))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return (i32.const 0))))
+    (global.set $engineAlignmentWord (call $engineSlotText (local.get $slot)))
+    (global.set $engineAlignmentWordLength (i32.load offset=56 (local.get $slot)))
+    (if (call $engineAlignmentPrefix (i32.const 0x036ffe10) (i32.const 5))
+      (then (global.set $engineAlignmentOverflow (i32.const 1)))
+      (else (if (call $engineAlignmentPrefix (i32.const 0x036ffe18) (i32.const 7))
+        (then (global.set $engineAlignmentOverflow (i32.const 2))))))
+    ;; flex-start and flex-end are flow-start and flow-end.
+    (if (call $stringsEqual (global.get $engineAlignmentWord) (i32.const 5) (i32.const 0x036daa60) (i32.const 5))
+      (then (global.set $engineAlignmentWord
+        (select (i32.const 0x036daa00) (i32.const 0x036daa68) (i32.eq (global.get $engineAlignmentWordLength) (i32.const 10))))))
+    (i32.const 1))
+  (func $engineAlignmentPrefix (param $prefix i32) (param $length i32) (result i32)
+    (if (i32.le_u (global.get $engineAlignmentWordLength) (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $stringsEqual (global.get $engineAlignmentWord) (local.get $length) (local.get $prefix) (local.get $length)))
+      (then (return (i32.const 0))))
+    (global.set $engineAlignmentWord (i32.add (global.get $engineAlignmentWord) (local.get $length)))
+    (global.set $engineAlignmentWordLength (i32.sub (global.get $engineAlignmentWordLength) (local.get $length)))
+    (i32.const 1))
+  (func $engineAlignmentIs (param $text i32) (param $length i32) (result i32)
+    (call $stringsEqual (global.get $engineAlignmentWord) (global.get $engineAlignmentWordLength) (local.get $text) (local.get $length)))
+  ;; Adds the overflow alignment of the last value read to
+  ;; NODE_ALIGN_OVERFLOW: bit $safe or bit $unsafe.
+  (func $engineAlignmentOverflowStore (param $safe i32) (param $unsafe i32)
+    (if (global.get $engineAlignmentOverflow)
+      (then (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_ALIGN_OVERFLOW)
+        (i32.or (call $engineLoadU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_ALIGN_OVERFLOW))
+          (select (local.get $safe) (local.get $unsafe) (i32.eq (global.get $engineAlignmentOverflow) (i32.const 1))))))))
+
   ;; An align-items, align-self, justify-items or justify-self keyword's
   ;; ALIGN_* byte (engine-constants.watpart): the keyword's index in the run
-  ;; at 0x036eab00 picks its byte in the run at 0x036eab60.
+  ;; at 0x036eab00 picks its byte in the run at 0x036eab60. last baseline
+  ;; has a safe fallback alignment, self-end (§4.2).
   (func $engineAlignByte (param $slot i32) (param $default i32) (result i32)
     (local $index i32)
-    (local.set $index (call $engineKeywordIndex (local.get $slot) (i32.const 0x036eab00)))
+    (if (i32.eqz (call $engineAlignmentRead (local.get $slot))) (then (return (local.get $default))))
+    (if (call $engineAlignmentIs (i32.const 0x036ffe38) (i32.const 13))
+      (then
+        (global.set $engineAlignmentOverflow (i32.const 1))
+        (return (global.get $ENGINE_ALIGN_LAST_BASELINE))))
+    (local.set $index (call $engineKeywordTextIndex (global.get $engineAlignmentWord) (global.get $engineAlignmentWordLength) (i32.const 0x036eab00)))
     (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (local.get $default))))
     (i32.load8_u (i32.add (i32.const 0x036eab60) (local.get $index))))
+  ;; On the inline axis of a horizontal writing mode baseline takes its
+  ;; fallback alignment, safe self-start, and last baseline safe self-end.
+  (func $engineJustifySelfByte (param $slot i32) (result i32)
+    (local $byte i32)
+    (local.set $byte (call $engineAlignByte (local.get $slot) (i32.const 0)))
+    (if (i32.eq (local.get $byte) (global.get $ENGINE_ALIGN_LAST_BASELINE)) (then (return (global.get $ENGINE_ALIGN_SELF_END))))
+    (if (i32.ne (local.get $byte) (global.get $ENGINE_ALIGN_BASELINE)) (then (return (local.get $byte))))
+    (global.set $engineAlignmentOverflow (i32.const 1))
+    (global.get $ENGINE_ALIGN_SELF_START))
 
   ;; justify-items: a legacy value ("legacy left", "legacy right", "legacy
   ;; center", the computed forms) is its side's ALIGN_* byte with
@@ -700,35 +755,29 @@
     (local.set $index (call $engineKeywordIndex (local.get $slot) (i32.const 0x036eab90)))
     (if (i32.ge_s (local.get $index) (i32.const 0))
       (then (return (i32.load8_u (i32.add (i32.const 0x036eabb8) (local.get $index))))))
-    (call $engineAlignByte (local.get $slot) (i32.const 0)))
+    (call $engineJustifySelfByte (local.get $slot)))
 
   ;; The index of a content alignment keyword slot in the keyword run at
-  ;; $run, past a safe or unsafe overflow keyword (CSS Align 3 §4.4), which
-  ;; these flex and grid alignments do not apply; -1 when not a keyword.
+  ;; $run, -1 when not a keyword. baseline takes its fallback alignment,
+  ;; start, and last baseline safe end (CSS Box Alignment 3 §5.3).
   (func $engineContentPositionIndex (param $slot i32) (param $run i32) (result i32)
-    (local $text i32) (local $length i32)
-    (if (i32.eqz (local.get $slot)) (then (return (i32.const -1))))
-    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return (i32.const -1))))
-    (local.set $text (call $engineSlotText (local.get $slot)))
-    (local.set $length (i32.load offset=56 (local.get $slot)))
-    (if (i32.and (i32.gt_u (local.get $length) (i32.const 5))
-          (call $stringsEqual (local.get $text) (i32.const 5) (i32.const 0x036ffe10) (i32.const 5)))
+    (if (i32.eqz (call $engineAlignmentRead (local.get $slot))) (then (return (i32.const -1))))
+    (if (call $engineAlignmentIs (i32.const 0x036ffe20) (i32.const 8)) (then (return (i32.const 1))))
+    (if (call $engineAlignmentIs (i32.const 0x036ffe38) (i32.const 13))
       (then
-        (local.set $text (i32.add (local.get $text) (i32.const 5)))
-        (local.set $length (i32.sub (local.get $length) (i32.const 5)))))
-    (if (i32.and (i32.gt_u (local.get $length) (i32.const 7))
-          (call $stringsEqual (local.get $text) (i32.const 7) (i32.const 0x036ffe18) (i32.const 7)))
-      (then
-        (local.set $text (i32.add (local.get $text) (i32.const 7)))
-        (local.set $length (i32.sub (local.get $length) (i32.const 7)))))
-    (call $engineKeywordTextIndex (local.get $text) (local.get $length) (local.get $run)))
+        (global.set $engineAlignmentOverflow (i32.const 1))
+        (return (i32.const 3))))
+    (call $engineKeywordTextIndex (global.get $engineAlignmentWord) (global.get $engineAlignmentWordLength) (local.get $run)))
 
+  ;; justify-content and align-content of a grid container: JUSTIFY_START to
+  ;; JUSTIFY_SPACE_EVENLY, JUSTIFY_LEFT and JUSTIFY_RIGHT, and $default for
+  ;; normal and stretch.
   (func $engineJustifyByte (param $slot i32) (param $default i32) (result i32)
     (local $index i32)
-    (if (call $engineSlotIsString (local.get $slot) (i32.const 0x036eab80) (i32.const 13))
-      (then (return (i32.const 2))))
-    (local.set $index (call $engineContentPositionIndex (local.get $slot) (i32.const 0x03606d10)))
-    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (local.get $default))))
+    (local.set $index (call $engineContentPositionIndex (local.get $slot) (i32.const 0x036ea800)))
+    (if (i32.or (i32.lt_s (local.get $index) (i32.const 0)) (i32.eq (i32.shr_u (local.get $index) (i32.const 1)) (i32.const 4)))
+      (then (return (local.get $default))))
+    (if (i32.ge_u (local.get $index) (i32.const 10)) (then (return (i32.sub (local.get $index) (i32.const 1)))))
     (i32.load8_u (i32.add (i32.const 0x03606d70) (local.get $index))))
 
   ;; justify-content of a flex container: the keyword's byte in the run at
@@ -739,9 +788,10 @@
   ;; are JUSTIFY_START to JUSTIFY_SPACE_BETWEEN.
   (func $engineFlexJustifyByte (result i32)
     (local $index i32)
+    (global.set $engineAlignmentOverflow (i32.const 0))
     (if (call $engineLegacyBox)
       (then (return (call $engineLegacyKeyword (i32.const 0x036ea940) (i32.const 13) (i32.const 0x036ea9a0)))))
-    (local.set $index (call $engineKeywordIndex (call $engineScalar (i32.const 0x03607130) (i32.const 14)) (i32.const 0x036ea800)))
+    (local.set $index (call $engineContentPositionIndex (call $engineScalar (i32.const 0x03607130) (i32.const 14)) (i32.const 0x036ea800)))
     (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
     (i32.load8_u (i32.add (i32.const 0x036ea870) (local.get $index))))
 
@@ -752,9 +802,8 @@
   ;; has one line.
   (func $engineFlexAlignContentByte (result i32)
     (local $index i32)
+    (global.set $engineAlignmentOverflow (i32.const 0))
     (if (call $engineLegacyBox) (then (return (i32.const 6))))
-    (if (call $engineScalarIs (i32.const 0x036071a0) (i32.const 12) (i32.const 0x036eab80) (i32.const 13))
-      (then (return (i32.const 2))))
     (local.set $index (call $engineContentPositionIndex (call $engineScalar (i32.const 0x036071a0) (i32.const 12)) (i32.const 0x03606d10)))
     (if (i32.or (i32.lt_s (local.get $index) (i32.const 0)) (i32.ge_s (local.get $index) (i32.const 8)))
       (then (return (i32.const 6))))
@@ -766,45 +815,25 @@
   ;; else the alignment position in the low bits (1 start, 2 center, 3 end)
   ;; with 4 for safe and 8 for unsafe overflow alignment. The distributed
   ;; values take their fallbacks: space-between and stretch start,
-  ;; space-around and space-evenly safe center. first baseline and
-  ;; baseline align at the start, last baseline at the end. Layout reads
+  ;; space-around and space-evenly safe center. baseline
+  ;; aligns at the start, last baseline at the end. Layout reads
   ;; it as BLOCK_ALIGN_* ($blockAlignContent).
   (func $engineBlockAlignContentByte (result i32)
-    (local $slot i32) (local $text i32) (local $length i32) (local $overflow i32) (local $index i32)
-    (local.set $slot (call $engineScalar (i32.const 0x036071a0) (i32.const 12)))
-    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
-    (if (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)) (then (return (i32.const 0))))
-    (local.set $text (call $engineSlotText (local.get $slot)))
-    (local.set $length (i32.load offset=56 (local.get $slot)))
-    (if (i32.and (i32.gt_u (local.get $length) (i32.const 5))
-          (call $stringsEqual (local.get $text) (i32.const 5) (i32.const 0x036ffe10) (i32.const 5)))
-      (then
-        (local.set $overflow (i32.const 4))
-        (local.set $text (i32.add (local.get $text) (i32.const 5)))
-        (local.set $length (i32.sub (local.get $length) (i32.const 5)))))
-    (if (i32.and (i32.gt_u (local.get $length) (i32.const 7))
-          (call $stringsEqual (local.get $text) (i32.const 7) (i32.const 0x036ffe18) (i32.const 7)))
-      (then
-        (local.set $overflow (i32.const 8))
-        (local.set $text (i32.add (local.get $text) (i32.const 7)))
-        (local.set $length (i32.sub (local.get $length) (i32.const 7)))))
-    (if (i32.or (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x036ffe20) (i32.const 8))
-          (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x036ffe28) (i32.const 14)))
-      (then (return (i32.const 1))))
-    (if (call $stringsEqual (local.get $text) (local.get $length) (i32.const 0x036ffe38) (i32.const 13))
-      (then (return (i32.const 3))))
-    (local.set $index (call $engineKeywordTextIndex (local.get $text) (local.get $length) (i32.const 0x03606d10)))
+    (local $index i32)
+    (if (i32.eqz (call $engineAlignmentRead (call $engineScalar (i32.const 0x036071a0) (i32.const 12)))) (then (return (i32.const 0))))
+    (if (call $engineAlignmentIs (i32.const 0x036ffe20) (i32.const 8)) (then (return (i32.const 1))))
+    (if (call $engineAlignmentIs (i32.const 0x036ffe38) (i32.const 13)) (then (return (i32.const 3))))
+    (local.set $index (call $engineKeywordTextIndex (global.get $engineAlignmentWord) (global.get $engineAlignmentWordLength) (i32.const 0x03606d10)))
     (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
     (local.set $index (i32.load8_u (i32.add (i32.const 0x036ffe48) (local.get $index))))
     (if (i32.eqz (local.get $index)) (then (return (i32.const 0))))
     ;; An explicit overflow keyword replaces a fallback's safe.
-    (if (local.get $overflow)
-      (then (return (i32.or (i32.and (local.get $index) (i32.const 3)) (local.get $overflow)))))
+    (if (global.get $engineAlignmentOverflow)
+      (then (return (i32.or (i32.and (local.get $index) (i32.const 3)) (i32.shl (global.get $engineAlignmentOverflow) (i32.const 2))))))
     (local.get $index))
   (data (i32.const 0x036ffe10) "safe ")
   (data (i32.const 0x036ffe18) "unsafe ")
   (data (i32.const 0x036ffe20) "baseline")
-  (data (i32.const 0x036ffe28) "first baseline")
   (data (i32.const 0x036ffe38) "last baseline")
   ;; The block alignment of each keyword of the run at 0x03606d10.
   (data (i32.const 0x036ffe48) "\01\01\03\03\02\01\06\06\00\01")
@@ -1009,7 +1038,7 @@
     (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
     (i32.load8_u (i32.add (i32.const 0x036eb3c0) (local.get $index))))
   (data (i32.const 0x036eb360) "\04auto\05avoid\06always\03all\0aavoid-page\04page\04left\05right\05recto\05verso\0cavoid-column\06column\00")
-  (data (i32.const 0x036eb3c0) "\00\01\02\02\01\02\03\04\04\03\06\05")
+  (data (i32.const 0x036eb3c0) "\00\01\02\02\07\02\03\04\04\03\06\05")
 
   ;; orphans and widows: a positive integer, at most 255 in the record;
   ;; anything else keeps the initial value 2.
@@ -1307,7 +1336,7 @@
     (local $nativeControl i32)
     (local $menulist i32)
     (local $language i32)
-    (local $breakClear i32)
+    (local $breakClear i32) (local $overflowMarker i32)
     (local $chevron i32)
     (local $control i32) (local $fieldHost i32)
     (call $slotReconcilePending)
@@ -1510,6 +1539,10 @@
         (global.set $engineStoreRecord (global.get $computedCurrent))
         (local.set $breakClear (i32.add (i32.const 1)
           (call $engineKeywordIndex (call $engineScalar (i32.const 0x03606e40) (i32.const 5)) (i32.const 0x03606e50))))))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then
+        (global.set $engineStoreRecord (global.get $computedCurrent))
+        (local.set $overflowMarker (call $engineContainerMarker (local.get $node)))))
     (global.set $engineStoreRecord (call $engineScratchRecord (global.get $computedCurrent) (i32.const 1)))
     (local.set $display (global.get $ENGINE_DISPLAY_TEXT))
     (if (i32.or (i32.eq (local.get $kind) (i32.const 3)) (i32.eq (local.get $kind) (i32.const 10)))
@@ -1519,6 +1552,11 @@
     (call $engineWriteRecord (i32.const 0) (local.get $display) (local.get $flags))
     (call $engineFinishBox (local.get $kind) (i32.const 0) (local.get $sceneDisplay) (local.get $flags))
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_CLEAR) (local.get $breakClear))
+    (if (local.get $overflowMarker)
+      (then
+        (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_BEHAVIOR)
+          (i32.or (call $engineLoadU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_BEHAVIOR)) (global.get $ENGINE_TEXT_BEHAVIOR_ELLIPSIS)))
+        (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_OVERFLOW_STRING) (local.get $overflowMarker))))
     ;; Text records carry the color, style and thickness of their lines,
     ;; and their stroke.
     (if (i32.eq (local.get $display) (global.get $ENGINE_DISPLAY_TEXT))
@@ -2045,6 +2083,27 @@
     (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_INDENT_PERCENT) (f64.const 0))
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_INDENT_FLAGS) (i32.const 0)))
 
+  ;; The text-overflow value of the lowered store when it truncates
+  ;; (ellipsis or a <string>), or 0 for clip.
+  (func $engineTextOverflow (result i32)
+    (local $slot i32)
+    (local.set $slot (call $engineScalar (i32.const 0x03607470) (i32.const 12)))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (select (i32.const 0) (local.get $slot)
+      (call $engineSlotIsString (local.get $slot) (i32.const 0x03602741) (i32.const 4))))
+  ;; The text-overflow of the anonymous runs of element $node, whose store
+  ;; is lowered (NODE_TEXT_OVERFLOW_STRING): 0 unless the element clips its
+  ;; inline overflow and truncates its lines.
+  (func $engineContainerMarker (param $node i32) (result i32)
+    (local $slot i32)
+    (local.set $slot (call $engineTextOverflow))
+    (if (i32.eqz (local.get $slot)) (then (return (i32.const 0))))
+    (if (local.get $node) (then (if (call $engineOverflowPropagates (local.get $node)) (then (return (i32.const 0))))))
+    (call $engineResolveOverflow)
+    (if (i32.eqz (call $engineOverflowClips (global.get $engineOverflowX))) (then (return (i32.const 0))))
+    (i32.or (global.get $ENGINE_TEXT_OVERFLOW_OF_CONTAINER)
+      (call $textOverflowString (call $engineSlotText (local.get $slot)) (i32.load offset=56 (local.get $slot)))))
+
   ;; Completes a box record after $engineWriteRecord: text-paint fields clear
   ;; unless the box carries text (a text box, an inline formatting context,
   ;; or an inline, inline-block, inline-table, table-cell, or svg text
@@ -2211,11 +2270,7 @@
       (then
         (local.set $index (call $engineKeywordIndex (call $engineScalar (i32.const 0x03607c00) (i32.const 9)) (i32.const 0x03607c10)))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_OBJECT_FIT) (select (local.get $index) (i32.const 0) (i32.ge_s (local.get $index) (i32.const 0))))
-        ;; Engine percentage values use 50 for 50%, not the unit fraction 0.5.
-        (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_OBJECT_POSITION_X_TAG) (global.get $ENGINE_SIZE_TAG_PERCENT))
-        (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_OBJECT_POSITION_X) (f64.const 50))
-        (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_OBJECT_POSITION_Y_TAG) (global.get $ENGINE_SIZE_TAG_PERCENT))
-        (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_OBJECT_POSITION_Y) (f64.const 50))))
+        (call $objectPositionWrite (call $engineStore))))
     ;; An input type=image that shows its alternative text is a form
     ;; control, which Blink considers replaced: an auto width fits its
     ;; content at every display (LayoutBox::ShouldBeConsideredAsReplaced).
@@ -2562,8 +2617,10 @@
       (i32.or (call $engineScalarIs (i32.const 0x03607030) (i32.const 14) (i32.const 0x03607040) (i32.const 9))
         (call $engineScalarIs (i32.const 0x03607030) (i32.const 14) (i32.const 0x03607049) (i32.const 11))))
     ;; The shorthand expands into these same longhand slots, so a later
-    ;; longhand overrides only its own component. A color-less outline
-    ;; defaults to the element's computed currentColor. The style byte is 1
+    ;; longhand overrides only its own component. outline-color auto, its
+    ;; initial value, is the accent-color of the element with outline-style
+    ;; auto when the author gives one, else the current color (CSS UI 4
+    ;; §3.4). The style byte is 1
     ;; + the BORDER_STYLE_* position of a line style other than none, or
     ;; OUTLINE_STYLE_AUTO.
     (local.set $slot (call $engineScalar (i32.const 0x036e113c) (i32.const 12)))
@@ -2584,13 +2641,17 @@
         (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_OFFSET)
           (f64.nearest (call $engineZoomed (call $engineScalarTextNumber (i32.const 0x036d4180) (i32.const 13) (f64.const 0)))))
         (local.set $slot (call $engineScalar (i32.const 0x036e1148) (i32.const 12)))
-        (if (local.get $slot)
+        (if (if (result i32) (local.get $slot) (then (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4))) (else (i32.const 0)))
           (then (call $engineStoreColor (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (local.get $slot) (f64.const 1)))
           (else
-            (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (f64.load offset=40 (global.get $engineStoreRecord)))
-            (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (i32.const 4)) (f64.load offset=48 (global.get $engineStoreRecord)))
-            (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (i32.const 8)) (f64.load offset=56 (global.get $engineStoreRecord)))
-            (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (i32.const 12)) (f64.load offset=64 (global.get $engineStoreRecord)))))))
+            (local.set $slot (i32.add (global.get $engineStoreRecord)
+              (select (i32.const 184) (i32.const 40)
+                (i32.and (i32.eq (local.get $index) (global.get $ENGINE_OUTLINE_STYLE_AUTO))
+                  (i32.load offset=216 (global.get $engineStoreRecord))))))
+            (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (f64.load (local.get $slot)))
+            (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (i32.const 4)) (f64.load offset=8 (local.get $slot)))
+            (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (i32.const 8)) (f64.load offset=16 (local.get $slot)))
+            (call $engineStoreF32 (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_OUTLINE_COLOR) (i32.const 12)) (f64.load offset=24 (local.get $slot)))))))
     ;; The active option of a focused list box draws a ring inside its box
     ;; when the author gives it no outline (design/interaction.md, L1;
     ;; select-list-box.watpart $listBoxRing): 1px solid, in its text colour.
@@ -2641,12 +2702,16 @@
       (then
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_DIRECTION) (call $engineFlexDirectionIndex))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_JUSTIFY_CONTENT) (call $engineFlexJustifyByte))
+        (call $engineAlignmentOverflowStore (global.get $ENGINE_ALIGN_OVERFLOW_JUSTIFY_CONTENT_SAFE) (i32.const 0))
+        (global.set $engineAlignmentOverflow (i32.const 0))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_ALIGN_ITEMS)
           (if (result i32) (call $engineLegacyBox)
             (then (call $engineLegacyKeyword (i32.const 0x036ea950) (i32.const 14) (i32.const 0x036ea9c0)))
             (else (call $engineAlignByte (call $engineScalar (i32.const 0x03607140) (i32.const 10)) (i32.const 0)))))
+        (call $engineAlignmentOverflowStore (global.get $ENGINE_ALIGN_OVERFLOW_ALIGN_ITEMS_SAFE) (i32.const 0))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_WRAP) (call $engineFlexWrapByte))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_ALIGN_CONTENT) (call $engineFlexAlignContentByte))
+        (call $engineAlignmentOverflowStore (global.get $ENGINE_ALIGN_OVERFLOW_ALIGN_CONTENT_SAFE) (i32.const 0))
         (call $engineWriteGap (i32.const 0x03607170) (i32.const 6) (global.get $ENGINE_LAYOUT_NODE_OFFSET_ROW_GAP) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_ROW_GAP_PERCENTAGE))
         (call $engineWriteGap (i32.const 0x03607180) (i32.const 9) (global.get $ENGINE_LAYOUT_NODE_OFFSET_COLUMN_GAP) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_COLUMN_GAP_PERCENTAGE))))
     ;; Grid containers.
@@ -2656,12 +2721,17 @@
         (call $engineWriteGap (i32.const 0x03607180) (i32.const 9) (global.get $ENGINE_LAYOUT_NODE_OFFSET_COLUMN_GAP) (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_COLUMN_GAP_PERCENTAGE))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_ALIGN_ITEMS)
           (call $engineAlignByte (call $engineScalar (i32.const 0x03607140) (i32.const 10)) (i32.const 0)))
+        (call $engineAlignmentOverflowStore (global.get $ENGINE_ALIGN_OVERFLOW_ALIGN_ITEMS_SAFE) (i32.const 0))
+        (global.set $engineAlignmentOverflow (i32.const 0))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_JUSTIFY_ITEMS)
           (call $engineJustifyItemsByte (call $engineScalar (i32.const 0x03607190) (i32.const 12))))
+        (call $engineAlignmentOverflowStore (global.get $ENGINE_ALIGN_OVERFLOW_JUSTIFY_ITEMS_SAFE) (i32.const 0))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_JUSTIFY_CONTENT)
           (call $engineJustifyByte (call $engineScalar (i32.const 0x03607130) (i32.const 14)) (i32.const 6)))
+        (call $engineAlignmentOverflowStore (global.get $ENGINE_ALIGN_OVERFLOW_JUSTIFY_CONTENT_SAFE) (i32.const 0))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_ALIGN_CONTENT)
           (call $engineJustifyByte (call $engineScalar (i32.const 0x036071a0) (i32.const 12)) (i32.const 6)))
+        (call $engineAlignmentOverflowStore (global.get $ENGINE_ALIGN_OVERFLOW_ALIGN_CONTENT_SAFE) (i32.const 0))
         (local.set $index (call $engineKeywordIndex (call $engineScalar (i32.const 0x036071b0) (i32.const 12)) (i32.const 0x036071c0)))
         (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_GRID_AUTO_FLOW) (select (local.get $index) (i32.const 0) (i32.ge_s (local.get $index) (i32.const 0))))
         ;; Templates as a track block, and auto tracks.
@@ -2689,10 +2759,10 @@
     (local.set $index (call $engineKeywordIndex (call $engineScalar (i32.const 0x036eb320) (i32.const 11)) (i32.const 0x036eb330)))
     ;; The break byte: bit 0 break-inside avoid; bits 1-3 break-before and
     ;; bits 4-6 break-after, each a break code (0 auto, 1 avoid, 2 page,
-    ;; 3 left, 4 right, 5 column, 6 avoid-column); bit 7
+    ;; 3 left, 4 right, 5 column, 6 avoid-column, 7 avoid-page); bit 7
     ;; box-decoration-break: clone.
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_BREAK_INSIDE)
-      (i32.or (i32.or (i32.eq (local.get $index) (i32.const 1)) (i32.eq (local.get $index) (i32.const 2)))
+      (i32.or (i32.gt_s (local.get $index) (i32.const 0))
         (i32.or
           (i32.or
             (i32.shl (call $engineBreakBetween (i32.const 0x036ebe00) (i32.const 11)) (i32.const 1))
@@ -2707,21 +2777,25 @@
       (call $engineLineCount (call $engineScalar (i32.const 0x036eb408) (i32.const 6))))
     ;; column-span: all. Layout decides whether the box is a spanner (an
     ;; in-flow block-level box whose parent is a multi-column container or
-    ;; a block in its flow that establishes no formatting context).
+    ;; a block in its flow that establishes no formatting context). Bits 1
+    ;; and 2: break-inside: avoid-column and avoid-page.
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_COLUMN_SPAN)
-      (call $engineScalarIs (i32.const 0x036eb630) (i32.const 10) (i32.const 0x036eb6d0) (i32.const 3)))
+      (i32.or
+        (i32.ne (i32.const 0) (call $engineScalarIs (i32.const 0x036eb630) (i32.const 10) (i32.const 0x036eb6d0) (i32.const 3)))
+        (i32.or (i32.shl (i32.eq (local.get $index) (i32.const 2)) (i32.const 1))
+          (i32.shl (i32.eq (local.get $index) (i32.const 3)) (i32.const 2)))))
     ;; Grid placement, self alignment, flex item properties.
     (if (i32.eqz (global.get $directLowering))
       (then (if (i32.eqz (call $gridWritePlacements (global.get $engineNodeIndex))) (then (return)))))
     (local.set $slot (call $engineScalar (i32.const 0x03607230) (i32.const 9)))
-    (if (local.get $slot) (then (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_ALIGN_SELF) (i32.add (call $engineAlignByte (local.get $slot) (i32.const 0)) (i32.const 1)))))
+    (if (local.get $slot) (then (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_ALIGN_SELF) (i32.add (call $engineAlignByte (local.get $slot) (i32.const 0)) (i32.const 1)))
+      (call $engineAlignmentOverflowStore (global.get $ENGINE_ALIGN_OVERFLOW_ALIGN_SELF_SAFE) (global.get $ENGINE_ALIGN_OVERFLOW_ALIGN_SELF_UNSAFE))))
     (local.set $slot (call $engineScalar (i32.const 0x03607240) (i32.const 11)))
-    (if (local.get $slot) (then (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_JUSTIFY_SELF) (i32.add (call $engineAlignByte (local.get $slot) (i32.const 0)) (i32.const 1)))))
+    (if (local.get $slot) (then (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_JUSTIFY_SELF) (i32.add (call $engineJustifySelfByte (local.get $slot)) (i32.const 1)))
+      (call $engineAlignmentOverflowStore (global.get $ENGINE_ALIGN_OVERFLOW_JUSTIFY_SELF_SAFE) (global.get $ENGINE_ALIGN_OVERFLOW_JUSTIFY_SELF_UNSAFE))))
     (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_GROW) (call $enginePixels (call $engineScalar (i32.const 0x03607250) (i32.const 8)) (f64.const 0)))
     (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_SHRINK) (call $enginePixels (call $engineScalar (i32.const 0x03607260) (i32.const 10)) (f64.const 1)))
-    ;; flex-basis: a length, a percentage, a pixel and percentage pair, or a
-    ;; length expression; a keyword stays auto. stretch also sets bit 6 of
-    ;; NODE_STRETCH_FLAGS.
+    ;; flex-basis: stretch is auto with bit 6 of NODE_STRETCH_FLAGS.
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_STRETCH_FLAGS)
       (i32.or (call $engineLoadU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_STRETCH_FLAGS))
         (i32.shl (call $engineSlotIsString (call $engineScalar (i32.const 0x03607270) (i32.const 9)) (i32.const 0x036021b0) (i32.const 7))
@@ -2729,13 +2803,9 @@
     (local.set $slot (call $engineScalar (i32.const 0x03607270) (i32.const 9)))
     (if (local.get $slot)
       (then
-        (if (i32.or
-              (i32.or (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 1)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 2)))
-              (i32.or (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 3)) (i32.eq (i32.load offset=4 (local.get $slot)) (i32.const 23))))
-          (then
-            (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_BASIS_TAG) (call $engineZoomSize (call $engineSizeTag (local.get $slot))))
-            (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_BASIS) (global.get $engineSizeValue))
-            (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_BASIS_PERCENT) (global.get $engineSizePercent))))))
+        (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_BASIS_TAG) (call $engineZoomSize (call $engineSizeTag (local.get $slot))))
+        (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_BASIS) (global.get $engineSizeValue))
+        (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_FLEX_BASIS_PERCENT) (global.get $engineSizePercent))))
     ;; An item of a -webkit-box: -webkit-box-flex N is flex-grow and
     ;; flex-shrink N, and the item's flex-grow, flex-shrink and align-self
     ;; have no effect; its flex-basis stays (Chrome's legacy flexible box).
@@ -2919,7 +2989,9 @@
         (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_X) (call $engineZoomed (f64.load offset=8 (local.get $slot))))
         (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_X_PERCENT) (f64.load offset=16 (local.get $slot)))
         (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_Y) (call $engineZoomed (f64.load offset=24 (local.get $slot))))
-        (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_Y_PERCENT) (f64.load offset=32 (local.get $slot))))
+        (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_Y_PERCENT) (f64.load offset=32 (local.get $slot)))
+        (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_Z)
+          (call $engineZoomed (call $transformOriginDepth (call $storeArena (call $engineStore)) (local.get $slot)))))
       (else
         (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_X_PERCENT) (f64.const 0.5))
         (call $engineStoreF32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_Y_PERCENT) (f64.const 0.5)))))
@@ -3035,11 +3107,12 @@
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_DECORATION) (local.get $bits))
     ;; textOverflow, whiteSpace, overflowWrap.
     (local.set $bits (i32.const 0))
-    ;; text-overflow: ellipsis or a <string> truncates; clip does not.
-    (local.set $slot (call $engineScalar (i32.const 0x03607470) (i32.const 12)))
-    (if (if (result i32) (i32.ne (local.get $slot) (i32.const 0))
-          (then (i32.eqz (call $engineSlotIsString (local.get $slot) (i32.const 0x03602741) (i32.const 4)))) (else (i32.const 0)))
-      (then (local.set $bits (global.get $ENGINE_TEXT_BEHAVIOR_ELLIPSIS))))
+    (local.set $slot (call $engineTextOverflow))
+    (if (local.get $slot)
+      (then
+        (local.set $bits (global.get $ENGINE_TEXT_BEHAVIOR_ELLIPSIS))
+        (call $engineStoreI32 (global.get $ENGINE_LAYOUT_NODE_OFFSET_TEXT_OVERFLOW_STRING)
+          (call $textOverflowString (call $engineSlotText (local.get $slot)) (i32.load offset=56 (local.get $slot))))))
     (local.set $index (call $engineKeywordIndex (call $engineScalar (i32.const 0x03607490) (i32.const 10)) (i32.const 0x036074a0)))
     ;; 0 nowrap, 1 pre, 2 pre-wrap, 3 break-spaces
     (if (i32.or (i32.eq (local.get $index) (i32.const 0)) (i32.eq (local.get $index) (i32.const 1)))
@@ -3082,6 +3155,7 @@
       (then (local.set $bits (i32.or (local.get $bits)
         (i32.shl (i32.add (local.get $index) (i32.const 1)) (global.get $ENGINE_TEXT_SPACING_TRIM_SHIFT))))))
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_LINE_BREAK) (local.get $bits))
+    (call $engineHyphenationWrite)
     ;; verticalAlign: keyword, percentage text ("40%"), or pixel length.
     (local.set $slot (call $engineScalar (i32.const 0x036029f0) (i32.const 13)))
     (local.set $index (i32.const -1))
@@ -3220,14 +3294,13 @@
   (data (i32.const 0x03606c70) "overflowY")
   (data (i32.const 0x03606c80) "\06button\05input\08textarea\02br\00")
   (data (i32.const 0x03606ca0) "\01\00\07\08\02\14\09\15\00\00\0a\0c\0d\0e\0f\10\0b\13\11\12\04\05\06\03\16\17")
-  (data (i32.const 0x03606d10) "\0aflex-start\05start\08flex-end\03end\06center\0dspace-between\0cspace-around\0cspace-evenly\06normal\07stretch\00")
+  (data (i32.const 0x03606d10) "\0aflow-start\05start\08flow-end\03end\06center\0dspace-between\0cspace-around\0cspace-evenly\06normal\07stretch\00")
   (data (i32.const 0x03606d70) "\00\00\01\01\02\03\04\05\00\00")
-  (data (i32.const 0x036ea800) "\0aflex-start\05start\08flex-end\03end\06center\0dspace-between\0cspace-around\0cspace-evenly\06normal\07stretch\04left\05right\00")
+  (data (i32.const 0x036ea800) "\0aflow-start\05start\08flow-end\03end\06center\0dspace-between\0cspace-around\0cspace-evenly\06normal\07stretch\04left\05right\00")
   (data (i32.const 0x036ea870) "\00\07\01\08\02\03\04\05\00\00\09\0a")
   (data (i32.const 0x036ea880) "\06nowrap\04wrap\0cwrap-reverse\00")
-  (data (i32.const 0x036eab00) "\07stretch\0aflex-start\05start\08flex-end\03end\05right\06center\08baseline\0aself-start\08self-end\04left\00")
+  (data (i32.const 0x036eab00) "\07stretch\0aflow-start\05start\08flow-end\03end\05right\06center\08baseline\0aself-start\08self-end\04left\00")
   (data (i32.const 0x036eab60) "\00\01\05\02\06\0a\03\04\07\08\09")
-  (data (i32.const 0x036eab80) "unsafe center")
   (data (i32.const 0x03606d80) "gap")
   (data (i32.const 0x03606d90) "span ")
   (data (i32.const 0x036079f8) "Engine record output overflow")

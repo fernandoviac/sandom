@@ -1,6 +1,7 @@
   ;; Frame surface kind56: root@16, linked next@40, active frame@48,
   ;; mutation serial@56, accepted serial@64, accepted revision@72,
-  ;; pending consequence@80, transform-only@84, mutation count@88;
+  ;; pending consequence@80, transform-only@84, mutation count@88, 1@92 after
+  ;; a layout consequence of a mutation that does more than restyle;
   ;; caret focus handle@104, UTF-16 offset@112, visible phase@116, phase time@120;
   ;; the node handles of the transform-only mutations since the last sealed
   ;; scene: list@136, count@140, capacity@144.
@@ -41,18 +42,31 @@
     (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036e6211) (i32.const 9)) (then (return (i32.const 1))))
     (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036e621b) (i32.const 15)) (then (return (i32.const 1))))
     (i32.const 2))
-  (func $frameAccumulate (param $surface i32) (param $consequence i32) (param $transform i32)
+  (func $frameAccumulate (param $surface i32) (param $consequence i32) (param $transform i32) (param $restyle i32)
+    (if (i32.and (i32.gt_u (local.get $consequence) (i32.const 1)) (i32.eqz (local.get $restyle)))
+      (then (i32.store offset=92 (local.get $surface) (i32.const 1))))
     (i64.store offset=56 (local.get $surface) (i64.add (i64.load offset=56 (local.get $surface)) (i64.const 1)))
     (i32.store offset=80 (local.get $surface) (select (local.get $consequence) (i32.load offset=80 (local.get $surface))
       (i32.gt_u (local.get $consequence) (i32.load offset=80 (local.get $surface)))))
     (i32.store offset=84 (local.get $surface) (i32.and (select (i32.load offset=84 (local.get $surface)) (i32.const 1)
       (i32.load offset=88 (local.get $surface))) (local.get $transform)))
     (i32.store offset=88 (local.get $surface) (i32.add (i32.load offset=88 (local.get $surface)) (i32.const 1))))
+  ;; Whether a change of attribute [$name, +$length) in the document of
+  ;; $node reaches the scene only through the style that it selects or
+  ;; declares: class, style, data-* and aria-*, unless generated content of
+  ;; the document read an attribute with that name (attr(),
+  ;; scene-build.watpart $sceneContentReads). An id can name an SVG
+  ;; resource; any other attribute can be an input of a box.
+  (func $frameAttributeRestyles (param $node i32) (param $name i32) (param $length i32) (result i32)
+    (if (call $sceneContentReads (local.get $node) (local.get $name) (local.get $length)) (then (return (i32.const 0))))
+    (i32.or (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036e7340) (i32.const 5))
+      (i32.and (call $recordsStyleOnlyAttribute (local.get $name) (local.get $length))
+        (i32.eqz (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036b6305) (i32.const 2))))))
   ;; Called while native mutation records are written, before callbacks run.
   ;; Style record5 carries the changed IDL field; invalidation18 duplicates it.
   (func $frameRecordMutation (param $kind i32) (param $target i64) (param $name i32) (param $length i32)
     (local $surface i32) (local $node i32) (local $root i32) (local $cursor i32)
-    (local $consequence i32) (local $transform i32)
+    (local $consequence i32) (local $transform i32) (local $restyle i32)
     (local $parent i32)
     ;; Every record stamps its target, whatever its kind (nodes.watpart
     ;; $nodeStampTouch).
@@ -61,7 +75,9 @@
     (if (i32.and (i32.ne (local.get $kind) (i32.const 5))
       (i32.and (i32.gt_u (local.get $kind) (i32.const 3))
         (i32.or (i32.lt_u (local.get $kind) (i32.const 17)) (i32.eq (local.get $kind) (i32.const 18))))) (then (return)))
-    (if (i32.and (i32.eq (local.get $kind) (i32.const 2)) (global.get $styleSyncing)) (then (return)))
+    ;; The surfaces have the properties of a style attribute's change.
+    (if (i32.and (i32.eq (local.get $kind) (i32.const 2))
+          (i32.or (global.get $styleSyncing) (global.get $styleAttributeState))) (then (return)))
     (local.set $consequence (i32.const 2))
     (if (i32.or (i32.eq (local.get $kind) (i32.const 1)) (i32.eq (local.get $kind) (i32.const 17)))
       (then (local.set $consequence (i32.const 3))))
@@ -72,6 +88,9 @@
         (local.set $transform (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036e6211) (i32.const 9)))))
     (local.set $node (call $frameFindNode (local.get $target)))
     (if (i32.eqz (local.get $node)) (then (return)))
+    (local.set $restyle (i32.or
+      (i32.and (i32.eq (local.get $kind) (i32.const 5)) (call $frameAttributeRestyles (local.get $node) (i32.const 0x036e7340) (i32.const 5)))
+      (i32.and (i32.eq (local.get $kind) (i32.const 2)) (call $frameAttributeRestyles (local.get $node) (local.get $name) (local.get $length)))))
     ;; A surface whose root belongs to another document cannot hold the
     ;; node: only a surface of the node's document walks its ancestors, so
     ;; the surfaces of other documents cost no walk.
@@ -87,7 +106,7 @@
         (br_if $matched (i32.eqz (local.get $cursor)))
         (if (i32.eq (local.get $cursor) (local.get $root))
           (then
-            (call $frameAccumulate (local.get $surface) (local.get $consequence) (local.get $transform))
+            (call $frameAccumulate (local.get $surface) (local.get $consequence) (local.get $transform) (local.get $restyle))
             (if (local.get $transform) (then (call $frameTransformTarget (local.get $surface) (local.get $target))))
             (br $matched)))
         (local.set $parent (i32.load offset=16 (local.get $cursor)))
@@ -121,7 +140,7 @@
     (local.set $surface (call $continuationRequire (local.get $handle) (i32.const 56)))
     (if (i32.eqz (local.get $surface)) (then (return (i32.const 0))))
     (if (i32.gt_u (local.get $kind) (global.get $FRAME_INVALIDATE_STRUCTURE)) (then (call $frameError) (return (i32.const 0))))
-    (call $frameAccumulate (local.get $surface) (local.get $kind) (i32.const 0)) (i32.const 1))
+    (call $frameAccumulate (local.get $surface) (local.get $kind) (i32.const 0) (i32.const 0)) (i32.const 1))
 
   ;; A mutation that reaches a render surface (DOMRenderSurface
   ;; _recordMutation): its kind (FRAME_MUTATION_*) and detail text (an
@@ -132,7 +151,9 @@
   ;; is not transform-only; a change other than a state that only restyles
   ;; (hover, active, focus, focus-within: the scene build reads no other
   ;; state of them; checkedness, selectedness, custom states and
-  ;; definedness are not among them); a selection change; deliver the
+  ;; definedness are not among them); a change that reaches the scene by
+  ;; more than the style it selects or declares ($frameAttributeRestyles),
+  ;; which no restyle of the retained scene can show; a selection change; deliver the
   ;; state at the next frame; force the node's generation (canvas); a full
   ;; invalidation and a scroll snap check when the surface's consequence
   ;; asks; the scroll suppression of an inline style change.
@@ -158,12 +179,14 @@
   (global $FRAME_MUTATION_EFFECT_FULL_INVALIDATION i32 (i32.const 0x80)) (; host ;)
   (global $FRAME_MUTATION_EFFECT_SNAP_CHECK i32 (i32.const 0x100)) (; host ;)
   (global $FRAME_MUTATION_EFFECT_SCROLL_SUPPRESS i32 (i32.const 0x200)) (; host ;)
+  (global $FRAME_MUTATION_EFFECT_NOT_RESTYLE i32 (i32.const 0x400)) (; host ;)
   (data (i32.const 0x036e5de0) "transformhoveractivefocus-within")
   (func (export "frame_surface_mutation") (param $handle i64) (param $kind i32) (param $detail i32) (param $length i32) (result i32)
-    (local $surface i32) (local $effects i32) (local $consequence i32)
+    (local $surface i32) (local $effects i32) (local $consequence i32) (local $root i32)
     (call $beginOperation)
     (local.set $surface (call $continuationRequire (local.get $handle) (i32.const 56)))
     (if (i32.eqz (local.get $surface)) (then (return (i32.const 0))))
+    (local.set $root (call $frameFindNode (i64.load offset=16 (local.get $surface))))
     (if (i32.or (i32.lt_u (local.get $kind) (global.get $FRAME_MUTATION_STRUCTURE)) (i32.gt_u (local.get $kind) (global.get $FRAME_MUTATION_STYLESHEET)))
       (then (call $frameError) (return (i32.const 0))))
     (if (i32.eqz (call $validByteRange (local.get $detail) (local.get $length))) (then (call $frameError) (return (i32.const 0))))
@@ -179,14 +202,24 @@
             (call $stringsEqual (local.get $detail) (local.get $length) (i32.const 0x036e5dee) (i32.const 6)))
           (i32.or (call $stringsEqual (local.get $detail) (local.get $length) (i32.const 0x036e5df4) (i32.const 5))
             (call $stringsEqual (local.get $detail) (local.get $length) (i32.const 0x036e5df4) (i32.const 12))))))
-      (then (local.set $effects (i32.or (local.get $effects) (global.get $FRAME_MUTATION_EFFECT_NOT_RESTYLE_STATE)))))
+      (then
+        (local.set $effects (i32.or (local.get $effects) (global.get $FRAME_MUTATION_EFFECT_NOT_RESTYLE_STATE)))
+        (if (i32.eqz (i32.or
+              (i32.or
+                (i32.and (i32.eq (local.get $kind) (global.get $FRAME_MUTATION_STYLE))
+                  (call $frameAttributeRestyles (local.get $root) (i32.const 0x036e7340) (i32.const 5)))
+                (i32.and (i32.eq (local.get $kind) (global.get $FRAME_MUTATION_CLASS))
+                  (call $frameAttributeRestyles (local.get $root) (i32.const 0x036b6300) (i32.const 5))))
+              (i32.and (i32.eq (local.get $kind) (global.get $FRAME_MUTATION_ATTRIBUTE))
+                (call $frameAttributeRestyles (local.get $root) (local.get $detail) (local.get $length)))))
+          (then (local.set $effects (i32.or (local.get $effects) (global.get $FRAME_MUTATION_EFFECT_NOT_RESTYLE)))))))
     (if (i32.eq (local.get $kind) (global.get $FRAME_MUTATION_SELECTION))
       (then (local.set $effects (i32.or (local.get $effects) (global.get $FRAME_MUTATION_EFFECT_SELECTION)))))
     (if (i32.or (i32.or (i32.eq (local.get $kind) (global.get $FRAME_MUTATION_STATE)) (i32.eq (local.get $kind) (global.get $FRAME_MUTATION_SELECTION)))
         (i32.eq (local.get $kind) (global.get $FRAME_MUTATION_CANVAS_PAINT)))
-      (then (call $frameAccumulate (local.get $surface) (i32.const 1) (i32.const 0))))
+      (then (call $frameAccumulate (local.get $surface) (i32.const 1) (i32.const 0) (i32.const 0))))
     (if (i32.eq (local.get $kind) (global.get $FRAME_MUTATION_CANVAS_SIZE))
-      (then (call $frameAccumulate (local.get $surface) (i32.const 2) (i32.const 0))))
+      (then (call $frameAccumulate (local.get $surface) (i32.const 2) (i32.const 0) (i32.const 0))))
     (local.set $consequence (i32.load offset=80 (local.get $surface)))
     (if (i32.eq (local.get $consequence) (i32.const 3))
       (then (local.set $effects (i32.or (local.get $effects) (global.get $FRAME_MUTATION_EFFECT_FULL_INVALIDATION)))))
@@ -266,17 +299,18 @@
           (i32.eqz (i32.and (local.get $flags) (i32.const 16))))
           (then (i32.store offset=48 (local.get $frame) (i32.const 2)))) (return)))
     ;; A restyle (mode 4): the style changed, every mutation is at most a
-    ;; paint consequence, and the frame rasterizes over retained boxes with
+    ;; paint consequence or reaches the scene through style alone (surface
+    ;; offset 92), and the frame rasterizes over retained boxes with
     ;; no scroll anchor, scroll-driven timeline, retained animation work or
     ;; pending observer delivery that a pre-render layout or a
     ;; re-serialization would feed. A restyle that the core accepts changes
     ;; paint fields only: no box moves, so a rendering observer has nothing
     ;; to report, and an animation samples the restyled rows natively. The
     ;; host restyles the retained publication in place
-    ;; (engine_record_restyle) and serializes anew when that refuses; the
-    ;; stages this mode skips are the ones these conditions skip in mode 0.
+    ;; (engine_record_restyle). When that refuses, the frame becomes a full
+    ;; one (frame_scene_retained) before any stage that this mode skips.
     (if (i32.and (i32.eqz (i32.and (local.get $flags) (i32.const 128)))
-      (i32.and (i32.le_u (i32.load offset=52 (local.get $frame)) (i32.const 1))
+      (i32.and (i32.eqz (i32.load offset=92 (local.get $surface)))
         (i32.and (i32.eq (i32.and (local.get $flags) (i32.const 16640)) (i32.const 16640))
           (i32.and (i32.eqz (i32.and (local.get $flags) (i32.const 7168)))
             (i32.ne (i32.and (local.get $flags) (i32.const 48)) (i32.const 48))))))
@@ -393,7 +427,7 @@
           (then
             (local.set $surface (call $continuationRequire (i64.load offset=16 (local.get $frame)) (i32.const 56)))
             (if (i32.load offset=52 (local.get $frame))
-              (then (call $frameAccumulate (local.get $surface) (i32.load offset=52 (local.get $frame)) (i32.const 0))))
+              (then (call $frameAccumulate (local.get $surface) (i32.load offset=52 (local.get $frame)) (i32.const 0) (i32.const 0))))
             (i32.store offset=108 (local.get $frame) (i32.const 0))
             (i32.store offset=40 (local.get $frame) (i32.const 1))
             (return (i32.const 1))))))
@@ -409,6 +443,7 @@
         (i32.store offset=80 (local.get $surface) (i32.const 0))
         (i32.store offset=84 (local.get $surface) (i32.const 0))
         (i32.store offset=88 (local.get $surface) (i32.const 0))
+        (i32.store offset=92 (local.get $surface) (i32.const 0))
         (i32.store offset=140 (local.get $surface) (i32.const 0))
         (i32.store offset=108 (local.get $frame) (i32.const 1))))
     (if (i32.eq (local.get $stage) (i32.const 10))
@@ -449,7 +484,7 @@
     (if (local.get $surface)
       (then
         (if (i32.and (i32.ne (i32.load offset=108 (local.get $frame)) (i32.const 0)) (i32.ne (i32.load offset=52 (local.get $frame)) (i32.const 0)))
-          (then (call $frameAccumulate (local.get $surface) (i32.load offset=52 (local.get $frame)) (i32.const 0))))
+          (then (call $frameAccumulate (local.get $surface) (i32.load offset=52 (local.get $frame)) (i32.const 0) (i32.const 0))))
         (i64.store offset=48 (local.get $surface) (i64.const 0))))
     (i64.store offset=24 (local.get $frame) (i64.const 0))
     (i32.store offset=112 (local.get $frame) (i32.const 4)))
@@ -678,7 +713,7 @@
           (if (i32.eq (local.get $document)
             (select (i32.wrap_i64 (i64.load offset=16 (local.get $surface)))
               (i32.load offset=12 (local.get $root)) (i32.eq (i32.load (local.get $root)) (i32.const 9))))
-            (then (call $frameAccumulate (local.get $surface) (i32.const 2) (i32.const 0))))))
+            (then (call $frameAccumulate (local.get $surface) (i32.const 2) (i32.const 0) (i32.const 0))))))
       (local.set $surface (i32.load offset=40 (local.get $surface))) (br $surfaces))))
 
   ;; The inputs a native host's scene build read (document_frame_scene_built):
@@ -825,7 +860,7 @@
   ;; frame does. Answers FRAME_SCENE_KEPT with the changed rows
   ;; (frame_scene_row_count, frame_scene_row), or FRAME_SCENE_BUILD when
   ;; the frame builds the scene: a full frame, or a restyle that refused
-  ;; (frame_scene_refusal names why). -1 with the ABI error.
+  ;; (frame_scene_refusal names why), which makes the frame a full one. -1 with the ABI error.
   (func (export "frame_scene_retained") (param $frameHandle i64) (param $publicationHandle i32) (param $root i64)
     (param $capture i64) (param $notRestyleOnly i32)
     (param $sceneWidth f64) (param $sceneHeight f64) (param $sceneScale f64)
@@ -860,7 +895,13 @@
           (local.get $width) (local.get $height) (local.get $scale)))
         (if (i32.lt_s (local.get $refusal) (i32.const 0)) (then (return (i32.const -1))))
         (if (local.get $refusal)
-          (then (global.set $frameSceneRefusal (local.get $refusal)) (return (global.get $FRAME_SCENE_BUILD))))
+          (then
+            ;; The change can move a box: the frame is a full one, whose
+            ;; layout and observer stages a restyle skips.
+            (global.set $frameSceneRefusal (local.get $refusal))
+            (global.set $frameRowsMode (global.get $FRAME_MODE_FULL))
+            (i32.store offset=48 (local.get $frame) (global.get $FRAME_MODE_FULL))
+            (return (global.get $FRAME_SCENE_BUILD))))
         (local.set $publication (call $publicationFind (local.get $publicationHandle)))
         (local.set $count (i32.load offset=68 (local.get $publication)))
         (block $restyled (loop $changed

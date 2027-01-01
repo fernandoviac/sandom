@@ -95,6 +95,8 @@
   ;; The computed text of the longhand at $index of the length-prefixed
   ;; list $list (transient); its length in $readbackCaptureLength.
   (global $readbackCaptureLength (mut i32) (i32.const 0))
+  ;; The layout that the longhands resolve against, or 0.
+  (global $readbackCaptureGeometry (mut i64) (i64.const 0))
   (func $readbackCapture (param $view i32) (param $record i32) (param $list i32) (param $index i32) (result i32)
     (local $descriptor i32) (local $buffer i32) (local $cursor i32) (local $writing i32) (local $text i32) (local $size i32)
     (block $found (loop $names
@@ -111,13 +113,13 @@
     ;; A counting pass sizes the text; a writing pass fills it.
     (global.set $serializeWriting (i32.const 0))
     (global.set $serializeCursor (i32.const 0))
-    (call $readbackEmitProperty (local.get $view) (local.get $record) (local.get $descriptor) (i64.const 0))
+    (call $readbackEmitProperty (local.get $view) (local.get $record) (local.get $descriptor) (global.get $readbackCaptureGeometry))
     (local.set $size (global.get $serializeCursor))
     (local.set $text (call $allocateTransient (i32.add (local.get $size) (i32.const 1))))
     (global.set $serializeBuffer (local.get $text))
     (global.set $serializeCursor (i32.const 0))
     (global.set $serializeWriting (i32.const 1))
-    (call $readbackEmitProperty (local.get $view) (local.get $record) (local.get $descriptor) (i64.const 0))
+    (call $readbackEmitProperty (local.get $view) (local.get $record) (local.get $descriptor) (global.get $readbackCaptureGeometry))
     (global.set $serializeBuffer (local.get $buffer))
     (global.set $serializeCursor (local.get $cursor))
     (global.set $serializeWriting (local.get $writing))
@@ -200,22 +202,38 @@
   (func $readbackEmitPart (param $index i32)
     (call $serializeEmit (call $readbackPart (local.get $index)) (call $readbackPartLength (local.get $index))))
 
-  ;; Scroll edge shorthands use their existing longhand descriptors.
-  (func $readbackScrollShorthand (param $view i32) (param $record i32) (param $name i32) (param $length i32) (result i32)
-    (local $entry i32) (local $count i32) (local $index i32) (local $size i32) (local $buffer i32)
+  ;; A shorthand of the four box edges (kind 1), of a pair (kinds 2 and
+  ;; 14), or of one logical border side (kind 4) or two (kind 15) that is a
+  ;; scroll shorthand or has no descriptor ($described 0):
+  ;; its longhands' values, each that the ones before it imply omitted. A
+  ;; border side gives all three, and two sides that differ give nothing,
+  ;; as border does.
+  (func $readbackEdgeShorthand (param $view i32) (param $record i32) (param $name i32) (param $length i32) (param $described i32) (param $geometry i64) (result i32)
+    (local $entry i32) (local $count i32) (local $index i32) (local $size i32) (local $buffer i32) (local $kind i32)
     (if (i32.lt_u (local.get $length) (i32.const 6)) (then (return (i32.const 0))))
-    (if (i32.eqz (call $stringsEqual (local.get $name) (i32.const 6) (i32.const 0x036e3000) (i32.const 6)))
+    (if (i32.and (i32.ne (local.get $described) (i32.const 0))
+          (i32.eqz (call $stringsEqual (local.get $name) (i32.const 6) (i32.const 0x036e3000) (i32.const 6))))
       (then (return (i32.const 0))))
     (local.set $name (call $cascadeIdlName (local.get $name) (i32.const 0) (local.get $length)))
     (local.set $length (global.get $cascadeIdlLength))
     (local.set $entry (call $shorthandFind (local.get $name) (local.get $length)))
     (if (i32.eqz (local.get $entry)) (then (return (i32.const 0))))
     (local.set $count (call $shorthandCount (local.get $entry)))
-    (if (i32.eqz (i32.or (i32.eq (call $shorthandKind (local.get $entry)) (i32.const 1))
-          (i32.eq (call $shorthandKind (local.get $entry)) (i32.const 2))))
+    (local.set $kind (call $shorthandKind (local.get $entry)))
+    ;; Kinds 1, 2, 4, 14 and 15.
+    (if (i32.or (i32.gt_u (local.get $kind) (i32.const 15))
+          (i32.eqz (i32.and (i32.const 0xC016) (i32.shl (i32.const 1) (local.get $kind)))))
       (then (return (i32.const 0))))
+    (global.set $readbackCaptureGeometry (local.get $geometry))
     (call $readbackCaptureAll (local.get $view) (local.get $record)
       (call $shorthandMember (local.get $entry) (i32.const 0)) (local.get $count))
+    (global.set $readbackCaptureGeometry (i64.const 0))
+    (if (i32.eq (local.get $kind) (i32.const 15))
+      (then
+        (if (i32.eqz (i32.and (call $readbackPartsEqual (i32.const 0) (i32.const 3))
+              (i32.and (call $readbackPartsEqual (i32.const 1) (i32.const 4)) (call $readbackPartsEqual (i32.const 2) (i32.const 5)))))
+          (then (return (i32.const 0))))
+        (local.set $count (i32.const 3))))
     (if (i32.eq (local.get $count) (i32.const 4))
       (then
         (if (call $stringsEqual (call $readbackPart (i32.const 3)) (call $readbackPartLength (i32.const 3))

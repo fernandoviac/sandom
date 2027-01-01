@@ -243,6 +243,8 @@ export function createAnimationController(engine, options = {}) {
   // An ANIMATION_BASE record of $base in engine input.
   function writeBase(base) {
     const { pointer, input } = engineInput(BASE.SIZE);
+    // A matrix has no percentages and is in form 0.
+    new Uint8Array(engine.memory.buffer, pointer, BASE.SIZE).fill(0);
     input.setUint32(BASE.TAG, base.tag, true);
     for (let index = 0; index < 6; index++) {
       input.setFloat32(BASE.VALUES + index * F32, base.values[index] ?? 0, true);
@@ -625,11 +627,12 @@ export function createAnimationController(engine, options = {}) {
   // function. Every other transform is a function list whose numbers live
   // in its components, not in the 6-value vector: a track's base and the
   // reversing-shortening rule both need the affine, never the list.
-  function transformAffineValues(normalized) {
+  function isMatrixValue(normalized) {
     return normalized.components?.length === 1 &&
-        normalized.components[0].kind === TRANSFORM_COMPONENT_MATRIX
-      ? normalized.components[0].parameters
-      : normalized.values;
+      normalized.components[0].kind === TRANSFORM_COMPONENT_MATRIX;
+  }
+  function transformAffineValues(normalized) {
+    return isMatrixValue(normalized) ? normalized.components[0].parameters : normalized.values;
   }
 
   function replaceBase(nodeIndex, propertyName, target) {
@@ -646,6 +649,9 @@ export function createAnimationController(engine, options = {}) {
     if (property.kind === ANIMATION_KIND_SHADOW) return false;
     // A base given as a function computes once a stack takes it.
     const normalized = canonicalAnimationValue(property, typeof target === "function" ? target() : target);
+    // A function list has no six values: the engine takes it from the row
+    // that the next frame publishes.
+    if (property.kind === ANIMATION_KIND_TRANSFORM && !isMatrixValue(normalized)) return false;
     const baseValues = property.kind === ANIMATION_KIND_TRANSFORM
       ? transformAffineValues(normalized)
       : normalized.values;
@@ -668,6 +674,14 @@ export function createAnimationController(engine, options = {}) {
     const start = new DataView(engine.memory.buffer, pointer, START.SIZE);
     const span = start.getUint32(START.SHADOW_SPAN, true);
     const components = [];
+    // A 3D matrix, as its three components.
+    for (let index = 0; property.kind === ANIMATION_KIND_TRANSFORM && span !== 0 && index < 3; index++) {
+      const component = span + index * 28;
+      components.push({
+        kind: view.getUint32(component, true),
+        parameters: [1, 2, 3, 4, 5, 6].map((parameter) => view.getFloat32(component + parameter * F32, true)),
+      });
+    }
     for (let index = 0; index < start.getUint32(START.SHADOW_COUNT, true); index++) {
       const entry = span + index * SHADOW_ENTRY_SIZE;
       components.push(

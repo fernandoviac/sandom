@@ -374,9 +374,8 @@
         (call $svgPathTextPoint (i32.const 77) (local.get $a) (local.get $b))
         (call $svgPathTextPoint (i32.const 76) (local.get $c) (local.get $d))
         (return (i32.const 1))))
-    ;; A circle (cx cy r) or an ellipse (cx cy rx ry): two half arcs from
-    ;; the 3 o'clock point, since one full arc ends where it starts, which
-    ;; SVG skips.
+    ;; A circle (cx cy r) or an ellipse (cx cy rx ry): four quarter arcs
+    ;; from the 3 o'clock point (SVG 2 §10.3, §10.4).
     (if (i32.or (i32.eq (local.get $tag) (i32.const 2)) (i32.eq (local.get $tag) (i32.const 3)))
       (then
         (local.set $rx (local.get $c))
@@ -384,12 +383,16 @@
         (if (i32.or (i32.eqz (f64.gt (local.get $rx) (f64.const 0))) (i32.eqz (f64.gt (local.get $ry) (f64.const 0))))
           (then (return (i32.const 1))))
         (call $svgPathTextPoint (i32.const 77) (f64.add (local.get $a) (local.get $rx)) (local.get $b))
+        (call $svgPathTextArc (local.get $rx) (local.get $ry) (local.get $a) (f64.add (local.get $b) (local.get $ry)))
         (call $svgPathTextArc (local.get $rx) (local.get $ry) (f64.sub (local.get $a) (local.get $rx)) (local.get $b))
+        (call $svgPathTextArc (local.get $rx) (local.get $ry) (local.get $a) (f64.sub (local.get $b) (local.get $ry)))
         (call $svgPathTextArc (local.get $rx) (local.get $ry) (f64.add (local.get $a) (local.get $rx)) (local.get $b))
         (call $svgPathTextCommand (i32.const 90))
         (return (i32.const 1))))
     (if (i32.ne (local.get $tag) (i32.const 1)) (then (return (i32.const 0))))
-    ;; A rect: x y width height rx ry, each radius clamped to half its side.
+    ;; A rect: x y width height rx ry, each radius clamped to half its
+    ;; side. Its path returns to its start before the closepath, with sharp
+    ;; corners too (SVG 2 §10.2).
     (if (i32.or (i32.eqz (f64.gt (local.get $c) (f64.const 0))) (i32.eqz (f64.gt (local.get $d) (f64.const 0))))
       (then (return (i32.const 1))))
     (local.set $rx (f64.min (local.get $rx) (f64.div (local.get $c) (f64.const 2))))
@@ -400,6 +403,7 @@
         (call $svgPathTextPoint (i32.const 76) (f64.add (local.get $a) (local.get $c)) (local.get $b))
         (call $svgPathTextPoint (i32.const 76) (f64.add (local.get $a) (local.get $c)) (f64.add (local.get $b) (local.get $d)))
         (call $svgPathTextPoint (i32.const 76) (local.get $a) (f64.add (local.get $b) (local.get $d)))
+        (call $svgPathTextPoint (i32.const 76) (local.get $a) (local.get $b))
         (call $svgPathTextCommand (i32.const 90))
         (return (i32.const 1))))
     ;; From the end of the top-left corner's arc.
@@ -569,7 +573,7 @@
   (func $renderer_engine_svgPathNoteCommands (param $commands i32) (param $bytes i32) (param $deviceScale f64) (result i32)
     (local $offset i32) (local $command i32) (local $size i32) (local $opcode i32) (local $flags i32)
     (local $entry i32) (local $entries i32) (local $payload i32) (local $scale f64) (local $index i32)
-    (local $a f64) (local $b f64) (local $c f64) (local $d f64)
+    (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $tileDepth i32) (local $screenSize f64)
     (block $walked (loop $walk
       (br_if $walked (i32.ge_u (local.get $offset) (local.get $bytes)))
       (local.set $command (i32.add (local.get $commands) (local.get $offset)))
@@ -579,6 +583,10 @@
           (call $setError (i32.const 1) (i32.const 0x036afa80) (i32.const 44) (local.get $offset) (local.get $bytes))
           (return (i32.const 0))))
       (local.set $opcode (i32.load8_u (local.get $command)))
+      (if (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_PUSH_PATTERN))
+        (then (local.set $tileDepth (i32.add (local.get $tileDepth) (i32.const 1)))))
+      (if (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_POP_PATTERN))
+        (then (local.set $tileDepth (i32.sub (local.get $tileDepth) (i32.const 1)))))
       (if (i32.eq (local.get $opcode) (i32.const 9))
         (then
           ;; A serving core draws a non-scaling stroke as an ordinary
@@ -595,13 +603,17 @@
               (local.set $d (f64.promote_f32 (f32.load offset=48 (local.get $command))))))
           (local.set $index (call $svgPathDeviceIndex (local.get $command) (f32.demote_f64 (local.get $deviceScale)) (i32.const 1)))
           (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
-          (call $renderer_engine_glyphRequestNotePath
-            (local.get $index)
-            (call $svgPathScreenSize
-              (f64.mul (f64.promote_f32 (f32.load offset=12 (local.get $command))) (local.get $deviceScale))
-              (f64.mul (f64.promote_f32 (f32.load offset=16 (local.get $command))) (local.get $deviceScale))
-              (local.get $a) (local.get $b) (local.get $c) (local.get $d))
-            (i32.const 0))))
+          (local.set $screenSize (call $svgPathScreenSize
+            (f64.mul (f64.promote_f32 (f32.load offset=12 (local.get $command))) (local.get $deviceScale))
+            (f64.mul (f64.promote_f32 (f32.load offset=16 (local.get $command))) (local.get $deviceScale))
+            (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
+          (call $renderer_engine_glyphRequestNotePath (local.get $index) (local.get $screenSize) (i32.const 0))
+          ;; A tile at a scale of its own draws the path's field
+          ;; ($rasterPlanSvgPathIndex).
+          (if (i32.and (i32.ne (local.get $tileDepth) (i32.const 0))
+                (i32.ne (local.get $index) (i32.load16_u offset=2 (local.get $command))))
+            (then (call $renderer_engine_glyphRequestNotePath (i32.load16_u offset=2 (local.get $command))
+              (local.get $screenSize) (i32.const 0))))))
       (if (i32.eq (local.get $opcode) (i32.const 5))
         (then
           (local.set $entries (i32.load16_u offset=2 (local.get $command)))

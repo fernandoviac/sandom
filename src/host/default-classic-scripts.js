@@ -27,6 +27,7 @@
 // Elsewhere (a browser window or worker) scripts evaluate in the caller's
 // realm through indirect eval, and a top-level `let`, `const` or `class` is
 // local to its script.
+import { structuredCloneWithGeometry } from "../dom/structured-clone.js";
 import { normalCompletion, throwCompletion } from "./contract.js";
 import { hostGlobalClass } from "./host-global-inventory.js";
 import { inheritHostGpu } from "./realm-capabilities.js";
@@ -263,8 +264,8 @@ function restoreInterfaceProperties(interfaceProperties, RealmObject) {
       if (![descriptor.value, descriptor.get, descriptor.set].some((value) => isRealmObject(value, RealmObject))) continue;
       const previous = taken.get(key);
       if (previous === undefined) {
-        if (!delete object[key]) {
-          throw new TypeError(`A released document left the property ${String(key)} on an interface object, which does not delete; a document must not define it non-configurable`);
+        if (!Reflect.deleteProperty(object, key)) {
+          throw new TypeError(`A released document left the property ${String(key)} on an interface object, which does not delete; a document must not seal or freeze it`);
         }
       } else {
         Object.defineProperty(object, key, previous);
@@ -272,6 +273,53 @@ function restoreInterfaceProperties(interfaceProperties, RealmObject) {
     }
   }
 }
+
+// The functions of a context that define a property, compiled in the realm:
+// a property that a page defines on an interface object is configurable
+// always, so that the release of the document can take it away. A page
+// leaves out `configurable` in the usual form of a polyfill
+// (`Object.defineProperty(Element.prototype, "name", { value })`), and in a
+// browser the property goes with the page. Here it would stay on the
+// interface objects that all documents share, and a later document that
+// defines it again would fail. `isShared(object)` tells an interface object.
+const REMOVABLE_PROPERTIES = `(isShared) => {
+  const { create, defineProperty, defineProperties, getOwnPropertyDescriptor } = Object;
+  const { defineProperty: reflectDefineProperty, ownKeys } = Reflect;
+  const FIELDS = ["enumerable", "configurable", "value", "writable", "get", "set"];
+  const isObject = (value) => (typeof value === "object" && value !== null) || typeof value === "function";
+  const removable = (target, name, descriptor) => {
+    if (!isObject(descriptor) || getOwnPropertyDescriptor(target, name)?.configurable === false) return descriptor;
+    const own = create(null);
+    for (let index = 0; index < FIELDS.length; index++) {
+      if (FIELDS[index] in descriptor) own[FIELDS[index]] = descriptor[FIELDS[index]];
+    }
+    own.configurable = true;
+    return own;
+  };
+  const objectFunctions = {
+    defineProperty(target, name, descriptor) {
+      return defineProperty(target, name, isShared(target) ? removable(target, name, descriptor) : descriptor);
+    },
+    defineProperties(target, descriptors) {
+      if (!isShared(target) || !isObject(descriptors)) return defineProperties(target, descriptors);
+      const own = create(null);
+      for (const name of ownKeys(descriptors)) {
+        if (getOwnPropertyDescriptor(descriptors, name)?.enumerable) own[name] = removable(target, name, descriptors[name]);
+      }
+      return defineProperties(target, own);
+    },
+  };
+  const reflectFunctions = {
+    defineProperty(target, name, descriptor) {
+      return reflectDefineProperty(target, name, isShared(target) ? removable(target, name, descriptor) : descriptor);
+    },
+  };
+  for (const [object, functions] of [[Object, objectFunctions], [Reflect, reflectFunctions]]) {
+    for (const name of ownKeys(functions)) {
+      defineProperty(object, name, { value: functions[name], writable: true, enumerable: false, configurable: true });
+    }
+  }
+}`;
 
 // The intrinsics of a context whose results follow the host's timing
 // (docs/specifications/host-boundary.md, "Classic-script session"): the collector decides
@@ -343,7 +391,8 @@ const contextifiedObjects = new WeakMap();
 // The realm's clone rebuilds the host's result with the realm's intrinsics:
 // plain objects, arrays, Map, Set, Date, RegExp, boxed primitives, errors,
 // ArrayBuffers and their views, keeping cycles and shared references. Any
-// other object is the host's clone as it is.
+// other object is the host's clone as it is; a DOMRect or a DOMMatrix is one that
+// src/dom/structured-clone.js made.
 const REALM_STRUCTURED_CLONE = `(hostClone) => {
   const tag = (value) => Object.prototype.toString.call(value).slice(8, -1);
   const hostObjectPrototype = Object.getPrototypeOf(hostClone({}));
@@ -427,7 +476,7 @@ function createDocumentContextSession(vm) {
     if (descriptor !== null) Object.defineProperty(globalObject, name, descriptor);
   }
   Object.defineProperty(globalObject, "structuredClone", {
-    value: vm.runInContext(REALM_STRUCTURED_CLONE, context)(globalThis.structuredClone),
+    value: vm.runInContext(REALM_STRUCTURED_CLONE, context)(structuredCloneWithGeometry),
     writable: true,
     enumerable: true,
     configurable: true,
@@ -437,6 +486,7 @@ function createDocumentContextSession(vm) {
   const RealmPromise = vm.runInContext("Promise", context);
   const RealmObject = vm.runInContext("Object", context);
   let interfaceProperties = null;
+  vm.runInContext(REMOVABLE_PROPERTIES, context)((object) => interfaceProperties !== null && interfaceProperties.has(object));
   const stops = new Set();
   const tracked = (stop) => {
     stops.add(stop);

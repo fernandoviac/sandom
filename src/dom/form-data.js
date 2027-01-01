@@ -215,7 +215,7 @@ export function queueFormNavigation(form, token) {
   submittedEntries.delete(form);
   documentScripts(nodeMember(form, "ownerDocument")).queueTask(() => {
     const request = claimNavigationRequest(form, token, entries);
-    if (request !== null) navigateForForm(nodeMember(form, "ownerDocument"), request);
+    if (request !== null) navigateForForm(nodeMember(form, "ownerDocument"), { ...request, rel: form.getAttribute("rel") ?? "" });
   });
 }
 

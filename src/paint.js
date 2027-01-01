@@ -14,6 +14,8 @@
 //   renderer.resourceCounts()
 //   await renderer.release()
 import { DomCore } from "./dom-wasm/core.js";
+import { prepareImageProfile } from "./image-data.js";
+import { decodeImage } from "./jpeg.js";
 import { createSceneRendererRuntime } from "./scene-renderer.js";
 import { colorRuntime } from "./wasm/color-runtime.js";
 import { layoutConstant } from "./wasm/layout-table.js";
@@ -34,6 +36,9 @@ export { createWebgl2Device, isWebgl2Device } from "./webgl2-device.js";
 // The pixels of a texture result (`readback: "none"`) of a renderer.
 export { readbackTextureImage } from "./rasterize.js";
 export { SAMPLE_TYPES } from "./image-data.js";
+// The format of the bytes of an image file: "jpeg", "png", "webp", "jxl",
+// "svg", "xml" or "unknown".
+export { imageFormat as imageFileFormat } from "./image-container.js";
 
 const RENDERER_OPTIONS = new Set(["graphicsDevice", "svgImageMode"]);
 
@@ -65,6 +70,14 @@ export async function createPaintRenderer(options = {}) {
     resourceCounts: () => runtime.resourceCounts(),
     release: () => runtime.releaseRenderContexts(),
   });
+}
+
+// The descriptor that a document's renderer draws for the raster image file
+// `bytes`: its pixels with the Exif orientation and the colour profile of
+// the file applied. An image entry of a frame whose `file` is not null has
+// the same descriptor.
+export async function decodeImageFile(bytes) {
+  return prepareImageProfile(await decodeImage(bytes));
 }
 
 // The enumerations of an image descriptor in a record: `kind` is "layout",

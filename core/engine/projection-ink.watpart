@@ -1,0 +1,145 @@
+  ;; The box of the paint inside a projection (engine-projection.watpart),
+  ;; which the raster plan gives its tile: the ink bounds of the paint
+  ;; record (paint-projection.watpart) over the commands between the push
+  ;; and the pop.
+
+  ;; The input span of the ink functions, and the clips and filter groups
+  ;; around the command in progress.
+  (global $projectionInkInput (mut i32) (i32.const 0))
+  (global $projectionInkEffects (mut i32) (i32.const 0))
+  (global $projectionInkCapacity (mut i32) (i32.const 0))
+  ;; Bounds past which a paint has no box of its own.
+  (global $PROJECTION_INK_LIMIT f64 (f64.const 32768))
+  ;; A color glyph bitmap's size comes from its image: its paint counts as
+  ;; its rectangle grown by its larger side.
+  (func $projectionInkBitmap (param $entry i32)
+    (local $affine i32) (local $offset i32) (local $x f64) (local $y f64) (local $width f64) (local $height f64) (local $reach f64)
+    (local $shiftX f64) (local $shiftY f64)
+    (local.set $offset (call $paintAffineOffset (local.get $entry) (global.get $renderer_engine_CMD_IMAGE)))
+    (if (i32.ge_s (local.get $offset) (i32.const 0)) (then (local.set $affine (i32.add (local.get $entry) (local.get $offset)))))
+    (call $paintCommandRectangle (local.get $entry) (global.get $renderer_engine_CMD_IMAGE))
+    (local.set $height) (local.set $width) (local.set $y) (local.set $x)
+    (local.set $reach (f64.max (f64.abs (local.get $width)) (f64.abs (local.get $height))))
+    (call $paintScrollOffset (global.get $paintScrollReference))
+    (local.set $shiftY) (local.set $shiftX)
+    (call $paintInkReset)
+    (call $paintInkRectangle (f64.sub (local.get $x) (local.get $reach)) (f64.sub (local.get $y) (local.get $reach))
+      (f64.add (f64.add (local.get $x) (local.get $width)) (local.get $reach)) (f64.add (f64.add (local.get $y) (local.get $height)) (local.get $reach))
+      (local.get $affine) (local.get $shiftX) (local.get $shiftY)))
+
+  ;; Left, top, right and bottom, in the coordinates that the commands
+  ;; under scroll reference $reference carry, of the paint of the commands
+  ;; from $start to $end; all 0 for no paint. The paint under another
+  ;; reference moves without a new walk: it counts as the clip around it,
+  ;; or as unbounded.
+  (func $renderer_engine_projectionInk (param $start i32) (param $end i32) (param $reference i32)
+    (param $table i32) (param $tableBytes i32) (param $glyphs i32) (result f32 f32 f32 f32)
+    (local $entry i32) (local $opcode i32) (local $size i32) (local $count i32) (local $input i32) (local $effects i32) (local $effect i32)
+    (local $depth i32) (local $shiftX f64) (local $shiftY f64) (local $draws i32)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64)
+    (local $clipLeft f64) (local $clipTop f64) (local $clipRight f64) (local $clipBottom f64)
+    (if (i32.eqz (global.get $projectionInkInput))
+      (then
+        (global.set $projectionInkInput (call $allocate (global.get $PAINT_INPUT_HEADER_SIZE)))
+        (memory.fill (global.get $projectionInkInput) (i32.const 0) (global.get $PAINT_INPUT_HEADER_SIZE))))
+    ;; One effect per push at most: the pushes bound the depth.
+    (local.set $entry (local.get $start))
+    (block $counted (loop $counting
+      (br_if $counted (i32.ge_u (local.get $entry) (local.get $end)))
+      (local.set $size (call $renderer_engine_rasterCommandSize (local.get $entry) (i32.sub (local.get $end) (local.get $entry))))
+      (if (i32.eqz (local.get $size)) (then (unreachable)))
+      (local.set $opcode (i32.load8_u (local.get $entry)))
+      (if (i32.or (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_PUSH_CLIP)) (call $paintGroupPop (local.get $opcode)))
+        (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $entry (i32.add (local.get $entry) (local.get $size)))
+      (br $counting)))
+    (if (i32.gt_u (local.get $count) (global.get $projectionInkCapacity))
+      (then
+        (if (global.get $projectionInkEffects) (then (call $free (global.get $projectionInkEffects))))
+        (global.set $projectionInkCapacity (i32.shl (local.get $count) (i32.const 1)))
+        (global.set $projectionInkEffects (call $allocate (i32.mul (global.get $projectionInkCapacity) (global.get $PAINT_EFFECT_SIZE))))))
+    (local.set $input (global.get $paintInput))
+    (local.set $effects (global.get $paintEffects))
+    (global.set $paintInput (global.get $projectionInkInput))
+    (global.set $paintEffects (global.get $projectionInkEffects))
+    (i32.store offset=$PAINT_INPUT_GLYPHS (global.get $paintInput) (local.get $glyphs))
+    (i32.store offset=$PAINT_INPUT_SCROLL_TABLE (global.get $paintInput) (local.get $table))
+    (i32.store offset=$PAINT_INPUT_SCROLL_ENTRY_COUNT (global.get $paintInput) (i32.shr_u (local.get $tableBytes) (i32.const 3)))
+    (f64.store offset=$PAINT_INPUT_DEVICE_SCALE (global.get $paintInput) (f64.const 1))
+    (global.set $paintEffectDepth (i32.const 0))
+    (global.set $paintScrollMiss (i32.const 0))
+    (global.set $paintScrollReference (local.get $reference))
+    (local.set $left (f64.const inf)) (local.set $top (f64.const inf))
+    (local.set $right (f64.const -inf)) (local.set $bottom (f64.const -inf))
+    (local.set $entry (local.get $start))
+    (block $walked (loop $walk
+      (br_if $walked (i32.ge_u (local.get $entry) (local.get $end)))
+      (local.set $size (call $renderer_engine_rasterCommandSize (local.get $entry) (i32.sub (local.get $end) (local.get $entry))))
+      (local.set $opcode (i32.load8_u (local.get $entry)))
+      (local.set $draws (i32.const 0))
+      (if (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_SET_SCROLL))
+        (then (global.set $paintScrollReference (i32.load16_u offset=$CMD_SET_SCROLL_OFFSET_REF (local.get $entry)))))
+      ;; The commands of a tile inside paint its rectangle.
+      (if (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_POP_PATTERN))
+        (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
+      (if (i32.eqz (local.get $depth))
+        (then
+          (if (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_PUSH_CLIP))
+            (then
+              (call $paintClipBounds (local.get $entry))
+              (local.set $clipBottom) (local.set $clipRight) (local.set $clipTop) (local.set $clipLeft)
+              (local.set $effect (call $paintEffectPush (i32.const 1)))
+              (f64.store offset=8 (local.get $effect) (local.get $clipLeft))
+              (f64.store offset=16 (local.get $effect) (local.get $clipTop))
+              (f64.store offset=24 (local.get $effect) (local.get $clipRight))
+              (f64.store offset=32 (local.get $effect) (local.get $clipBottom))))
+          (if (i32.and (i32.ne (call $paintGroupPop (local.get $opcode)) (i32.const 0))
+                (i32.ne (local.get $opcode) (global.get $renderer_engine_CMD_PUSH_PATTERN)))
+            (then
+              (local.set $count (i32.const 0))
+              (if (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_PUSH_OPACITY))
+                (then (local.set $count (i32.load16_u offset=$CMD_PUSH_OPACITY_OFFSET_SEGMENT_COUNT (local.get $entry)))))
+              (local.set $effect (call $paintEffectPush (select (i32.const 2) (i32.const 0) (local.get $count))))
+              (i32.store offset=4 (local.get $effect) (i32.add (local.get $entry) (global.get $renderer_engine_CMD_PUSH_OPACITY_OFFSET_SEGMENTS)))
+              (i32.store offset=8 (local.get $effect) (local.get $count))))
+          (if (i32.or (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_POP_CLIP))
+                (i32.and (call $rasterSelectIsPop (local.get $opcode)) (i32.ne (local.get $opcode) (global.get $renderer_engine_CMD_POP_PATTERN))))
+            (then (global.set $paintEffectDepth (i32.sub (global.get $paintEffectDepth) (i32.const 1)))))
+          (if (i32.or (call $rasterSelectIsDraw (local.get $opcode)) (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_PUSH_PATTERN)))
+            (then
+              (local.set $draws (i32.const 1))
+              (if (i32.or (i32.ne (global.get $paintScrollReference) (local.get $reference))
+                    (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_SCROLLBAR)))
+                (then
+                  (global.set $paintInkLeft (f64.neg (global.get $PROJECTION_INK_LIMIT)))
+                  (global.set $paintInkTop (f64.neg (global.get $PROJECTION_INK_LIMIT)))
+                  (global.set $paintInkRight (global.get $PROJECTION_INK_LIMIT))
+                  (global.set $paintInkBottom (global.get $PROJECTION_INK_LIMIT)))
+                (else
+                  (if (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_PUSH_PATTERN))
+                    (then (call $paintPatternInk (local.get $entry)))
+                    (else
+                      (if (i32.eqz (call $paintOperationInk (local.get $entry) (local.get $opcode)))
+                        (then (call $projectionInkBitmap (local.get $entry))))))))
+              (call $paintInkEffects)
+              (if (i32.eqz (call $paintInkEmpty))
+                (then
+                  (local.set $left (f64.min (local.get $left) (global.get $paintInkLeft)))
+                  (local.set $top (f64.min (local.get $top) (global.get $paintInkTop)))
+                  (local.set $right (f64.max (local.get $right) (global.get $paintInkRight)))
+                  (local.set $bottom (f64.max (local.get $bottom) (global.get $paintInkBottom)))))))))
+      (if (i32.eq (local.get $opcode) (global.get $renderer_engine_CMD_PUSH_PATTERN))
+        (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+      (local.set $entry (i32.add (local.get $entry) (local.get $size)))
+      (br $walk)))
+    ;; The commands carry their position before the scroll of $reference.
+    (call $paintScrollOffset (local.get $reference))
+    (local.set $shiftY) (local.set $shiftX)
+    (if (global.get $paintScrollMiss) (then (unreachable)))
+    (global.set $paintInput (local.get $input))
+    (global.set $paintEffects (local.get $effects))
+    (if (i32.eqz (f64.lt (local.get $left) (local.get $right))) (then (return (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0))))
+    (f32.demote_f64 (f64.sub (f64.max (f64.neg (global.get $PROJECTION_INK_LIMIT)) (local.get $left)) (local.get $shiftX)))
+    (f32.demote_f64 (f64.sub (f64.max (f64.neg (global.get $PROJECTION_INK_LIMIT)) (local.get $top)) (local.get $shiftY)))
+    (f32.demote_f64 (f64.sub (f64.min (global.get $PROJECTION_INK_LIMIT) (local.get $right)) (local.get $shiftX)))
+    (f32.demote_f64 (f64.sub (f64.min (global.get $PROJECTION_INK_LIMIT) (local.get $bottom)) (local.get $shiftY))))

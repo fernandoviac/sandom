@@ -1,5 +1,6 @@
 import { layoutConstant } from "../wasm/layout-table.js";
-import { createFileList, encodeFileNames, expectInputFiles } from "./file-list.js";
+import { createEvent, dispatchEvent } from "./events.js";
+import { createFileList, encodeFileNames, expectInputFiles, selectInputFiles } from "./file-list.js";
 
 // The host's pickers, a thin wrapper over the host pickers of
 // core/dom/date-picker.watpart and core/dom/input-file.watpart. The core
@@ -15,15 +16,16 @@ import { createFileList, encodeFileNames, expectInputFiles } from "./file-list.j
 // diagnostic "file-chooser-missing". After the frame in which a picker of
 // the host's kind opens, its function receives:
 //
-//   { kind: "date" | "color", type, value, min, max, step,
+//   { kind: "date" | "color", input, type, value, min, max, step,
 //     list: [{ value, label }], rect, reply(value), cancel() }
-//   { kind: "file", type: "file", accept, multiple, rect,
+//   { kind: "file", input, type: "file", accept, multiple, rect,
 //     reply(files), cancel() }
 //
-// `rect` is the input's border box in the document's viewport, so the
-// host can place its picker beside it. The host calls `reply(value)` once
-// with a value string of the input's type ("2026-11-20", "09:30", a CSS
-// colour; "" clears a date or time), or `cancel()`, at any later time.
+// `input` is the element. `rect` is its border box in the document's
+// viewport, so the host can place its picker beside it. The host calls
+// `reply(value)` once with a value string of the input's type
+// ("2026-11-20", "09:30", a CSS colour; "" clears a date or time), or
+// `cancel()`, at any later time.
 // A reply that changes the value fires input and change, as a pick in
 // Sandom's own picker does. A file chooser replies with an array of the
 // host's File objects, one at most without `multiple`; a reply that
@@ -89,6 +91,7 @@ export function sendPickerRequest(document, root) {
   if (kind === "file") {
     pickers.file(Object.freeze({
       kind,
+      input,
       type: "file",
       accept: input.getAttribute("accept") ?? "",
       multiple: input.hasAttribute("multiple"),
@@ -113,6 +116,7 @@ export function sendPickerRequest(document, root) {
   }
   pickers[kind](Object.freeze({
     kind,
+    input,
     type: input.type,
     value: input.value,
     min: input.getAttribute("min") ?? "",
@@ -130,6 +134,28 @@ export function sendPickerRequest(document, root) {
     },
     cancel,
   }));
+}
+
+// Selects `files`, an array of the host's File objects, in file input
+// `input` as a user's choice without a chooser, such as the one of a program
+// that drives the page: input and change fire when the names differ from the
+// selection's, as after a chooser's reply. One file at most without
+// `multiple`.
+export function selectFiles(input, files) {
+  if (input?.type !== "file" || input.localName !== "input") {
+    throw new TypeError(`selectFiles: the element is ${input?.localName ?? describe(input)}; expected an input of type file`);
+  }
+  if (!Array.isArray(files)) throw new TypeError(`selectFiles: the files are ${describe(files)}; expected an array of File`);
+  if (files.length > 1 && !input.hasAttribute("multiple")) {
+    throw new RangeError(`selectFiles: a file input without the multiple attribute takes one file; received ${files.length}`);
+  }
+  const previous = [...input.files];
+  selectInputFiles(input, createFileList(files));
+  // The label of the files changes with them.
+  input._notifyMutation("property");
+  if (previous.length === files.length && previous.every(({ name }, index) => name === files[index].name)) return;
+  dispatchEvent(input, createEvent("input", { bubbles: true, composed: true }));
+  dispatchEvent(input, createEvent("change", { bubbles: true }));
 }
 
 // A file input activated without the host's chooser: one diagnostic for

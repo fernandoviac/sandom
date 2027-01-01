@@ -34,10 +34,8 @@ const CONTEXT = [
 // is in memory, which is the only source a page realm can give them.
 const COPY = [
   "AbortController", "ByteLengthQueuingStrategy", "CloseEvent", "CompressionStream",
-  "CountQueuingStrategy", "Crypto", "CryptoKey", "DOMException", "DOMMatrix", "DOMMatrixReadOnly",
-  "DOMPoint", "DOMPointReadOnly", "DOMQuad", "DecompressionStream", "Headers",
-  "MessageEvent", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
-  "ProgressEvent", "QuotaExceededError", "ReadableByteStreamController", "ReadableStream",
+  "CountQueuingStrategy", "Crypto", "CryptoKey", "DOMException", "DecompressionStream", "Headers",
+  "MessageEvent", "ProgressEvent", "QuotaExceededError", "ReadableByteStreamController", "ReadableStream",
   "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableStreamDefaultController",
   "ReadableStreamDefaultReader", "Request", "Response", "Storage", "SubtleCrypto", "TextDecoder",
   "TextDecoderStream", "TextEncoder", "TextEncoderStream", "TransformStream",
@@ -50,9 +48,11 @@ const COPY = [
 // facade of the canvas's WebGPU context, and `fetch` the document's
 // (document-fetch.js).
 const WINDOW = [
-  "AbortSignal", "Blob", "CustomEvent", "DOMRect", "DOMRectReadOnly", "ErrorEvent", "Event",
+  "AbortSignal", "Blob", "CustomEvent", "DOMMatrix", "DOMMatrixReadOnly", "DOMPoint", "DOMPointReadOnly",
+  "DOMQuad", "DOMRect", "DOMRectReadOnly", "ErrorEvent", "Event",
   "EventTarget", "File", "FormData", "ImageBitmap", "ImageData", "Location", "MessageChannel",
   "MessagePort", "Navigator", "OffscreenCanvas",
+  "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
   "PerformanceObserver", "PromiseRejectionEvent", "Window", "clearInterval", "clearTimeout",
   "createImageBitmap", "crypto", "location", "navigator", "onbeforeunload", "onerror", "onload",
   "onunhandledrejection", "onunload", "performance", "reportError", "self",

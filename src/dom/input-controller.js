@@ -142,7 +142,7 @@ const INPUT = Object.freeze(Object.fromEntries([
   "RECORD_TARGET", "RECORD_TEXT_OFFSET", "RECORD_TEXT_LENGTH", "RECORD_CODE_OFFSET", "RECORD_CODE_LENGTH",
   "RECORD_SELECTION_START", "RECORD_SELECTION_END", "RECORD_UTF16_LENGTH", "RECORD_AUXILIARY", "RECORD_ROOT",
   "RECORD_TILT_X", "RECORD_TILT_Y", "RECORD_TWIST", "RECORD_WIDTH", "RECORD_HEIGHT", "RECORD_TANGENTIAL_PRESSURE",
-  "FLAG_PRIMARY", "FLAG_SHIFT", "FLAG_ALT", "FLAG_CTRL", "FLAG_META", "FLAG_REPEAT", "FLAG_CANCELLED",
+  "FLAG_PRIMARY", "FLAG_SHIFT", "FLAG_ALT", "FLAG_CTRL", "FLAG_META", "FLAG_REPEAT", "FLAG_CANCELLED", "FLAG_FOCUS_LEAVES",
   "ACTION_SCROLL_CHAIN", "ACTION_SCROLL_INTERACTION_END", "ACTION_SCROLLBAR", "ACTION_RECORD_START",
   "ACTION_RECORD_END", "ACTION_POINTER_TARGET",
 ].map((name) => [name, layoutConstant(`INPUT_${name}`)])));
@@ -185,7 +185,8 @@ function encodeRecords(core, root, records) {
     view.setUint32(base + INPUT.RECORD_TYPE, item.pointerType, true);
     view.setUint32(base + INPUT.RECORD_FLAGS, (record.isPrimary ? INPUT.FLAG_PRIMARY : 0) | (record.shiftKey ? INPUT.FLAG_SHIFT : 0) |
       (record.altKey ? INPUT.FLAG_ALT : 0) | (record.ctrlKey ? INPUT.FLAG_CTRL : 0) | (record.metaKey ? INPUT.FLAG_META : 0) |
-      (record.repeat ? INPUT.FLAG_REPEAT : 0) | (record.cancelled ? INPUT.FLAG_CANCELLED : 0), true);
+      (record.repeat ? INPUT.FLAG_REPEAT : 0) | (record.cancelled ? INPUT.FLAG_CANCELLED : 0) |
+      (record.focusLeaves ? INPUT.FLAG_FOCUS_LEAVES : 0), true);
     for (const [field, value] of [[INPUT.RECORD_POINTER_ID, record.pointerId], [INPUT.RECORD_X, record.x],
       [INPUT.RECORD_Y, record.y], [INPUT.RECORD_DELTA_X, record.deltaX], [INPUT.RECORD_DELTA_Y, record.deltaY],
       [INPUT.RECORD_TIME, recordTime(root, record)], [INPUT.RECORD_PRESSURE, record.pressure],
@@ -588,16 +589,12 @@ export function createInputController(layoutOptions, editingPlatform, document, 
     return results;
   }
   // setPointerCapture and releasePointerCapture (`release`) of the
-  // document's elements: the core decides (input_pointer_capture_begin)
-  // and answers 0n when the steps terminate.
+  // document's elements (input_pointer_capture). The capture events fire
+  // before the next event of the pointer.
   const pointerController = {
     capture(element, pointerId, release) {
       const state = stateFor(element);
-      bind(state, state.root);
-      const begun = state.core.status("input_pointer_capture_begin", state.handle, element._coreHandle, pointerId, release ? 1 : 0);
-      if (begun === 0n) return;
-      const run = state.core.status("input_run_adopt", begun);
-      runOwned(state, state.root, run, [{ kind: release ? "pointer-release" : "pointer-capture", pointerId }]);
+      state.core.status("input_pointer_capture", state.handle, element._coreHandle, pointerId, release ? 1 : 0);
     },
     has(element, pointerId) {
       const state = stateFor(element);
@@ -658,8 +655,12 @@ export function createInputController(layoutOptions, editingPlatform, document, 
     wheel(root, x, y, deltaX, deltaY, deltaMode = 0, { shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
       return one(root, { kind: "wheel", x, y, deltaX, deltaY, deltaMode, shiftKey, altKey, ctrlKey, metaKey });
     },
-    keydown(root, key, { target = null, code = "", location = 0, repeat = false, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
-      return one(root, { kind: "key-down", target, key, code, location, repeat, shiftKey, altKey, ctrlKey, metaKey });
+    // `focusLeaves()` runs when Tab passes the last element of a document
+    // inside a different one; without it, the focus goes to the first one.
+    keydown(root, key, { target = null, code = "", location = 0, repeat = false, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false, focusLeaves } = {}) {
+      const result = one(root, { kind: "key-down", target, key, code, location, repeat, shiftKey, altKey, ctrlKey, metaKey, focusLeaves: focusLeaves !== undefined });
+      if (focusLeaves !== undefined && stateFor(root).core.status("input_focus_left_take") === 1) focusLeaves();
+      return result;
     },
     keyup(root, key, { target = null, code = "", location = 0, repeat = false, shiftKey = false, altKey = false, ctrlKey = false, metaKey = false } = {}) {
       return one(root, { kind: "key-up", target, key, code, location, repeat, shiftKey, altKey, ctrlKey, metaKey });

@@ -12,6 +12,7 @@ import { settleInDocumentTask } from "./realm-host-completions.js";
 import { claimRealmForDocument, installComponentGlobals } from "./component-globals.js";
 import { eraseEventListenersAndHandlers, installWindowEventHandlers } from "./event-handlers.js";
 import { componentCodeDocument } from "./component-code.js";
+import { installWindowNames } from "./window-names.js";
 
 // Script fetch belongs to the host; the realm's own fetch would bypass the
 // host's authority. A relative URL resolves against the document base URL,
@@ -76,6 +77,7 @@ export function enterDocumentRealm(document, installTasks, reportRejection, repo
   };
   let stopRejectionTracking = null;
   let stopExceptionTracking = null;
+  let removeWindowNames = () => {};
   const stopTracking = () => {
     const stops = [stopRejectionTracking, stopExceptionTracking];
     stopRejectionTracking = null;
@@ -113,6 +115,7 @@ export function enterDocumentRealm(document, installTasks, reportRejection, repo
     installWindowEventHandlers(globalObject, { replace: true });
     installDocumentFetch(globalObject, document);
     installTasks(globalObject);
+    removeWindowNames = installWindowNames(globalObject, document);
   } catch (error) {
     stopTracking();
     restoreGlobals(globalObject, previous, installedNames(globalObject, previous));
@@ -128,6 +131,7 @@ export function enterDocumentRealm(document, installTasks, reportRejection, repo
     // so the next document's window starts with none, as a new Window does.
     release() {
       try {
+        removeWindowNames();
         eraseEventListenersAndHandlers(globalObject, document._domCore);
         restoreGlobals(globalObject, previous, installed);
       } finally {

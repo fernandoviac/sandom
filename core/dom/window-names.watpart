@@ -1,0 +1,308 @@
+  ;; Named access on the Window object (HTML 7.2.2.3). An HTML element of a
+  ;; document tree gives the window of its document a named property: its
+  ;; ID, and for embed, form, img and object also its name. The empty
+  ;; string names nothing.
+  ;;
+  ;; The host keeps one property for each name on the window's prototype
+  ;; chain, so a name that no element has is no property at all. The core
+  ;; counts the uses of each name in each document that the host tracks
+  ;; (window_names_track), at each insertion, removal and attribute change,
+  ;; and queues a name that gets its first use or loses its last one. The
+  ;; epoch changes with each queued name; window_names_changes gives the
+  ;; queued names of a document. A document that the host does not track
+  ;; costs one global read for each change.
+  ;;
+  ;; Record: @0 next record, @4 document index, @8 slots (pointers to
+  ;; entries, open addressing), @12 slot count (a power of two), @16 used
+  ;; slots, @20 first queued entry.
+  ;; Entry: @0 name pointer, @4 name length, @8 hash, @12 uses, @16 whether
+  ;; the host has the name, @20 whether the entry is queued, @24 next
+  ;; queued entry.
+  (global $windowNames (mut i32) (i32.const 0))
+  (global $windowNamesEpoch (export "window_names_epoch_value") (mut i32) (i32.const 0))
+
+  (func $windowNamesRecord (param $document i32) (result i32)
+    (local $record i32)
+    (local.set $record (global.get $windowNames))
+    (block $done (loop $records
+      (br_if $done (i32.eqz (local.get $record)))
+      (br_if $done (i32.eq (i32.load offset=4 (local.get $record)) (local.get $document)))
+      (local.set $record (i32.load (local.get $record)))
+      (br $records)))
+    (local.get $record))
+
+  ;; The slot of name [$pointer, +$length) with hash $hash: the one that
+  ;; holds its entry, else the empty one that would.
+  (func $windowNamesSlot (param $record i32) (param $pointer i32) (param $length i32) (param $hash i32) (result i32)
+    (local $slot i32) (local $entry i32) (local $mask i32)
+    (local.set $mask (i32.sub (i32.load offset=12 (local.get $record)) (i32.const 1)))
+    (local.set $slot (i32.and (local.get $hash) (local.get $mask)))
+    (block $done (loop $probe
+      (local.set $entry (i32.load (i32.add (i32.load offset=8 (local.get $record)) (i32.shl (local.get $slot) (i32.const 2)))))
+      (br_if $done (i32.eqz (local.get $entry)))
+      (if (i32.eq (i32.load offset=8 (local.get $entry)) (local.get $hash))
+        (then (br_if $done (call $stringsEqual (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))
+          (local.get $pointer) (local.get $length)))))
+      (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (local.get $mask)))
+      (br $probe)))
+    (i32.add (i32.load offset=8 (local.get $record)) (i32.shl (local.get $slot) (i32.const 2))))
+
+  (func $windowNamesFreeEntry (param $entry i32)
+    (call $free (i32.load (local.get $entry)))
+    (call $free (local.get $entry)))
+
+  ;; Makes room: the entries in use move to slots of four times their
+  ;; number at least, and each entry without a use that the host does not
+  ;; have and that is not queued goes away.
+  (func $windowNamesGrow (param $record i32)
+    (local $old i32) (local $end i32) (local $at i32) (local $entry i32) (local $live i32) (local $capacity i32)
+    (local.set $old (i32.load offset=8 (local.get $record)))
+    (local.set $end (i32.add (local.get $old) (i32.shl (i32.load offset=12 (local.get $record)) (i32.const 2))))
+    (local.set $at (local.get $old))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $entry (i32.load (local.get $at)))
+      (if (local.get $entry) (then
+        (if (i32.or (i32.load offset=12 (local.get $entry))
+              (i32.or (i32.load offset=16 (local.get $entry)) (i32.load offset=20 (local.get $entry))))
+          (then (local.set $live (i32.add (local.get $live) (i32.const 1))))
+          (else
+            (call $windowNamesFreeEntry (local.get $entry))
+            (i32.store (local.get $at) (i32.const 0))))))
+      (local.set $at (i32.add (local.get $at) (i32.const 4)))
+      (br $slots)))
+    (local.set $capacity (i32.const 32))
+    (block $sized (loop $size
+      (br_if $sized (i32.ge_u (local.get $capacity) (i32.shl (local.get $live) (i32.const 2))))
+      (local.set $capacity (i32.shl (local.get $capacity) (i32.const 1)))
+      (br $size)))
+    (i32.store offset=8 (local.get $record) (call $allocate (i32.shl (local.get $capacity) (i32.const 2))))
+    (memory.fill (i32.load offset=8 (local.get $record)) (i32.const 0) (i32.shl (local.get $capacity) (i32.const 2)))
+    (i32.store offset=12 (local.get $record) (local.get $capacity))
+    (i32.store offset=16 (local.get $record) (local.get $live))
+    (local.set $at (local.get $old))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $entry (i32.load (local.get $at)))
+      (if (local.get $entry) (then
+        (i32.store (call $windowNamesSlot (local.get $record) (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry))
+          (i32.load offset=8 (local.get $entry))) (local.get $entry))))
+      (local.set $at (i32.add (local.get $at) (i32.const 4)))
+      (br $slots)))
+    (call $free (local.get $old)))
+
+  ;; Adds $change (1 or -1) to the uses of a name. A use that ends without
+  ;; a use that began is a fault of the tracking, and traps.
+  (func $windowNamesUse (param $record i32) (param $pointer i32) (param $length i32) (param $change i32)
+    (local $hash i32) (local $slot i32) (local $entry i32) (local $uses i32)
+    (if (i32.eqz (local.get $length)) (then (return)))
+    (local.set $hash (call $datalistHash (i32.const 0x811c9dc5) (local.get $pointer) (local.get $length)))
+    (local.set $slot (call $windowNamesSlot (local.get $record) (local.get $pointer) (local.get $length) (local.get $hash)))
+    (local.set $entry (i32.load (local.get $slot)))
+    (if (i32.eqz (local.get $entry)) (then
+      (if (i32.lt_s (local.get $change) (i32.const 0)) (then (unreachable)))
+      (if (i32.ge_u (i32.shl (i32.load offset=16 (local.get $record)) (i32.const 1)) (i32.load offset=12 (local.get $record)))
+        (then
+          (call $windowNamesGrow (local.get $record))
+          (local.set $slot (call $windowNamesSlot (local.get $record) (local.get $pointer) (local.get $length) (local.get $hash)))))
+      (local.set $entry (call $allocate (i32.const 28)))
+      (memory.fill (local.get $entry) (i32.const 0) (i32.const 28))
+      (i32.store (local.get $entry) (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
+      (i32.store offset=4 (local.get $entry) (local.get $length))
+      (i32.store offset=8 (local.get $entry) (local.get $hash))
+      (i32.store (local.get $slot) (local.get $entry))
+      (i32.store offset=16 (local.get $record) (i32.add (i32.load offset=16 (local.get $record)) (i32.const 1)))))
+    (local.set $uses (i32.add (i32.load offset=12 (local.get $entry)) (local.get $change)))
+    (if (i32.lt_s (local.get $uses) (i32.const 0)) (then (unreachable)))
+    (i32.store offset=12 (local.get $entry) (local.get $uses))
+    (if (i32.and (i32.ne (i32.ne (local.get $uses) (i32.const 0)) (i32.load offset=16 (local.get $entry)))
+          (i32.eqz (i32.load offset=20 (local.get $entry))))
+      (then
+        (i32.store offset=20 (local.get $entry) (i32.const 1))
+        (i32.store offset=24 (local.get $entry) (i32.load offset=20 (local.get $record)))
+        (i32.store offset=20 (local.get $record) (local.get $entry))
+        (global.set $windowNamesEpoch (i32.add (global.get $windowNamesEpoch) (i32.const 1))))))
+
+  ;; Whether node $index is an HTML element.
+  (func $windowNamesHtml (param $index i32) (result i32)
+    (local $node i32)
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return (i32.const 0))))
+    (call $stringsEqual (i32.load offset=60 (local.get $node)) (i32.load offset=64 (local.get $node)) (i32.const 0x03600400) (i32.const 28)))
+
+  ;; Whether HTML element $index gives the window its name attribute.
+  (func $windowNamesByName (param $index i32) (result i32)
+    (i32.or
+      (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036cdb90) (i32.const 3))
+        (call $inputControlTag (local.get $index) (i32.const 0x036e5826) (i32.const 4)))
+      (i32.or (call $inputControlTag (local.get $index) (i32.const 0x036d851c) (i32.const 5))
+        (call $inputControlTag (local.get $index) (i32.const 0x036d8524) (i32.const 6)))))
+
+  ;; The attribute that gives HTML element $index a window name: its id
+  ;; ($byName 0) or its name (1); 0 for none.
+  (func $windowNamesAttribute (param $index i32) (param $byName i32) (result i32)
+    (if (i32.eqz (local.get $byName))
+      (then (return (call $findAttributeByNamespace (call $selectionNode (local.get $index)) (i32.const 0) (i32.const 0) (i32.const 0x036cdbb2) (i32.const 2)))))
+    (if (i32.eqz (call $windowNamesByName (local.get $index))) (then (return (i32.const 0))))
+    (call $findAttributeByNamespace (call $selectionNode (local.get $index)) (i32.const 0) (i32.const 0) (i32.const 0x036cdb9e) (i32.const 4)))
+
+  (func $windowNamesElement (param $record i32) (param $index i32) (param $change i32)
+    (local $attribute i32)
+    (if (i32.eqz (call $windowNamesHtml (local.get $index))) (then (return)))
+    (local.set $attribute (call $windowNamesAttribute (local.get $index) (i32.const 0)))
+    (if (local.get $attribute)
+      (then (call $windowNamesUse (local.get $record) (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (local.get $change))))
+    (local.set $attribute (call $windowNamesAttribute (local.get $index) (i32.const 1)))
+    (if (local.get $attribute)
+      (then (call $windowNamesUse (local.get $record) (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (local.get $change)))))
+
+  ;; The subtree of $index entered ($change 1) its tree, or is about to
+  ;; leave it (-1). A shadow tree is not a part of the document tree.
+  (func $windowNamesSubtree (param $index i32) (param $change i32)
+    (local $node i32) (local $record i32) (local $next i32)
+    (if (i32.eqz (global.get $windowNames)) (then (return)))
+    ;; A node without children and without attributes gives no name.
+    (local.set $node (call $selectionNode (local.get $index)))
+    (if (i32.eqz (i32.load offset=20 (local.get $node))) (then
+      (if (i32.ne (i32.load (local.get $node)) (i32.const 1)) (then (return)))
+      (if (i32.eqz (i32.load offset=84 (local.get $node))) (then (return)))))
+    (local.set $record (call $windowNamesRecord (call $selectionRoot (local.get $index))))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    (local.set $next (local.get $index))
+    (loop $nodes
+      (call $windowNamesElement (local.get $record) (local.get $next) (local.get $change))
+      (local.set $next (call $formNext (local.get $next) (local.get $index)))
+      (br_if $nodes (local.get $next))))
+
+  ;; Attribute $attribute of element $index changed from the value
+  ;; [$old, +$oldLength) (length 0 for none) to its own value, or went away
+  ;; ($present 0).
+  (func $windowNamesAttributeChanged (param $index i32) (param $attribute i32) (param $old i32) (param $oldLength i32) (param $present i32)
+    (local $record i32)
+    (if (i32.eqz (global.get $windowNames)) (then (return)))
+    (if (i32.load offset=16 (local.get $attribute)) (then (return)))
+    (if (i32.eqz (call $stringsEqual (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute)) (i32.const 0x036cdbb2) (i32.const 2)))
+      (then
+        (if (i32.eqz (call $stringsEqual (i32.load offset=20 (local.get $attribute)) (i32.load offset=24 (local.get $attribute)) (i32.const 0x036cdb9e) (i32.const 4)))
+          (then (return)))
+        (if (i32.eqz (call $windowNamesByName (local.get $index))) (then (return)))))
+    (if (i32.eqz (call $windowNamesHtml (local.get $index))) (then (return)))
+    (local.set $record (call $windowNamesRecord (call $selectionRoot (local.get $index))))
+    (if (i32.eqz (local.get $record)) (then (return)))
+    ;; The new use comes first, so an equal value queues nothing.
+    (if (local.get $present)
+      (then (call $windowNamesUse (local.get $record) (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute)) (i32.const 1))))
+    (call $windowNamesUse (local.get $record) (local.get $old) (local.get $oldLength) (i32.const -1)))
+
+  (func $windowNamesRequireDocument (param $handle i64) (result i32)
+    (local $node i32)
+    (local.set $node (call $requireNode (local.get $handle)))
+    (if (i32.eqz (local.get $node)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $node)) (i32.const 9)) (then (call $continuationError) (return (i32.const 0))))
+    (i32.wrap_i64 (local.get $handle)))
+
+  ;; Starts to track the window names of document $handle. The names that
+  ;; its elements have already are its first changes.
+  (func (export "window_names_track") (param $handle i64) (result i32)
+    (local $document i32) (local $record i32)
+    (call $beginOperation)
+    (local.set $document (call $windowNamesRequireDocument (local.get $handle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (if (call $windowNamesRecord (local.get $document)) (then (call $continuationError) (return (i32.const 0))))
+    (local.set $record (call $allocate (i32.const 24)))
+    (memory.fill (local.get $record) (i32.const 0) (i32.const 24))
+    (i32.store (local.get $record) (global.get $windowNames))
+    (i32.store offset=4 (local.get $record) (local.get $document))
+    (call $windowNamesGrow (local.get $record))
+    (global.set $windowNames (local.get $record))
+    (call $windowNamesSubtree (local.get $document) (i32.const 1))
+    (i32.const 1))
+
+  (func $windowNamesRelease (param $document i32)
+    (local $record i32) (local $previous i32) (local $at i32) (local $end i32) (local $entry i32)
+    (local.set $record (global.get $windowNames))
+    (block $found (loop $records
+      (if (i32.eqz (local.get $record)) (then (return)))
+      (br_if $found (i32.eq (i32.load offset=4 (local.get $record)) (local.get $document)))
+      (local.set $previous (local.get $record))
+      (local.set $record (i32.load (local.get $record)))
+      (br $records)))
+    (if (local.get $previous)
+      (then (i32.store (local.get $previous) (i32.load (local.get $record))))
+      (else (global.set $windowNames (i32.load (local.get $record)))))
+    (local.set $at (i32.load offset=8 (local.get $record)))
+    (local.set $end (i32.add (local.get $at) (i32.shl (i32.load offset=12 (local.get $record)) (i32.const 2))))
+    (block $done (loop $slots
+      (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+      (local.set $entry (i32.load (local.get $at)))
+      (if (local.get $entry) (then (call $windowNamesFreeEntry (local.get $entry))))
+      (local.set $at (i32.add (local.get $at) (i32.const 4)))
+      (br $slots)))
+    (call $free (i32.load offset=8 (local.get $record)))
+    (call $free (local.get $record)))
+
+  ;; Stops the tracking of document $handle; a disposed document stops by
+  ;; itself ($freeSlot).
+  (func (export "window_names_release") (param $handle i64) (result i32)
+    (local $document i32)
+    (call $beginOperation)
+    (local.set $document (call $windowNamesRequireDocument (local.get $handle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (call $windowNamesRelease (local.get $document))
+    (i32.const 1))
+
+  ;; The names of tracked document $handle that began or ended since the
+  ;; last call. The result is their number; the output holds for each one
+  ;; whether an element has the name (u32), its byte length (u32) and its
+  ;; bytes. A name that ended and began again is not among them.
+  (func (export "window_names_changes") (param $handle i64) (result i32)
+    (local $document i32) (local $record i32) (local $entry i32) (local $count i32) (local $present i32)
+    (call $beginOperation)
+    (local.set $document (call $windowNamesRequireDocument (local.get $handle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (local.set $record (call $windowNamesRecord (local.get $document)))
+    (if (i32.eqz (local.get $record)) (then (call $continuationError) (return (i32.const 0))))
+    (call $specifiedStart (i32.const 256))
+    (local.set $entry (i32.load offset=20 (local.get $record)))
+    (i32.store offset=20 (local.get $record) (i32.const 0))
+    (block $done (loop $queued
+      (br_if $done (i32.eqz (local.get $entry)))
+      (i32.store offset=20 (local.get $entry) (i32.const 0))
+      (local.set $present (i32.ne (i32.load offset=12 (local.get $entry)) (i32.const 0)))
+      (if (i32.ne (local.get $present) (i32.load offset=16 (local.get $entry))) (then
+        (i32.store offset=16 (local.get $entry) (local.get $present))
+        (call $formEntryWord (local.get $present))
+        (call $formEntryWord (i32.load offset=4 (local.get $entry)))
+        (call $specifiedAppend (i32.load (local.get $entry)) (i32.load offset=4 (local.get $entry)))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))))
+      (local.set $entry (i32.load offset=24 (local.get $entry)))
+      (br $queued)))
+    (call $setStringOutput (global.get $specifiedPointer) (global.get $specifiedLength))
+    (local.get $count))
+
+  ;; The elements of document $handle's tree that give its window the name
+  ;; [$name, +$length), in tree order, as the list output.
+  (func (export "window_named_item") (param $handle i64) (param $name i32) (param $length i32) (result i32)
+    (local $document i32) (local $index i32) (local $byName i32) (local $attribute i32)
+    (call $beginOperation)
+    (local.set $document (call $windowNamesRequireDocument (local.get $handle)))
+    (if (i32.eqz (local.get $document)) (then (return (i32.const 0))))
+    (if (i32.eqz (call $validByteRange (local.get $name) (local.get $length))) (then (call $continuationError) (return (i32.const 0))))
+    (global.set $formListCount (i32.const 0))
+    (if (i32.eqz (local.get $length)) (then (return (call $formListOutput))))
+    (local.set $index (call $formNext (local.get $document) (local.get $document)))
+    (block $done (loop $nodes
+      (br_if $done (i32.eqz (local.get $index)))
+      (local.set $byName (i32.const 0))
+      (if (call $windowNamesHtml (local.get $index)) (then
+        (block $matched (loop $attributes
+          (local.set $attribute (call $windowNamesAttribute (local.get $index) (local.get $byName)))
+          (if (local.get $attribute) (then
+            (if (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
+                  (local.get $name) (local.get $length))
+              (then (call $formListPush (local.get $index)) (br $matched)))))
+          (local.set $byName (i32.add (local.get $byName) (i32.const 1)))
+          (br_if $attributes (i32.eq (local.get $byName) (i32.const 1)))))))
+      (local.set $index (call $formNext (local.get $index) (local.get $document)))
+      (br $nodes)))
+    (call $formListOutput))

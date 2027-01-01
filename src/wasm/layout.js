@@ -971,7 +971,8 @@ export const TEXT_DECORATION_DETAILS = layoutConstant("TEXT_DECORATION_DETAILS")
 // per line (0 solid, 1 double, 2 dotted, 3 dashed, 4 wavy) and the
 // underline position u8 (0 auto, 1 under, 2 from-font). Then the paint
 // order of SVG text u8 (0 fill before stroke, SVG_PAINT_ORDER_STROKE_FIRST
-// stroke before fill), text-decoration-skip-ink u8 (0 auto,
+// stroke before fill; an SVG shape packs its three steps there, see
+// NODE_SVG_PAINT_ORDER), text-decoration-skip-ink u8 (0 auto,
 // TEXT_DECORATION_SKIP_INK_NONE, TEXT_DECORATION_SKIP_INK_ALL), and the
 // emphasis mark (core/dom/text-paint-fields.watpart): flags u8
 // (TEXT_EMPHASIS_UNDER, TEXT_EMPHASIS_CURRENT_COLOR: the mark paints in the
@@ -1095,7 +1096,9 @@ export const LAYOUT_NODE_OFFSET_TRANSFORM_ORIGIN_Y_PERCENT = layoutConstant("NOD
 // + fh * h from TRANSFORM_PERCENT — and the engine folds it around
 // transform-origin at compose time (the DOM core's records; no provisional
 // layout is needed for percentage translations). An animation sample
-// overwrites the affine with form 0.
+// overwrites the affine with form 0. The forms 2 to 5 are projective
+// (core/engine/engine-record-layout.watpart, TRANSFORM_KIND_LEAD to
+// TRANSFORM_KIND_FOLDED); a host reads them, and writes none.
 export const LAYOUT_NODE_OFFSET_TRANSFORM_KIND = layoutConstant("NODE_TRANSFORM_KIND"); // u8
 export const LAYOUT_NODE_OFFSET_TRANSFORM_PERCENT = layoutConstant("NODE_TRANSFORM_PERCENT"); // f32[4]: ew, eh, fw, fh
 export const TRANSFORM_KIND_RESOLVED = layoutConstant("TRANSFORM_KIND_RESOLVED");
@@ -1272,16 +1275,17 @@ export const LAYOUT_NODE_OFFSET_MOTION = layoutConstant("NODE_MOTION"); // f32[6
 export const LAYOUT_NODE_OFFSET_CONTAINS_FIXED = layoutConstant("NODE_CONTAINS_FIXED"); // u8
 
 // The individual transform properties (CSS Transforms 2): translate as
-// f32[4] (x pixels, x fraction of the border-box width, y pixels, y
-// fraction of the border-box height), rotate as an f32 angle in radians,
-// scale as f32[2] (x, y), and a u8 that is 1 when they apply. The
+// f32[5] (x pixels, x fraction of the border-box width, y pixels, y
+// fraction of the border-box height, z pixels), rotate as f32[4] (the
+// angle in radians, then the axis, whose three zeros are the axis of z),
+// scale as f32[3], and a u8 that is 1 when they apply. The
 // NODE_TRANSFORM fields hold the `transform` list alone; the engine
 // composes translate, rotate, scale, then the list, around
 // transform-origin, where it resolves a node's matrix ($nodeOwnAffine).
 // A row with the byte 0 has no individual transform, whatever its values.
-export const LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSLATE = layoutConstant("NODE_INDIVIDUAL_TRANSLATE"); // f32[4]
-export const LAYOUT_NODE_OFFSET_INDIVIDUAL_ROTATE = layoutConstant("NODE_INDIVIDUAL_ROTATE"); // f32
-export const LAYOUT_NODE_OFFSET_INDIVIDUAL_SCALE = layoutConstant("NODE_INDIVIDUAL_SCALE"); // f32[2]
+export const LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSLATE = layoutConstant("NODE_INDIVIDUAL_TRANSLATE"); // f32[5]
+export const LAYOUT_NODE_OFFSET_INDIVIDUAL_ROTATE = layoutConstant("NODE_INDIVIDUAL_ROTATE"); // f32[4]
+export const LAYOUT_NODE_OFFSET_INDIVIDUAL_SCALE = layoutConstant("NODE_INDIVIDUAL_SCALE"); // f32[3]
 export const LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSFORM = layoutConstant("NODE_INDIVIDUAL_TRANSFORM"); // u8
 // 1 for a box of the top layer (CSS Positioned Layout 4): the box or the
 // ::backdrop box of an element rendered in the top layer, a child of the
@@ -1334,7 +1338,7 @@ export const COLUMN_WRAP_WRAP = layoutConstant("COLUMN_WRAP_WRAP");
 // whose parent is a multi-column container, or a block in its flow that
 // establishes no formatting context, spans every column and splits the
 // columns into rows above and below it.
-export const LAYOUT_NODE_OFFSET_COLUMN_SPAN = layoutConstant("NODE_COLUMN_SPAN"); // u8: COLUMN_SPAN_*
+export const LAYOUT_NODE_OFFSET_COLUMN_SPAN = layoutConstant("NODE_COLUMN_SPAN"); // u8: COLUMN_SPAN_* in bit 0, the limit of break-inside in bits 1 and 2
 export const COLUMN_SPAN_NONE = layoutConstant("COLUMN_SPAN_NONE");
 export const COLUMN_SPAN_ALL = layoutConstant("COLUMN_SPAN_ALL");
 // Native appearance (CSS UI 4 §5.1, `appearance`): the form control a box
@@ -2005,6 +2009,9 @@ export const CLIP_ENTRY_FLAG_ENABLED_Y = layoutConstant("CLIP_ENTRY_FLAG_ENABLED
 export const CLIP_ENTRY_FLAG_AFFINE = layoutConstant("CLIP_ENTRY_FLAG_AFFINE");
 export const CLIP_ENTRY_FLAG_PATH_MASK = layoutConstant("CLIP_ENTRY_FLAG_PATH_MASK");
 export const CLIP_ENTRY_FLAG_AREA = layoutConstant("CLIP_ENTRY_FLAG_AREA");
+// An edge of an oriented entry gives each pixel whole to the side that has
+// its centre: two parts of one translucent plane share it without a seam.
+export const CLIP_ENTRY_FLAG_CENTRE = layoutConstant("CLIP_ENTRY_FLAG_CENTRE");
 // The affine translation is a color glyph's origin, snapped as
 // CMD_SVG_PATH_FLAG_GLYPH_ORIGIN snaps it.
 export const CLIP_ENTRY_FLAG_GLYPH_ORIGIN = layoutConstant("CLIP_ENTRY_FLAG_GLYPH_ORIGIN");
@@ -3359,9 +3366,7 @@ export const FONT_STACK_UNLOADED = layoutConstant("FONT_STACK_UNLOADED");
 // natural height (an SVG image without width and height attributes); the
 // engine sizes it by the default sizing algorithm of CSS Images 3 §5.2,
 // with its natural ratio (0 for none).
-// 16 B/entry x 256 entries = 4096 B.
-export const IMAGE_TABLE_BASE = layoutConstant("IMAGE_TABLE_BASE");
-export const IMAGE_TABLE_SIZE = layoutConstant("IMAGE_TABLE_SIZE"); // 4096 B (16 B x 256 entries)
+// 16 B/entry; the engine moves the table as it grows.
 export const IMAGE_TABLE_ENTRY_SIZE = layoutConstant("IMAGE_TABLE_ENTRY_SIZE");
 export const IMAGE_TABLE_MAX_ENTRIES = layoutConstant("IMAGE_TABLE_MAX_ENTRIES");
 export const IMAGE_TABLE_OFFSET_WIDTH = layoutConstant("IMAGE_TABLE_OFFSET_WIDTH"); // u32: intrinsic width, px

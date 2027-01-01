@@ -21,7 +21,8 @@
   ;; width and height of its captured rectangle and its glyph count, per
   ;; glyph f64 source start, source end, x, width, top and bottom, per caret
   ;; stop f64 source offset, x, top, bottom and affinity (0 downstream, 1
-  ;; upstream). Every NaN is stored as the canonical NaN, so equal values
+  ;; upstream). A query's data then holds for each line the six f64 of its
+  ;; affine ($textStoreAffines). Every NaN is stored as the canonical NaN, so equal values
   ;; are equal bytes, and -0 stays apart from +0.
   (global $TEXT_STORE_COUNT i32 (i32.const 4)) (; host ;)
   (global $TEXT_STORE_ENTRIES i32 (i32.const 16)) (; host ;)
@@ -157,13 +158,14 @@
     (block $counted (loop $count
       (br_if $counted (i32.lt_s (local.get $operation) (i32.const 0)))
       (local.set $glyphCount (i32.add (local.get $glyphCount)
-        (i32.load offset=8 (i32.add (local.get $operations) (i32.mul (local.get $operation) (i32.const 80))))))
+        (i32.load offset=8 (i32.add (local.get $operations) (i32.mul (local.get $operation) (global.get $TEXT_CAPTURE_OPERATION_SIZE))))))
       (local.set $operation (i32.load (i32.add (local.get $next) (i32.shl (local.get $operation) (i32.const 2)))))
       (br $count)))
     (local.set $caretCount (i32.shl (local.get $glyphCount) (i32.const 1)))
     (local.set $data (call $tryAllocate (i32.add (i32.const 16) (i32.shl
       (i32.add (i32.mul (local.get $lineCount) (i32.const 5))
-        (i32.add (i32.mul (local.get $glyphCount) (i32.const 6)) (i32.mul (local.get $caretCount) (i32.const 5))))
+        (i32.add (i32.add (i32.mul (local.get $glyphCount) (i32.const 6)) (i32.mul (local.get $caretCount) (i32.const 5)))
+          (select (i32.mul (local.get $lineCount) (i32.const 6)) (i32.const 0) (local.get $query))))
       (i32.const 3)))))
     (local.set $temporary (call $tryAllocate (select (i32.mul (local.get $caretCount) (i32.const 24)) (i32.const 24) (local.get $caretCount))))
     (if (i32.or (i32.eqz (local.get $data)) (i32.eqz (local.get $temporary)))
@@ -181,7 +183,7 @@
     (local.set $operation (local.get $first))
     (block $lines (loop $line
       (br_if $lines (i32.lt_s (local.get $operation) (i32.const 0)))
-      (local.set $index (i32.add (local.get $operations) (i32.mul (local.get $operation) (i32.const 80))))
+      (local.set $index (i32.add (local.get $operations) (i32.mul (local.get $operation) (global.get $TEXT_CAPTURE_OPERATION_SIZE))))
       (f64.store (local.get $anchor) (call $textStoreCanonical (f64.load offset=16 (local.get $index))))
       (f64.store offset=8 (local.get $anchor) (call $textStoreCanonical (f64.load offset=24 (local.get $index))))
       (f64.store offset=16 (local.get $anchor) (call $textStoreCanonical (f64.load offset=32 (local.get $index))))
@@ -253,7 +255,37 @@
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $keep)))
     (i32.store offset=12 (local.get $data) (local.get $used))
+    (if (local.get $query)
+      (then
+        (local.set $anchor (i32.add (local.get $data) (call $textStoreDataSize (local.get $data))))
+        (local.set $operation (local.get $first))
+        (block $placed (loop $affines
+          (br_if $placed (i32.lt_s (local.get $operation) (i32.const 0)))
+          (memory.copy (local.get $anchor)
+            (i32.add (i32.add (local.get $operations) (i32.mul (local.get $operation) (global.get $TEXT_CAPTURE_OPERATION_SIZE))) (i32.const 80))
+            (i32.const 48))
+          (local.set $anchor (i32.add (local.get $anchor) (i32.const 48)))
+          (local.set $operation (i32.load (i32.add (local.get $next) (i32.shl (local.get $operation) (i32.const 2)))))
+          (br $affines)))))
     (local.get $data))
+
+  ;; The affines of the lines of text node $owner in store $store, in line
+  ;; order (geometry-text-capture.watpart, an operation's), or 0 without
+  ;; them: a query's store alone has them.
+  (func $textStoreAffines (param $store i32) (param $owner i64) (result i32)
+    (local $entry i32) (local $end i32)
+    (if (i32.eqz (local.get $store)) (then (return (i32.const 0))))
+    (local.set $entry (i32.add (local.get $store) (i32.const 16)))
+    (local.set $end (i32.add (local.get $entry) (i32.shl (i32.load offset=4 (local.get $store)) (i32.const 6))))
+    (block $done (loop $entries
+      (br_if $done (i32.ge_u (local.get $entry) (local.get $end)))
+      (if (i64.eq (i64.load (local.get $entry)) (local.get $owner))
+        (then
+          (br_if $done (i32.load offset=52 (local.get $entry)))
+          (return (i32.add (i32.load offset=12 (local.get $entry)) (call $textStoreDataSize (i32.load offset=12 (local.get $entry)))))))
+      (local.set $entry (i32.add (local.get $entry) (i32.const 64)))
+      (br $entries)))
+    (i32.const 0))
 
   ;; Whether the previous entry's data still describes the owner's lines:
   ;; every line rectangle has its captured size and the same move. Returns
@@ -264,13 +296,13 @@
     (if (i32.ne (i32.load offset=4 (local.get $data)) (local.get $lineCount))
       (then (return (i32.const 0) (f64.const 0) (f64.const 0))))
     (local.set $anchor (i32.add (local.get $data) (i32.const 16)))
-    (local.set $record (i32.add (local.get $operations) (i32.mul (local.get $first) (i32.const 80))))
+    (local.set $record (i32.add (local.get $operations) (i32.mul (local.get $first) (global.get $TEXT_CAPTURE_OPERATION_SIZE))))
     (local.set $deltaX (f64.sub (f64.load offset=16 (local.get $record)) (f64.load (local.get $anchor))))
     (local.set $deltaY (f64.sub (f64.load offset=24 (local.get $record)) (f64.load offset=8 (local.get $anchor))))
     (local.set $operation (local.get $first))
     (block $done (loop $lines
       (br_if $done (i32.lt_s (local.get $operation) (i32.const 0)))
-      (local.set $record (i32.add (local.get $operations) (i32.mul (local.get $operation) (i32.const 80))))
+      (local.set $record (i32.add (local.get $operations) (i32.mul (local.get $operation) (global.get $TEXT_CAPTURE_OPERATION_SIZE))))
       (if (i32.or
             (i32.or (f64.ne (f64.sub (f64.load offset=16 (local.get $record)) (f64.load (local.get $anchor))) (local.get $deltaX))
               (f64.ne (f64.sub (f64.load offset=24 (local.get $record)) (f64.load offset=8 (local.get $anchor))) (local.get $deltaY)))
@@ -287,8 +319,8 @@
   ;; (0 for none) whose values hold. With $keep, a text node owner none of
   ;; whose rows is among the $loweredCount rows at $lowered (u32) keeps its
   ;; previous data when its lines moved together, the move becoming its
-  ;; translation. With $query (a query emit's capture) only text nodes own
-  ;; entries, and a glyph spans its text box. Each text control entry
+  ;; translation. With $query (a query emit's capture) only text nodes and
+  ;; text controls own entries, and a glyph spans its text box. Each text control entry
   ;; carries the control's selection ($textStoreSelectControls). Returns 0
   ;; after an error.
   (func $geometryTextStoreExport (export "geometry_text_store") (param $capture i32) (param $previous i32) (param $lowered i32) (param $loweredCount i32)
@@ -349,11 +381,11 @@
       (local.set $index (i32.const 0))
       (block $grouped (loop $group
         (br_if $grouped (i32.ge_u (local.get $index) (local.get $count)))
-        (local.set $operation (i32.add (local.get $operations) (i32.mul (local.get $index) (i32.const 80))))
+        (local.set $operation (i32.add (local.get $operations) (i32.mul (local.get $index) (global.get $TEXT_CAPTURE_OPERATION_SIZE))))
         (i32.store (i32.add (local.get $next) (i32.shl (local.get $index) (i32.const 2))) (i32.const -1))
         (local.set $kind (i32.load offset=56 (local.get $operation)))
         (if (i32.and (i32.and (i32.ne (local.get $kind) (i32.const 0))
-              (i32.or (i32.eqz (local.get $query)) (i32.eq (local.get $kind) (global.get $TEXT_OWNER_NODE))))
+              (i32.or (i32.eq (local.get $kind) (global.get $TEXT_OWNER_CONTROL)) (i32.or (i32.eqz (local.get $query)) (i32.eq (local.get $kind) (global.get $TEXT_OWNER_NODE)))))
             (i32.ne (i32.load offset=8 (local.get $operation)) (i32.const 0)))
           (then
             (local.set $row (i32.load (local.get $operation)))
@@ -484,7 +516,7 @@
           (then
             (drop (call $textStoreStickyTranslate (local.get $entry)
               (i32.add (i32.load offset=60 (i32.add (local.get $operations)
-                (i32.mul (i32.load offset=12 (local.get $owner)) (i32.const 80)))) (i32.const 1))))
+                (i32.mul (i32.load offset=12 (local.get $owner)) (global.get $TEXT_CAPTURE_OPERATION_SIZE)))) (i32.const 1))))
             (if (local.get $previousEntry)
               (then
                 (if (i32.or (f32.ne (f32.load offset=56 (local.get $entry)) (f32.load offset=56 (local.get $previousEntry)))

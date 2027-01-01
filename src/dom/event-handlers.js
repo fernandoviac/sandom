@@ -101,6 +101,14 @@ function invokeHandler(record, target, type, event) {
     return;
   }
   const result = callback.call(target, event);
+  // A BeforeUnloadEvent, whose returnValue is a string: any result asks the
+  // user (HTML "the event handler processing algorithm").
+  if (type === "beforeunload" && isWindow(target) && typeof event.returnValue === "string") {
+    if (result === null || result === undefined) return;
+    event.preventDefault();
+    if (event.returnValue === "") event.returnValue = result;
+    return;
+  }
   const core = target._domCore;
   if (core !== undefined) {
     if (core.status("event_handler_result", typeof result === "boolean" ? 1 : 0, result ? 1 : 0)) {

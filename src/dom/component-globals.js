@@ -1,6 +1,7 @@
 import { messageChannelInterfaces } from "./message-channel.js";
 import { installRealmHostCompletions, settleInDocumentTask } from "./realm-host-completions.js";
 import { installRealmDefaultLocale } from "./realm-locale.js";
+import { installRealmTimeZone } from "./realm-time-zone.js";
 import { hostClearTimeout, hostSetTimeout } from "../host-clock.js";
 import { documentTimelineInterface, fixDocumentClock } from "./document-clock.js";
 import { installPageClock } from "./page-clock.js";
@@ -78,6 +79,7 @@ import {
   isHostEvent,
   removeEventListener as removeComponentEventListener,
   registerEventTargetWrapper,
+  PageTransitionEvent,
   sandomEventForHostEvent,
   SDErrorEvent,
   SDEventTarget,
@@ -112,9 +114,19 @@ import {
   DocumentIntersectionObserver,
   DocumentResizeObserver,
 } from "./rendering-observers.js";
-import { DOMRect, DOMRectReadOnly } from "./geometry-interfaces.js";
+import {
+  DOMMatrix,
+  DOMMatrixReadOnly,
+  DOMPoint,
+  DOMPointReadOnly,
+  DOMQuad,
+  DOMRect,
+  DOMRectList,
+  DOMRectReadOnly,
+} from "./geometry-interfaces.js";
 import {
   createImplicitComponentEnvironment,
+  normalizeComponentEnvironmentOptions,
   HashChangeEvent,
   History,
   Location,
@@ -124,7 +136,7 @@ import {
   ScreenOrientation,
 } from "./component-environment.js";
 import { Clipboard, ClipboardItem } from "./clipboard.js";
-import { scrollRead } from "./scroll-core.js";
+import { viewportScrollLeft, viewportScrollTop } from "./layout-getters.js";
 import { scheduleFocusFixup } from "./input-activation.js";
 import { installWindowEventHandlers } from "./event-handlers.js";
 import {
@@ -136,10 +148,6 @@ import {
 } from "./component-code.js";
 import { Animation, CSSAnimation, CSSTransition, effectInterfaces } from "./animation.js";
 import { ScrollTimeline, ViewTimeline } from "./scroll-timeline.js";
-import { layoutConstant } from "../wasm/layout-table.js";
-
-const SCROLL_ACCEPTED_LEFT = layoutConstant("SCROLL_ACCEPTED_LEFT");
-const SCROLL_ACCEPTED_TOP = layoutConstant("SCROLL_ACCEPTED_TOP");
 
 // WebIDL "length" of the interface objects whose Sandom class takes
 // internal constructor arguments: the number of required arguments of the
@@ -171,13 +179,13 @@ function reportsException(event) {
 }
 
 // window.scrollX and scrollY (and the visual viewport's page offsets): the
-// effective offset, slot 2 left or 3 top, of the component surface's
-// viewport. These reads update layout in Chrome, so they run the focus
-// check (scheduleFocusFixup).
-function viewportScrollOffset(document, slot) {
+// scroll position of the component surface's viewport, by `read`
+// (viewportScrollLeft or viewportScrollTop). These reads update layout in
+// Chrome, so they run the focus check (scheduleFocusFixup).
+function viewportScrollOffset(document, read) {
   scheduleFocusFixup(document);
   const surface = document._componentRenderSurface;
-  return surface ? scrollRead(surface.viewport, slot) : 0;
+  return surface ? read(surface, document) : 0;
 }
 
 // The owners of each realm's global object, keyed by that global object, so
@@ -392,7 +400,11 @@ function documentInterfaceConstructor(name, engineConstructor, convertArguments 
 export function installComponentGlobals(
   target,
   document,
-  componentEnvironment = createImplicitComponentEnvironment(target, document),
+  componentEnvironment = createImplicitComponentEnvironment(
+    target,
+    document,
+    normalizeComponentEnvironmentOptions(document._environmentOptions, target),
+  ),
 ) {
   if (componentEnvironment.document !== document) {
     throw new TypeError(
@@ -518,24 +530,12 @@ export function installComponentGlobals(
       parseHTMLDocument,
       parseXMLDocument,
     }),
-    CustomElementRegistry: class extends CustomElementRegistry {
-      constructor(options = {}) {
-        super({ ...options, core: document._domCore });
-      }
-      static [Symbol.hasInstance](value) {
-        return value instanceof CustomElementRegistry;
-      }
-    },
+    CustomElementRegistry: documentInterfaceConstructor("CustomElementRegistry", CustomElementRegistry,
+      ([options = {}]) => [{ ...options, core: document._domCore }]),
     ElementInternals,
     CustomStateSet,
-    CSSStyleSheet: class extends CSSStyleSheet {
-      constructor(options = {}) {
-        super({ ...options, document, core: document._domCore });
-      }
-      static [Symbol.hasInstance](value) {
-        return value instanceof CSSStyleSheet;
-      }
-    },
+    CSSStyleSheet: documentInterfaceConstructor("CSSStyleSheet", CSSStyleSheet,
+      ([options = {}]) => [{ ...options, document, core: document._domCore }]),
     CSSRule,
     CSSStyleRule,
     CSSGroupingRule,
@@ -561,6 +561,7 @@ export function installComponentGlobals(
     ScreenOrientation,
     Clipboard,
     ClipboardItem,
+    PageTransitionEvent,
     PopStateEvent,
     HashChangeEvent,
     Animation,
@@ -580,7 +581,7 @@ export function installComponentGlobals(
   }
   // These interface objects are the window's own classes; each prototype
   // has its own class string, the interface's name (Web IDL §3.7.3).
-  for (const name of ["DOMParser", "CustomElementRegistry", "CSSStyleSheet", "AnimationEffect", "KeyframeEffect"]) {
+  for (const name of ["DOMParser", "AnimationEffect", "KeyframeEffect"]) {
     Object.defineProperty(constructors[name].prototype, Symbol.toStringTag, { value: name, configurable: true });
   }
   constructors.NodeFilter = Object.freeze({
@@ -617,7 +618,16 @@ export function installComponentGlobals(
       Object.defineProperty(target, name, { configurable: true, writable: true, value: constructor });
     }
     installRealmHostCompletions(target, document);
-    installRealmDefaultLocale(target, componentEnvironment.language);
+    installRealmDefaultLocale(target, () => componentEnvironment.locale);
+    // The window of the module scripts (createInputWindow) has no intrinsics.
+    if (target.Intl !== undefined) {
+      let useTimeZone = null;
+      document._useRealmTimeZone = (timeZone) => {
+        useTimeZone ??= installRealmTimeZone(target, () => componentEnvironment.locale);
+        useTimeZone(timeZone);
+      };
+      if (document._timeZone !== undefined) document._useRealmTimeZone(document._timeZone);
+    }
   }
   // Window.createImageBitmap (src/dom/canvas-image-bitmap.js).
   Object.defineProperty(target, "createImageBitmap", {
@@ -629,7 +639,12 @@ export function installComponentGlobals(
       },
     }.createImageBitmap,
   });
-  for (const [name, value] of [["DOMRectReadOnly", DOMRectReadOnly], ["DOMRect", DOMRect]]) {
+  const geometryInterfaces = {
+    DOMPointReadOnly, DOMPoint, DOMRectReadOnly, DOMRect, DOMRectList, DOMQuad, DOMMatrixReadOnly, DOMMatrix,
+    // A legacy window alias of DOMMatrix.
+    WebKitCSSMatrix: DOMMatrix,
+  };
+  for (const [name, value] of Object.entries(geometryInterfaces)) {
     Object.defineProperty(target, name, { configurable: true, writable: true, value });
   }
   Object.defineProperty(target, "MutationObserver", {
@@ -690,27 +705,35 @@ export function installComponentGlobals(
       enumerable: true,
       get: () => {
         scheduleFocusFixup(document);
-        return document._componentRenderSurface?.viewport.width ?? 0;
+        return document._componentRenderSurface?.viewport.width ?? componentEnvironment.viewport.width;
       },
     },
     height: {
       enumerable: true,
       get: () => {
         scheduleFocusFixup(document);
-        return document._componentRenderSurface?.viewport.height ?? 0;
+        return document._componentRenderSurface?.viewport.height ?? componentEnvironment.viewport.height;
       },
     },
     offsetLeft: { enumerable: true, value: 0 },
     offsetTop: { enumerable: true, value: 0 },
     pageLeft: {
       enumerable: true,
-      get: () => viewportScrollOffset(document, SCROLL_ACCEPTED_LEFT),
+      get: () => viewportScrollOffset(document, viewportScrollLeft),
     },
     pageTop: {
       enumerable: true,
-      get: () => viewportScrollOffset(document, SCROLL_ACCEPTED_TOP),
+      get: () => viewportScrollOffset(document, viewportScrollTop),
     },
-    scale: { enumerable: true, value: 1 },
+    // The host magnifies the document through the raster scale and keeps the
+    // density (SandomViewport).
+    scale: {
+      enumerable: true,
+      get: () => {
+        const viewport = document._componentRenderSurface?.viewport;
+        return viewport === undefined ? 1 : viewport.deviceScale / (viewport.density ?? viewport.deviceScale);
+      },
+    },
   });
   Object.defineProperty(target, "visualViewport", {
     configurable: true,
@@ -877,8 +900,7 @@ export function installComponentGlobals(
           "default",
           false,
         );
-        return document._componentRenderSurface?.viewport.width ??
-          document.documentElement?.clientWidth ?? 0;
+        return document._componentRenderSurface?.viewport.width ?? componentEnvironment.viewport.width;
       },
     },
     innerHeight: {
@@ -890,25 +912,24 @@ export function installComponentGlobals(
           "default",
           false,
         );
-        return document._componentRenderSurface?.viewport.height ??
-          document.documentElement?.clientHeight ?? 0;
+        return document._componentRenderSurface?.viewport.height ?? componentEnvironment.viewport.height;
       },
     },
     pageXOffset: {
       configurable: true,
-      get: () => viewportScrollOffset(document, SCROLL_ACCEPTED_LEFT),
+      get: () => viewportScrollOffset(document, viewportScrollLeft),
     },
     pageYOffset: {
       configurable: true,
-      get: () => viewportScrollOffset(document, SCROLL_ACCEPTED_TOP),
+      get: () => viewportScrollOffset(document, viewportScrollTop),
     },
     scrollX: {
       configurable: true,
-      get: () => viewportScrollOffset(document, SCROLL_ACCEPTED_LEFT),
+      get: () => viewportScrollOffset(document, viewportScrollLeft),
     },
     scrollY: {
       configurable: true,
-      get: () => viewportScrollOffset(document, SCROLL_ACCEPTED_TOP),
+      get: () => viewportScrollOffset(document, viewportScrollTop),
     },
   });
   // window.scroll, scrollTo and scrollBy (CSSOM View) scroll the viewport:

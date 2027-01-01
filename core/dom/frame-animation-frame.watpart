@@ -62,8 +62,6 @@
     (if (call $frameStepFailed) (then (return (i32.const 0))))
     (drop (call $frameTransitionsFinished (local.get $handle) (local.get $time)))
     (if (call $frameStepFailed) (then (return (i32.const 0))))
-    (drop (call $frameContentStart (local.get $handle) (local.get $time)))
-    (if (call $frameStepFailed) (then (return (i32.const 0))))
     (drop (call $frameCssAnimationsUpdate (local.get $handle) (local.get $root) (local.get $catalog) (i32.const 0)
       (global.get $FRAME_TRANSITIONS_FRAME) (local.get $time) (i32.const 1)))
     (if (call $frameStepFailed) (then (return (i32.const 0))))
@@ -156,7 +154,8 @@
   ;; Step 3b at time $time: the samples of every held track, from the rows
   ;; of the frame's publication (@88), into the surface's computed samples
   ;; owner (@4), when it has one. Returns 2 when a captured track animates
-  ;; a transform, else 1; 0 with the error set.
+  ;; a transform, or the opacity of a box with transform-style: preserve-3d,
+  ;; which flattens it, else 1; 0 with the error set.
   (func (export "frame_animations_capture") (param $handle i64) (param $time f64) (result i32)
     (local $state i32) (local $owner i32) (local $table i32) (local $published i32) (local $slot i32)
     (local $property i32) (local $transformed i32)
@@ -177,6 +176,13 @@
           (if (i32.or (i32.or (i32.eq (local.get $property) (i32.const 15)) (i32.eq (local.get $property) (i32.const 26)))
                 (i32.or (i32.eq (local.get $property) (i32.const 32)) (i32.eq (local.get $property) (i32.const 33))))
             (then (local.set $transformed (i32.const 1))))
+          (if (i32.eq (local.get $property) (i32.const 12))
+            (then
+              (if (i32.and (global.get $ENGINE_SCENE_FLAG_PRESERVES)
+                    (i32.load8_u (i32.add (global.get $ENGINE_LAYOUT_NODE_OFFSET_SCENE_FLAGS)
+                      (i32.add (i32.load offset=36 (local.get $published)) (i32.load (i32.add (i32.load offset=32 (local.get $published))
+                        (i32.shl (i32.load16_u (call $renderer_engine_animationTrackRecord (local.get $slot))) (i32.const 2))))))))
+                (then (local.set $transformed (i32.const 1))))))
           (call $readbackTrackCapture (local.get $owner) (local.get $table) (local.get $slot) (local.get $published)
             (i32.const 0) (local.get $time))))
       (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
@@ -204,9 +210,8 @@
     (if (call $frameStepFailed) (then (return (i32.const -1))))
     (i32.gt_s (local.get $moved) (i32.const 0)))
 
-  ;; Step 5: whether a running transition, CSS animation or content
-  ;; animation owes a frame at time $time. Returns 1 or 0, -1 with the
-  ;; error set.
+  ;; Step 5: whether a running transition or CSS animation owes a frame at
+  ;; time $time. Returns 1 or 0, -1 with the error set.
   (func (export "frame_animations_due") (param $handle i64) (param $time f64) (result i32)
     (local $owed i32)
     (local.set $owed (call $frameAnimationsOwed (local.get $handle) (local.get $time)))
@@ -216,14 +221,13 @@
   (func $frameAnimationsOwed (param $handle i64) (param $time f64) (result i32)
     (if (call $frameTransitionsActive (local.get $handle) (local.get $time) (i32.const 0)) (then (return (i32.const 1))))
     (if (call $frameStepFailed) (then (return (i32.const 0))))
-    (if (call $frameContentActive (local.get $handle) (local.get $time)) (then (return (i32.const 1))))
-    (if (call $frameStepFailed) (then (return (i32.const 0))))
-    (call $frameCssOwed (local.get $handle) (local.get $time)))
+    (call $frameCssOwed (local.get $handle) (local.get $time) (i32.const 0)))
 
   ;; Whether a live CSS animation of the surface needs a frame at time
   ;; $time (ANIMATION_VALUE_NEEDS_FRAME), as frame_css_animations_frame
-  ;; counts them, without its notes.
-  (func $frameCssOwed (param $handle i64) (param $time f64) (result i32)
+  ;; counts them, without its notes; with $content, one whose keyframes
+  ;; declare content.
+  (func $frameCssOwed (param $handle i64) (param $time f64) (param $content i32) (result i32)
     (local $state i32) (local $index i32) (local $entry i32) (local $owed i32)
     (local.set $state (call $frameOperationBegin (local.get $handle)))
     (if (local.get $state)
@@ -231,7 +235,7 @@
         (block $done (loop $entries
           (br_if $done (i32.ge_u (local.get $index) (i32.load offset=100 (local.get $state))))
           (local.set $entry (call $frameCssAt (local.get $state) (local.get $index)))
-          (if (i32.load offset=16 (local.get $entry))
+          (if (select (call $frameContentLive (local.get $entry)) (i32.load offset=16 (local.get $entry)) (local.get $content))
             (then
               (if (f64.ne (call $animationValueOperation (i64.load (local.get $entry)) (global.get $ANIMATION_VALUE_NEEDS_FRAME)
                     (local.get $time)) (f64.const 0))
@@ -361,8 +365,8 @@
   ;; $scale): it holds a scene ($prepared) and has presented a frame
   ;; ($presented), which it rasterizes. A scroll since the scene build
   ;; (document_frame_scene_built) is a pending scroll; a running
-  ;; transition or animation is an animation, and a running content
-  ;; animation one that the retained scene cannot carry. The style and
+  ;; transition or animation is an animation, and one whose keyframes
+  ;; declare content is one that the retained scene cannot carry. The style and
   ;; viewport hold when the document's style generation, the fonts, the
   ;; resources and the viewport are those of the scene build. A native
   ;; host has no rendering observers and no scroll anchors of its own.
@@ -383,7 +387,7 @@
     (if (call $frameAnimationsOwed (local.get $handle) (local.get $time))
       (then (local.set $flags (i32.or (local.get $flags) (i32.const 8)))))
     (if (call $frameStepFailed) (then (return (i32.const -1))))
-    (if (call $frameContentActive (local.get $handle) (local.get $time))
+    (if (call $frameCssOwed (local.get $handle) (local.get $time) (i32.const 1))
       (then (local.set $flags (i32.or (local.get $flags) (i32.const 131072)))))
     (if (call $frameStepFailed) (then (return (i32.const -1))))
     (if (i32.and

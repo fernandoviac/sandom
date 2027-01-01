@@ -335,6 +335,7 @@
   (global $tsHtmlColorScratch (mut i32) (i32.const 0))
   (func $tsHtmlColor (param $nodePtr i32) (result i32)
     (local $packed i32) (local $component i32)
+    (if (global.get $textClipDepth) (then (return (call $textClipColorPointer))))
     (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_STROKE_SET))))
       (then (return (i32.add (local.get $nodePtr) (global.get $NODE_TEXT_COLOR)))))
     (if (i32.eqz (global.get $tsHtmlColorScratch))
@@ -418,6 +419,48 @@
     (f32.store offset=8 (local.get $color) (f32.const 0.49803922))
     (f32.store offset=12 (local.get $color) (f32.const 1)))
 
+  ;; $textPaintServerFill for SVG text $nodePtr in its whole text's user
+  ;; space: a segment on a textPath's path takes the paint server of the
+  ;; text where it stands, so the current transform, and $xform with it,
+  ;; sheds the segment's own for the server.
+  (func $textPaintServerWrap (param $start i32) (param $nodePtr i32) (param $which i32) (param $text i32)
+    (param $xform i32) (param $outset f32) (result i32)
+    (local $a f32) (local $b f32) (local $c f32) (local $d f32) (local $e f32) (local $f f32) (local $active i32)
+    (local $own i32) (local $x f32) (local $y f32) (local $moved i32)
+    (if (i32.eqz (call $svgTextOnPath (local.get $nodePtr)))
+      (then (return (call $textPaintServerFill (local.get $start) (local.get $nodePtr) (local.get $which) (local.get $text)
+        (local.get $xform) (local.get $outset)))))
+    (local.set $a (global.get $curXformA)) (local.set $b (global.get $curXformB))
+    (local.set $c (global.get $curXformC)) (local.set $d (global.get $curXformD))
+    (local.set $e (global.get $curXformE)) (local.set $f (global.get $curXformF))
+    (local.set $active (global.get $curXformActive))
+    ;; The inverse of a rotation is its transpose.
+    (local.set $own (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM)))
+    (local.set $x (f32.neg (f32.add (f32.mul (f32.load (local.get $own)) (f32.load offset=16 (local.get $own)))
+      (f32.mul (f32.load offset=4 (local.get $own)) (f32.load offset=20 (local.get $own))))))
+    (local.set $y (f32.neg (f32.add (f32.mul (f32.load offset=8 (local.get $own)) (f32.load offset=16 (local.get $own)))
+      (f32.mul (f32.load offset=12 (local.get $own)) (f32.load offset=20 (local.get $own))))))
+    (global.set $curXformA (f32.add (f32.mul (local.get $a) (f32.load (local.get $own))) (f32.mul (local.get $c) (f32.load offset=8 (local.get $own)))))
+    (global.set $curXformB (f32.add (f32.mul (local.get $b) (f32.load (local.get $own))) (f32.mul (local.get $d) (f32.load offset=8 (local.get $own)))))
+    (global.set $curXformC (f32.add (f32.mul (local.get $a) (f32.load offset=4 (local.get $own))) (f32.mul (local.get $c) (f32.load offset=12 (local.get $own)))))
+    (global.set $curXformD (f32.add (f32.mul (local.get $b) (f32.load offset=4 (local.get $own))) (f32.mul (local.get $d) (f32.load offset=12 (local.get $own)))))
+    (global.set $curXformE (f32.add (f32.add (f32.mul (local.get $a) (local.get $x)) (f32.mul (local.get $c) (local.get $y))) (local.get $e)))
+    (global.set $curXformF (f32.add (f32.add (f32.mul (local.get $b) (local.get $x)) (f32.mul (local.get $d) (local.get $y))) (local.get $f)))
+    (global.set $curXformActive (i32.const 1))
+    (local.set $own (call $cgAllocate (i32.const 24)))
+    (f32.store (local.get $own) (global.get $curXformA)) (f32.store offset=4 (local.get $own) (global.get $curXformB))
+    (f32.store offset=8 (local.get $own) (global.get $curXformC)) (f32.store offset=12 (local.get $own) (global.get $curXformD))
+    (f32.store offset=16 (local.get $own) (call $scrollAdjE (global.get $curXformE)))
+    (f32.store offset=20 (local.get $own) (call $scrollAdjF (global.get $curXformF)))
+    (local.set $moved (call $textPaintServerFill (local.get $start) (local.get $nodePtr) (local.get $which) (local.get $text)
+      (local.get $own) (local.get $outset)))
+    (call $hb_free (local.get $own))
+    (global.set $curXformA (local.get $a)) (global.set $curXformB (local.get $b))
+    (global.set $curXformC (local.get $c)) (global.set $curXformD (local.get $d))
+    (global.set $curXformE (local.get $e)) (global.set $curXformF (local.get $f))
+    (global.set $curXformActive (local.get $active))
+    (local.get $moved))
+
   ;; Makes the commands from $start to the command cursor, the fill
   ;; ($which 0) or the stroke ($which 1) of the SVG text node at $nodePtr,
   ;; the mask layer of its paint server, and paints the server in the
@@ -428,7 +471,7 @@
   ;; text without a box paints no glyph: its commands are dropped. Returns
   ;; where the commands start after the move. Does nothing in the counting
   ;; state, which may have overwritten the commands.
-  (func $textPaintServerWrap (param $start i32) (param $nodePtr i32) (param $which i32) (param $text i32)
+  (func $textPaintServerFill (param $start i32) (param $nodePtr i32) (param $which i32) (param $text i32)
     (param $xform i32) (param $outset f32) (result i32)
     (local $length i32) (local $copy i32) (local $command i32) (local $moved i32) (local $layer i32)
     (local $kind i32) (local $gradient i32) (local $transform i32) (local $extension i32) (local $size i32) (local $template i32)

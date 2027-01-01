@@ -863,6 +863,7 @@ export async function inspectDocumentLayout(
     styleSystem.setEnvironment({
       viewportWidth: width,
       viewportHeight: height,
+      resolution: deviceScale,
       scrollbarStyle,
     });
     await document._readyForRendering();
@@ -940,6 +941,7 @@ export async function inspectDocumentPaint(
     styleSystem.setEnvironment({
       viewportWidth: width,
       viewportHeight: height,
+      resolution: deviceScale,
       scrollbarStyle,
     });
     await document._readyForRendering();

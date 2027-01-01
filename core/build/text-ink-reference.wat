@@ -11,6 +11,10 @@
   (global $matrixE (mut f64) (f64.const 0))
   (global $matrixF (mut f64) (f64.const 0))
 
+  ;; Whether the reader starts a subpath that no moveto of the data starts:
+  ;; set during the $moveTo of a drawing command after a closepath.
+  (global $svgPathImplicitMove (mut i32) (i32.const 0))
+
   (func $setMatrix (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
     (global.set $matrixA (local.get $a))
     (global.set $matrixB (local.get $b))
@@ -557,7 +561,9 @@
         ;; A drawing command after Z starts a subpath at the closing point.
         (if (local.get $needMove)
           (then
+            (global.set $svgPathImplicitMove (i32.const 1))
             (call $moveTo (call $mapX (local.get $userX) (local.get $userY)) (call $mapY (local.get $userX) (local.get $userY)))
+            (global.set $svgPathImplicitMove (i32.const 0))
             (local.set $userStartX (local.get $userX))
             (local.set $userStartY (local.get $userY))
             (local.set $needMove (i32.const 0))))

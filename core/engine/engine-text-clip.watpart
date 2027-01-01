@@ -1,0 +1,214 @@
+  ;; background-clip: text (CSS Backgrounds 4 §2.4).
+  ;;
+  ;; The background of a box paints inside the border box where the text of
+  ;; the box and of its in-flow and floated descendants is, with its
+  ;; decorations and emphasis marks. The colour, the opacity and the shadows
+  ;; of the text have no effect. The text is the one layer of an alpha mask
+  ;; (CMD_PUSH_MASK_LAYER), and the background paints in the group that
+  ;; takes it. A box out of flow (absolute, fixed) is no part of the text;
+  ;; WPT css-backgrounds/background-clip/ settles the other cases.
+  ;;
+  ;; The mask's content is the paint walk of the box with $textClipDepth
+  ;; set: each box, shadow, outline, caret and selection emitter returns, and
+  ;; the text emitters write opaque black. A node that paints twice cannot be
+  ;; emitted again on its own ($retainedBlockOpen), so a change in the text
+  ;; walks the frame.
+  (global $textClipDepth (mut i32) (i32.const 0))
+  ;; The inline box whose items $emitTextLineFragments writes; -1 for all.
+  (global $textClipBox (mut i32) (i32.const -1))
+  ;; The line whose inline boxes $emitInlineLineDecorations paints: its
+  ;; formatting context root (-1 outside a line), its line record, the root's
+  ;; glyph map base and whether it is the last line.
+  (global $inlineLineRoot (mut i32) (i32.const -1))
+  (global $inlineLineRecord (mut i32) (i32.const 0))
+  (global $inlineLineMap (mut i32) (i32.const 0))
+  (global $inlineLineFinal (mut i32) (i32.const 0))
+  ;; The part of a background that $emitNodeRectBox paints: the layers
+  ;; [$backgroundRunStart, $backgroundRunEnd), and in $backgroundRunParts the
+  ;; colour (1) and the border, the border image and the replaced content (2).
+  (global $backgroundRunActive (mut i32) (i32.const 0))
+  (global $backgroundRunStart (mut i32) (i32.const 0))
+  (global $backgroundRunEnd (mut i32) (i32.const 0))
+  (global $backgroundRunParts (mut i32) (i32.const 0))
+
+  ;; Opaque black as an f32 colour: the coverage of a glyph depends on the
+  ;; luminance of its colour, and Chrome masks with black text.
+  (global $textClipColor (mut i32) (i32.const 0))
+  (func $textClipColorPointer (result i32)
+    (if (i32.eqz (global.get $textClipColor))
+      (then
+        (global.set $textClipColor (call $cgAllocate (i32.const 16)))
+        (memory.fill (global.get $textClipColor) (i32.const 0) (i32.const 12))
+        (f32.store offset=12 (global.get $textClipColor) (f32.const 1))))
+    (global.get $textClipColor))
+
+  ;; Whether $nodePtr is out of flow, and so no part of the text.
+  (func $textClipLeavesOut (param $nodePtr i32) (result i32)
+    (local $position i32)
+    (if (i32.eqz (global.get $textClipDepth)) (then (return (i32.const 0))))
+    (local.set $position (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_POSITION))))
+    (i32.or (i32.eq (local.get $position) (global.get $POS_ABSOLUTE)) (i32.eq (local.get $position) (global.get $POS_FIXED))))
+
+  ;; The box that background-clip value $clip clips to: the border box for
+  ;; text.
+  (func $backgroundClipBox (param $clip i32) (result i32)
+    (select (i32.const 0) (local.get $clip) (i32.eq (local.get $clip) (global.get $BACKGROUND_CLIP_TEXT))))
+  (func $backgroundLayerClipsToText (param $nodePtr i32) (param $layer i32) (result i32)
+    (i32.eq (global.get $BACKGROUND_CLIP_TEXT)
+      (i32.load8_u (i32.add
+        (i32.add (global.get $BG_LAYER_POOL_BASE)
+          (i32.add (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_BG_LAYERS_OFFSET)))
+            (i32.mul (local.get $layer) (global.get $BG_LAYER_ENTRY_SIZE))))
+        (global.get $BG_LAYER_OFFSET_CLIP)))))
+  ;; Whether a part of the background of $nodePtr is clipped to text.
+  (func $nodeClipsToText (param $nodePtr i32) (result i32)
+    (local $layer i32) (local $count i32)
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BACKGROUND_CLIP))) (global.get $BACKGROUND_CLIP_TEXT))
+      (then (return (i32.const 1))))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_SVG_SHAPE))
+      (then (return (i32.const 0))))
+    (local.set $count (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BG_LAYER_COUNT))))
+    (block $done (loop $layers
+      (br_if $done (i32.ge_u (local.get $layer) (local.get $count)))
+      (if (call $backgroundLayerClipsToText (local.get $nodePtr) (local.get $layer)) (then (return (i32.const 1))))
+      (local.set $layer (i32.add (local.get $layer) (i32.const 1)))
+      (br $layers)))
+    (i32.const 0))
+
+  ;; $emitNodeRectBox, with the parts of the background that are clipped to
+  ;; text in their masks: each run of layers that are or are not, from the
+  ;; bottom one, which the colour goes with, then the border and what paints
+  ;; over it.
+  (func $emitNodeRectRuns (param $i i32)
+    (local $nodePtr i32) (local $count i32) (local $layer i32) (local $start i32) (local $parts i32)
+    (local $text i32) (local $next i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $i)))
+    (if (i32.or
+          (i32.or (i32.eqz (call $nodeClipsToText (local.get $nodePtr)))
+            (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_VISIBILITY_HIDDEN))))
+          (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_NONE)))
+      (then (call $emitNodeRectBox (local.get $i)) (return)))
+    (local.set $count (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BG_LAYER_COUNT))))
+    (local.set $parts (i32.ne (i32.const 0)
+      (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))) (global.get $FLAG_HAS_BACKGROUND))))
+    (local.set $text (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BACKGROUND_CLIP))) (global.get $BACKGROUND_CLIP_TEXT)))
+    (block $done (loop $layers
+      (br_if $done (i32.ge_u (local.get $layer) (local.get $count)))
+      (local.set $next (call $backgroundLayerClipsToText (local.get $nodePtr) (local.get $layer)))
+      (if (i32.ne (local.get $next) (local.get $text))
+        (then
+          (call $backgroundRunEmit (local.get $i) (local.get $start) (local.get $layer) (local.get $parts) (local.get $text))
+          (local.set $start (local.get $layer))
+          (local.set $parts (i32.const 0))
+          (local.set $text (local.get $next))))
+      (local.set $layer (i32.add (local.get $layer) (i32.const 1)))
+      (br $layers)))
+    (call $backgroundRunEmit (local.get $i) (local.get $start) (local.get $count) (local.get $parts) (local.get $text))
+    (call $backgroundRunEmit (local.get $i) (i32.const 0) (i32.const 0) (i32.const 2) (i32.const 0)))
+
+  (func $backgroundRunEmit (param $i i32) (param $start i32) (param $end i32) (param $parts i32) (param $text i32)
+    (if (i32.eqz (i32.or (local.get $parts) (i32.sub (local.get $end) (local.get $start)))) (then (return)))
+    (if (local.get $text)
+      (then
+        (call $textClipMask (local.get $i))
+        (call $emitPushOpacity (f32.const 1) (global.get $BLEND_NORMAL) (i32.const 0) (i32.const 1))))
+    (global.set $backgroundRunActive (i32.const 1))
+    (global.set $backgroundRunStart (local.get $start))
+    (global.set $backgroundRunEnd (local.get $end))
+    (global.set $backgroundRunParts (local.get $parts))
+    (call $emitNodeRectBox (local.get $i))
+    (global.set $backgroundRunActive (i32.const 0))
+    (if (local.get $text) (then (call $emitPopOpacity))))
+
+  ;; The mask of box $i: one alpha layer that holds its text.
+  (func $textClipMask (param $i i32)
+    (local $command i32)
+    (local.set $command (call $commandReserve (global.get $CMD_PUSH_MASK_SIZE)))
+    (i32.store (local.get $command) (i32.const 0))
+    (i32.store8 (local.get $command) (global.get $CMD_PUSH_MASK))
+    (global.set $commandCursor (i32.add (local.get $command) (global.get $CMD_PUSH_MASK_SIZE)))
+    (local.set $command (call $commandReserve (global.get $CMD_PUSH_MASK_LAYER_SIZE)))
+    (i32.store (local.get $command) (i32.const 0))
+    (i32.store8 (local.get $command) (global.get $CMD_PUSH_MASK_LAYER))
+    (i32.store8 (i32.add (local.get $command) (global.get $CMD_PUSH_MASK_LAYER_OFFSET_MODE)) (global.get $MASK_MODE_ALPHA))
+    (i32.store8 (i32.add (local.get $command) (global.get $CMD_PUSH_MASK_LAYER_OFFSET_COMPOSITE)) (global.get $MASK_COMPOSITE_ADD))
+    (global.set $commandCursor (i32.add (local.get $command) (global.get $CMD_PUSH_MASK_LAYER_SIZE)))
+    (call $textClipContent (local.get $i))
+    (local.set $command (call $commandReserve (global.get $CMD_POP_MASK_LAYER_SIZE)))
+    (i32.store (local.get $command) (i32.const 0))
+    (i32.store8 (local.get $command) (global.get $CMD_POP_MASK_LAYER))
+    (global.set $commandCursor (i32.add (local.get $command) (global.get $CMD_POP_MASK_LAYER_SIZE)))
+    (call $emitSetNode (local.get $i)))
+
+  ;; The text of box $i: that of an inline box is its part of the line in
+  ;; progress, with the atomic inlines in it.
+  (func $textClipContent (param $i i32)
+    (local $nodePtr i32) (local $inline i32) (local $rootBox i32) (local $pushed i32)
+    (local $clipBase i32) (local $clipCount i32) (local $arenaTop i32)
+    (local $savedScope i32) (local $savedRoot i32) (local $savedBox i32) (local $savedLine i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $i)))
+    (local.set $savedScope (global.get $inlinePaintScope))
+    (local.set $savedRoot (global.get $inlinePaintRoot))
+    (local.set $savedBox (global.get $textClipBox))
+    (local.set $savedLine (global.get $inlineLineRoot))
+    (local.set $inline (i32.and (i32.ge_s (global.get $inlineLineRoot) (i32.const 0))
+      (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_INLINE))))
+    (global.set $textClipDepth (i32.add (global.get $textClipDepth) (i32.const 1)))
+    (global.set $retainedInlineGeometryDepth (i32.add (global.get $retainedInlineGeometryDepth) (i32.const 1)))
+    (if (local.get $inline)
+      (then
+        (local.set $rootBox (call $boxPtrOf (global.get $inlineLineRoot)))
+        (global.set $inlinePaintRoot (global.get $inlineLineRoot))
+        (global.set $textClipBox (local.get $i))
+        (call $emitTextLineFragments
+          (call $nodePtrOf (global.get $inlineLineRoot)) (global.get $inlineLineRecord) (global.get $inlineLineMap)
+          (call $luToPx (i32.load (i32.add (local.get $rootBox) (global.get $BOX_CONTENT_X))))
+          (call $luToPx (i32.load (i32.add (local.get $rootBox) (global.get $BOX_CONTENT_Y))))
+          (call $luToPx (i32.load (i32.add (local.get $rootBox) (global.get $BOX_CONTENT_W))))
+          (global.get $inlineLineFinal))
+        (global.set $textClipBox (i32.const -1))
+        (call $paintInlineAtomicDescendants (local.get $i) (i32.const 2))
+        (call $paintInlineAtomicDescendants (local.get $i) (i32.const 1))
+        (call $paintZLayers (local.get $i) (i32.const 1))
+        (call $paintLayer5 (local.get $i))
+        (call $paintZLayers (local.get $i) (i32.const 0)))
+      (else
+        (global.set $inlinePaintScope (i32.const -1))
+        (global.set $textClipBox (i32.const -1))
+        (call $pushScrollSave)
+        (local.set $clipBase (global.get $clipListBase))
+        (local.set $clipCount (global.get $clipListCount))
+        (local.set $arenaTop (global.get $clipArenaTop))
+        (local.set $pushed (call $enterNodeClipScope (local.get $i) (local.get $nodePtr) (i32.const 1)))
+        (call $paintZLayers (local.get $i) (i32.const 1))
+        (call $paintFlow (local.get $i) (i32.const 2))
+        (call $emitNodeText (local.get $i))
+        (call $paintFlow (local.get $i) (i32.const 1))
+        (call $paintLayer5 (local.get $i))
+        (call $paintZLayers (local.get $i) (i32.const 0))
+        (if (local.get $pushed) (then (call $emitPopClip)))
+        (global.set $clipListBase (local.get $clipBase))
+        (global.set $clipListCount (local.get $clipCount))
+        (global.set $clipArenaTop (local.get $arenaTop))
+        (call $popScrollSave)))
+    (global.set $retainedInlineGeometryDepth (i32.sub (global.get $retainedInlineGeometryDepth) (i32.const 1)))
+    (global.set $textClipDepth (i32.sub (global.get $textClipDepth) (i32.const 1)))
+    (global.set $inlineLineRoot (local.get $savedLine))
+    (global.set $textClipBox (local.get $savedBox))
+    (global.set $inlinePaintRoot (local.get $savedRoot))
+    (global.set $inlinePaintScope (local.get $savedScope)))
+
+  ;; Whether inline item $itemIndex (an absolute pool index) is in
+  ;; $textClipBox.
+  (func $textClipHoldsItem (param $itemIndex i32) (result i32)
+    (local $item i32)
+    (if (i32.lt_s (global.get $textClipBox) (i32.const 0)) (then (return (i32.const 1))))
+    (block $done (loop $ancestors
+      (br_if $done (i32.eq (local.get $itemIndex) (global.get $INLINE_ITEM_ROOT)))
+      (local.set $item (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+        (i32.mul (local.get $itemIndex) (global.get $INLINE_ITEM_ENTRY_SIZE))))
+      (if (i32.eq (i32.load (i32.add (local.get $item) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX))) (global.get $textClipBox))
+        (then (return (i32.const 1))))
+      (local.set $itemIndex (i32.load (i32.add (local.get $item) (global.get $INLINE_ITEM_OFFSET_PARENT_INDEX))))
+      (br $ancestors)))
+    (i32.const 0))

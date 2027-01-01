@@ -25,13 +25,15 @@ const SCROLL_REQUESTED_TOP = layoutConstant("SCROLL_REQUESTED_TOP");
 
 // The scene display name of an svg shape box (scene display 22) by its
 // tag: sandom's synthetic display:'svg-*' values (examples/render-scene.js,
-// design/svg-rendering.md). The core rejects any other SVG tag.
+// design/svg-rendering.md).
 const SVG_SHAPE_DISPLAY = {
   rect: "svg-rect",
   circle: "svg-circle",
   ellipse: "svg-ellipse",
   line: "svg-line",
   g: "svg-group",
+  a: "svg-group",
+  switch: "svg-group",
   use: "svg-group",
   path: "svg-path",
   polygon: "svg-polygon",
@@ -624,7 +626,7 @@ export function sceneOfPublication(published) {
     if (resourceInfo !== null) {
       if (resourceInfo.kind === RESOURCE_TYPE_IMAGE) node.src = core.resourceKey(resource);
       if (resourceInfo.kind === RESOURCE_TYPE_CANVAS) {
-        imageSources.set(resourceInfo.id, el._canvasContext.paintSource);
+        imageSources.set(resourceInfo.id, (el._frameContent ?? el._canvasContext).paintSource);
         node.canvasSourceIdentifier = resourceInfo.id;
       }
       node.resourceIdentifier = resourceInfo.id;

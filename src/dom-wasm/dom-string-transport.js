@@ -57,7 +57,12 @@ function loneSurrogateAt(bytes, from) {
   return -1;
 }
 
+// Names and keywords are short and ASCII: a call of the decoder costs more
+// than their conversion.
+const SHORT_LENGTH = 32;
+
 export function decodeDomString(bytes) {
+  if (bytes.length <= SHORT_LENGTH && bytes.every((byte) => byte < 0x80)) return String.fromCharCode.apply(null, bytes);
   let surrogate = loneSurrogateAt(bytes, 0);
   if (surrogate < 0) return utf8Decoder.decode(bytes);
   let text = "";

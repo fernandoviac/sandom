@@ -152,7 +152,7 @@ function faceSelector(faces) {
 
 export const BUNDLED_SYSTEM_FONTS_SYMBOL = Symbol.for("sandom.bundledSystemFonts");
 export const FONT_SET_FALLBACK_FAMILIES_SYMBOL = Symbol.for("sandom.fontSetFallbackFamilies");
-export const FONT_SET_SPECIFIER = "https://cdn.urania-libs.com/set/103a4ecec19d8f16/sandom-fonts/";
+export const FONT_SET_SPECIFIER = "https://cdn.urania-libs.com/set/e2499813e8123d0c/sandom-fonts/";
 
 // The location of the font set: the import-map target of
 // FONT_SET_SPECIFIER, else the published set of the pin. The npm package

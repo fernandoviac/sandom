@@ -51,6 +51,7 @@ import { isCanvasPaint, PAINT_DEFINITION } from "./canvas-2d-paint.js";
 import { createGradient } from "./canvas-2d-gradient.js";
 import { CanvasPattern, createCanvasPattern } from "./canvas-2d-pattern.js";
 import { matrixFromInit } from "./canvas-2d-matrix-init.js";
+import { DOMMatrix } from "./geometry-interfaces.js";
 import { encodeJpegRgbaWithCompletion, initializeJpegEncoder } from "../output/jpeg-encoder.js";
 import { defaultPngCodec } from "../png-codec.js";
 import { imageCanvasSource } from "./images.js";
@@ -444,116 +445,6 @@ function allocateImageData(shape, pixelFormat) {
 function imageDataPayload(imageData, data, width, height) {
   const format = imageData.pixelFormat === "rgba-float16" ? BITMAP_FORMATS.float16 : BITMAP_FORMAT;
   return { width, height, format, bytes: new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)) };
-}
-
-// ------------------------------------------------------------------ DOMMatrix
-
-// The value of getTransform(): the 2D members of Chrome's DOMMatrix.
-class SandomDOMMatrix {
-  #values;
-
-  constructor(values) {
-    this.#values = values;
-  }
-
-  get a() {
-    return this.#values[0];
-  }
-  get b() {
-    return this.#values[1];
-  }
-  get c() {
-    return this.#values[2];
-  }
-  get d() {
-    return this.#values[3];
-  }
-  get e() {
-    return this.#values[4];
-  }
-  get f() {
-    return this.#values[5];
-  }
-  get m11() {
-    return this.#values[0];
-  }
-  get m12() {
-    return this.#values[1];
-  }
-  get m13() {
-    return 0;
-  }
-  get m14() {
-    return 0;
-  }
-  get m21() {
-    return this.#values[2];
-  }
-  get m22() {
-    return this.#values[3];
-  }
-  get m23() {
-    return 0;
-  }
-  get m24() {
-    return 0;
-  }
-  get m31() {
-    return 0;
-  }
-  get m32() {
-    return 0;
-  }
-  get m33() {
-    return 1;
-  }
-  get m34() {
-    return 0;
-  }
-  get m41() {
-    return this.#values[4];
-  }
-  get m42() {
-    return this.#values[5];
-  }
-  get m43() {
-    return 0;
-  }
-  get m44() {
-    return 1;
-  }
-  get is2D() {
-    return true;
-  }
-  get isIdentity() {
-    const [a, b, c, d, e, f] = this.#values;
-    return a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0;
-  }
-  toFloat64Array() {
-    const [a, b, c, d, e, f] = this.#values;
-    return new Float64Array([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1]);
-  }
-  toFloat32Array() {
-    return new Float32Array(this.toFloat64Array());
-  }
-  toJSON() {
-    const result = {};
-    for (
-      const name of [
-        "a", "b", "c", "d", "e", "f", "m11", "m12", "m13", "m14", "m21", "m22", "m23", "m24",
-        "m31", "m32", "m33", "m34", "m41", "m42", "m43", "m44", "is2D", "isIdentity",
-      ]
-    ) {
-      result[name] = this[name];
-    }
-    return result;
-  }
-  toString() {
-    return `matrix(${this.#values.join(", ")})`;
-  }
-  static {
-    Object.defineProperty(this.prototype, Symbol.toStringTag, { value: "DOMMatrix", configurable: true });
-  }
 }
 
 // ------------------------------------------------------------ CanvasPath
@@ -1310,7 +1201,7 @@ export class CanvasRenderingContext2D {
 
   getTransform() {
     const pointer = this.#core.transform_pointer();
-    return new SandomDOMMatrix(Array.from(new Float64Array(this.#memory.buffer, pointer, CANVAS_CORE.CURRENT_TRANSFORM_COUNT)));
+    return new DOMMatrix(new Float64Array(this.#memory.buffer, pointer, CANVAS_CORE.CURRENT_TRANSFORM_COUNT));
   }
 
   resetTransform() {

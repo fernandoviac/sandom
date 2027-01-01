@@ -8,10 +8,9 @@
     "\0dgradientUnits\11gradientTransform\11objectBoundingBox\0euserSpaceOnUse"
     "\02fx\02fy\06offset\09stopColor\0bstopOpacity\05style\05black"
     "\4fUnsupported SVG paint server; inspect the named element and gradient attributes"
-    "\53Unsupported SVG paint server; a userSpaceOnUse gradient paints a shape without area"
+    "\0dclipPathUnits"
     "\0cpatternUnits\13patternContentUnits\10patternTransform"
-    "\09maskUnits\10maskContentUnits\09mask-type\05alpha"
-    "\0dclipPathUnits")
+    "\09maskUnits\10maskContentUnits\09mask-type\05alpha")
   (global $svgPaintNamesPointer (mut i32) (i32.const 0))
   (global $svgPaintChain (mut i32) (i32.const 0))
   (global $svgPaintChainCount (mut i32) (i32.const 0))
@@ -28,8 +27,8 @@
   (func $svgPaintName (param $index i32) (result i32)
     (local $pointer i32)
     (if (i32.eqz (global.get $svgPaintNamesPointer)) (then
-      (global.set $svgPaintNamesPointer (call $allocate (i32.const 383)))
-      (memory.init $svgPaintNames (global.get $svgPaintNamesPointer) (i32.const 0) (i32.const 383))))
+      (global.set $svgPaintNamesPointer (call $allocate (i32.const 299)))
+      (memory.init $svgPaintNames (global.get $svgPaintNamesPointer) (i32.const 0) (i32.const 299))))
     (local.set $pointer (global.get $svgPaintNamesPointer))
     (block $done (loop $names
       (br_if $done (i32.eqz (local.get $index)))
@@ -248,20 +247,16 @@
     (global.set $svgPaintMinimumX (local.get $a)) (global.set $svgPaintMinimumY (local.get $b))
     (global.set $svgPaintWidth (local.get $c)) (global.set $svgPaintHeight (local.get $d)))
 
-  ;; The positioning area of $node (tag $tag) before layout: a path's fill
-  ;; entry bounds, or the computed geometry of a rect, circle, ellipse or
+  ;; The positioning area of $node (tag $tag) before layout: the box of a
+  ;; path, or the computed geometry of a rect, circle, ellipse or
   ;; line. A geometry value that depends on layout makes the gradient
   ;; resolve after layout instead ($svgPaintGeometryInputs).
   (func $svgPaintShapeBounds (param $node i32) (param $tag i32)
-    (local $path i32) (local $kind i32) (local $index i32) (local $name i32) (local $length i32)
+    (local $kind i32) (local $index i32) (local $name i32) (local $length i32)
     (local $valueKind i32) (local $value f64) (local $first f64)
     (local $a f64) (local $b f64) (local $c f64) (local $d f64) (local $autoC i32) (local $autoD i32)
     (if (i32.ge_u (local.get $tag) (i32.const 6)) (then
-      (local.set $path (call $svgPathEntry (call $engineLoadU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATH_INDEX))))
-      (global.set $svgPaintMinimumX (f64.load offset=48 (local.get $path)))
-      (global.set $svgPaintMinimumY (f64.load offset=56 (local.get $path)))
-      (global.set $svgPaintWidth (f64.sub (f64.load offset=64 (local.get $path)) (global.get $svgPaintMinimumX)))
-      (global.set $svgPaintHeight (f64.sub (f64.load offset=72 (local.get $path)) (global.get $svgPaintMinimumY)))
+      (call $svgPaintPathBounds (call $engineLoadU16 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATH_INDEX)))
       (return)))
     (local.set $kind (i32.sub (local.get $tag) (i32.const 1)))
     (loop $fields
@@ -284,9 +279,18 @@
       (if (local.get $autoD) (then (local.set $d (local.get $c))))))
     (call $svgPaintBoundsOf (local.get $kind) (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
 
-  ;; Parses gradient $server of $shape into $input. With $zeroArea (bounds
-  ;; without area), an objectBoundingBox gradient does not paint (0) and a
-  ;; userSpaceOnUse gradient is refused. With $stops, writes each stop: its
+  ;; The positioning area of the path with fill entry index $path: its box.
+  (func $svgPaintPathBounds (param $path i32)
+    (local $box i32)
+    (local.set $box (call $svgPathFillBox (call $svgPathEntry (local.get $path))))
+    (global.set $svgPaintMinimumX (f64.load offset=$SVG_PATH_BOUNDS_X_MIN (local.get $box)))
+    (global.set $svgPaintMinimumY (f64.load offset=$SVG_PATH_BOUNDS_Y_MIN (local.get $box)))
+    (global.set $svgPaintWidth (f64.sub (f64.load offset=$SVG_PATH_BOUNDS_X_MAX (local.get $box)) (global.get $svgPaintMinimumX)))
+    (global.set $svgPaintHeight (f64.sub (f64.load offset=$SVG_PATH_BOUNDS_Y_MAX (local.get $box)) (global.get $svgPaintMinimumY))))
+
+  ;; Parses gradient $server of $shape into $input. An objectBoundingBox
+  ;; gradient with $zeroArea (bounds without area), a gradient without a
+  ;; stop and one whose transform has no inverse do not paint (0). With $stops, writes each stop: its
   ;; offset, its color, and its opacity times $opacity. Returns 1, 0, or
   ;; -1 after an error.
   (func $svgPaintParse (param $server i32) (param $shape i32) (param $input i32) (param $zeroArea i32)
@@ -306,14 +310,10 @@
         (call $stringsEqual (i32.load offset=36 (local.get $attribute)) (i32.load offset=40 (local.get $attribute))
           (call $svgPaintName (i32.const 3)) (i32.const 14)))) (then
         (drop (call $svgPaintError (local.get $server) (i32.const 0))) (return (i32.const -1))))))
-    (if (local.get $zeroArea) (then
-      (if (i32.eqz (local.get $unitBox)) (then
-        (drop (call $svgPaintError (local.get $shape) (i32.const 0))) (return (i32.const -1))))
-      (return (i32.const 0))))
+    (if (i32.and (local.get $zeroArea) (local.get $unitBox)) (then (return (i32.const 0))))
     (if (i32.eqz (call $engineSvgTransformAttribute (call $svgPaintNamedAttribute (i32.const 1)))) (then (return (i32.const -1))))
     (if (f64.lt (f64.abs (f64.sub (f64.mul (global.get $transformA) (global.get $transformD))
-      (f64.mul (global.get $transformB) (global.get $transformC)))) (f64.const 1e-12)) (then
-      (drop (call $svgPaintError (local.get $server) (i32.const 1))) (return (i32.const -1))))
+      (f64.mul (global.get $transformB) (global.get $transformC)))) (f64.const 1e-12)) (then (return (i32.const 0))))
     (memory.fill (local.get $input) (i32.const 0) (i32.const 96))
     (i32.store8 (local.get $input) (local.get $kind))
     (i32.store8 offset=1 (local.get $input) (local.get $unitBox))
@@ -378,7 +378,8 @@
         (local.set $child (i32.load offset=32 (local.get $node))) (br $children)))
       (br_if $found (local.get $count))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $sources)))
-    (if (i32.or (i32.eqz (local.get $count)) (i32.gt_u (local.get $count) (i32.const 255))) (then
+    (if (i32.eqz (local.get $count)) (then (return (i32.const 0))))
+    (if (i32.gt_u (local.get $count) (i32.const 255)) (then
       (drop (call $svgPaintError (local.get $server) (local.get $count))) (return (i32.const -1))))
     (i32.store offset=4 (local.get $input) (local.get $count))
     (local.set $child (i32.load offset=20 (local.get $stopRoot)))
@@ -447,7 +448,8 @@
   ;; by $basisY user units, and the positions of its own stops at $stops.
   ;; The linear parameter is dot(M^-1*p - p0, p1-p0)/|p1-p0|^2; the stop
   ;; positions take the CSS gradient's centered parameter, so its shader
-  ;; does not change. Returns 0 (its own stops), 1 (one solid color, the
+  ;; does not change. A side without a length, of a horizontal or vertical
+  ;; line, is that of $svgGradientSide. Returns 0 (its own stops), 1 (one solid color, the
   ;; last stop's), 2 (no paint: objectBoundingBox without area), -3 (a
   ;; coordinate without a value) or -1 after an error.
   (func $svgPaintNormalize (param $input i32) (param $minimumX f64) (param $minimumY f64)
@@ -462,10 +464,12 @@
     (local.set $kind (i32.load8_u (local.get $input)))
     (local.set $unitBox (i32.load8_u offset=1 (local.get $input)))
     (local.set $count (i32.load offset=4 (local.get $input)))
-    (if (i32.or (f64.le (local.get $width) (f64.const 0)) (f64.le (local.get $height) (f64.const 0))) (then
-      (if (local.get $unitBox) (then (return (i32.const 2))))
-      (call $setError (i32.const 9) (call $svgPaintName (i32.const 12)) (i32.const 83) (i32.const 0) (i32.const 0))
-      (return (i32.const -1))))
+    (if (local.get $unitBox)
+      (then
+        (if (i32.or (f64.le (local.get $width) (f64.const 0)) (f64.le (local.get $height) (f64.const 0))) (then (return (i32.const 2)))))
+      (else
+        (local.set $width (f64.promote_f32 (call $renderer_engine_svgGradientSide (f32.demote_f64 (local.get $width)))))
+        (local.set $height (f64.promote_f32 (call $renderer_engine_svgGradientSide (f32.demote_f64 (local.get $height)))))))
     (local.set $x1 (call $svgPaintInputValue (local.get $input) (i32.const 0) (local.get $basisX)))
     (local.set $y1 (call $svgPaintInputValue (local.get $input) (i32.const 1) (local.get $basisY)))
     (local.set $x2 (call $svgPaintInputValue (local.get $input) (i32.const 2)
@@ -887,8 +891,8 @@
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_DISPLAY) (global.get $ENGINE_DISPLAY_NONE))
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_KIND) (global.get $ENGINE_SVG_KIND_PATTERN))
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_HAS_VIEW_BOX) (i32.const 0))
-    (local.set $units (call $svgPaintUnits (call $svgMaskAttribute (local.get $node) (i32.const 20)) (i32.const 0)))
-    (if (i32.lt_s (local.get $units) (i32.const 0)) (then (return (call $svgPaintError (local.get $node) (i32.const 20)))))
+    (local.set $units (call $svgPaintUnits (call $svgMaskAttribute (local.get $node) (i32.const 12)) (i32.const 0)))
+    (if (i32.lt_s (local.get $units) (i32.const 0)) (then (return (call $svgPaintError (local.get $node) (i32.const 12)))))
     (if (local.get $units) (then (local.set $flags (i32.or (local.get $flags) (global.get $ENGINE_SVG_PATTERN_UNITS_BOX)))))
     (call $engineStoreU8 (global.get $ENGINE_LAYOUT_NODE_OFFSET_SVG_PATTERN_FLAGS) (local.get $flags))
     (if (i32.eqz (call $engineSvgTransformAttribute (call $findAttribute (local.get $node) (i32.const 0x03607cf8) (i32.const 9))))

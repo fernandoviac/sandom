@@ -186,11 +186,70 @@
       (local.set $coordinate (i32.add (local.get $coordinate) (i32.const 2))) (br $points)))
     (call $svgPathTextCommand (i32.const 90)))
 
+  ;; The path index of clip-path $definition in the reference box ($x, $y,
+  ;; $width, $height).
+  (func $clipDefinitionPath (param $definition i32) (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
+    (local $request i32) (local $path i32)
+    (global.set $svgPathTextLength (i32.const 0))
+    (if (i32.load offset=20 (local.get $definition))
+      (then (call $clipShapeOutline (local.get $definition) (local.get $x) (local.get $y) (local.get $width) (local.get $height)))
+      (else (call $clipPolygonOutline (local.get $definition) (local.get $x) (local.get $y) (local.get $width) (local.get $height))))
+    (local.set $request (call $svgPathOutputReserve (global.get $EngineSvgRequest_SIZE)))
+    (memory.fill (local.get $request) (i32.const 0) (global.get $EngineSvgRequest_SIZE))
+    (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_fillRule)) (i32.load offset=8 (local.get $definition)))
+    (local.set $path (call $svgPathEntryFor (global.get $svgPathText) (global.get $svgPathTextLength) (local.get $request) (i32.const 0)))
+    (if (i32.lt_s (local.get $path) (i32.const 0)) (then (unreachable)))
+    (local.get $path))
+
+  ;; Resolves clip-path $definition in the reference box ($x, $y, $width,
+  ;; $height) into clip pool record $clip, unless it holds that box.
+  (func $clipPlace (param $definition i32) (param $clip i32) (param $x f32) (param $y f32) (param $width f32) (param $height f32)
+    (local $path i32)
+    (if (i32.eqz (i32.or (i32.eq (i32.load16_u offset=2 (local.get $clip)) (i32.const 65535))
+          (i32.or (i32.or (f32.ne (local.get $x) (f32.load offset=48 (local.get $clip))) (f32.ne (local.get $y) (f32.load offset=52 (local.get $clip))))
+            (i32.or (f32.ne (local.get $width) (f32.load offset=56 (local.get $clip))) (f32.ne (local.get $height) (f32.load offset=60 (local.get $clip)))))))
+      (then (return)))
+    (f32.store offset=48 (local.get $clip) (local.get $x)) (f32.store offset=52 (local.get $clip) (local.get $y))
+    (f32.store offset=56 (local.get $clip) (local.get $width)) (f32.store offset=60 (local.get $clip) (local.get $height))
+    ;; A shape other than a polygon (clip-shapes.watpart); a box, or an
+    ;; inset without radii, is a rectangle, with no path.
+    (if (call $clipShapeRectangle (local.get $definition) (local.get $clip)
+          (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y))
+          (f64.promote_f32 (local.get $width)) (f64.promote_f32 (local.get $height)))
+      (then (return)))
+    (i32.store8 (i32.add (local.get $clip) (global.get $ENGINE_CLIP_PATH_OFFSET_RECTANGLE)) (i32.const 0))
+    (local.set $path (call $clipDefinitionPath (local.get $definition) (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y))
+      (f64.promote_f32 (local.get $width)) (f64.promote_f32 (local.get $height))))
+    (i32.store16 offset=2 (local.get $clip) (local.get $path))
+    (local.set $path (call $svgPathEntry (local.get $path)))
+    (f32.store offset=8 (local.get $clip) (f32.demote_f64 (f64.load offset=48 (local.get $path))))
+    (f32.store offset=12 (local.get $clip) (f32.demote_f64 (f64.load offset=56 (local.get $path))))
+    (f32.store offset=16 (local.get $clip) (f32.demote_f64 (f64.load offset=64 (local.get $path))))
+    (f32.store offset=20 (local.get $clip) (f32.demote_f64 (f64.load offset=72 (local.get $path)))))
+  ;; Resolves the clip-path of SVG element $index, whose clip pool record is
+  ;; $clip, in its user space. The paint walk calls it: the walk has the
+  ;; nearest viewport. border-box and margin-box are the stroke bounding
+  ;; box, padding-box and content-box the fill bounding box (CSS Masking 1
+  ;; §5.1), and none of these boxes has corners of its own.
+  (func $renderer_engine_domSvgClipPlace (param $index i32) (param $clip i32)
+    (local $definition i32) (local $reference i32) (local $x f32) (local $y f32) (local $width f32) (local $height f32)
+    (if (i32.ne (i32.load8_u (local.get $clip)) (i32.const 4)) (then (return)))
+    (local.set $definition (i32.load offset=32 (local.get $clip)))
+    (if (i32.eqz (local.get $definition)) (then (return)))
+    (local.set $reference (i32.load offset=12 (local.get $definition)))
+    (call $renderer_engine_svgMaskBox (local.get $index)
+      (select (i32.const 2) (i32.or (i32.eqz (local.get $reference)) (i32.eq (local.get $reference) (i32.const 3)))
+        (i32.eq (local.get $reference) (i32.const 4))))
+    (local.set $height) (local.set $width) (local.set $y) (local.set $x)
+    (call $clipPlace (local.get $definition) (local.get $clip) (local.get $x) (local.get $y) (local.get $width) (local.get $height))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $clip) (global.get $ENGINE_CLIP_PATH_OFFSET_RECTANGLE))) (i32.const 2))
+      (then (i32.store8 (i32.add (local.get $clip) (global.get $ENGINE_CLIP_PATH_OFFSET_RECTANGLE)) (i32.const 1)))))
+
   ;; Called by native layout, including a restored layout pass. No DOM stores
   ;; are consulted: retained publications keep their immutable definition.
   (func $renderer_engine_domPolygonLayout (param $nodeCount i32)
     (local $index i32) (local $node i32) (local $box i32) (local $clip i32) (local $definition i32)
-    (local $reference i32) (local $coordinate i32) (local $count i32) (local $path i32) (local $request i32)
+    (local $reference i32)
     (local $x f32) (local $y f32) (local $width f32) (local $height f32) (local $right f32) (local $bottom f32)
     (block $done (loop $nodes
       (br_if $done (i32.ge_u (local.get $index) (local.get $nodeCount)))
@@ -206,7 +265,8 @@
             (local.set $height (call $renderer_engine_luToPx (i32.load offset=12 (local.get $box))))
             (local.set $x (f32.const 0)) (local.set $y (f32.const 0))
             (local.set $right (f32.const 0)) (local.set $bottom (f32.const 0))
-            (local.set $reference (i32.load offset=12 (local.get $definition)))
+            ;; view-box (4) is the border box of an element with a CSS box.
+            (local.set $reference (i32.and (i32.load offset=12 (local.get $definition)) (i32.const 3)))
             (if (local.get $reference) (then
               (if (i32.eq (local.get $reference) (i32.const 3)) (then
                 (local.set $x (f32.neg (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_MARGIN_LEFT)))))
@@ -219,49 +279,13 @@
                 (local.set $right (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BORDER_RIGHT))))
                 (local.set $bottom (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_BORDER_BOTTOM))))
                 (if (i32.eq (local.get $reference) (i32.const 2)) (then
-                  (local.set $x (f32.add (local.get $x) (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_LEFT)))))
-                  (local.set $y (f32.add (local.get $y) (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_TOP)))))
-                  (local.set $right (f32.add (local.get $right) (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_RIGHT)))))
-                  (local.set $bottom (f32.add (local.get $bottom) (f32.load (i32.add (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_BOTTOM)))))))))
+                  (local.set $x (f32.add (local.get $x) (call $renderer_engine_laidOutPadding (local.get $index) (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_LEFT) (i32.const 3))))
+                  (local.set $y (f32.add (local.get $y) (call $renderer_engine_laidOutPadding (local.get $index) (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_TOP) (i32.const 0))))
+                  (local.set $right (f32.add (local.get $right) (call $renderer_engine_laidOutPadding (local.get $index) (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_RIGHT) (i32.const 1))))
+                  (local.set $bottom (f32.add (local.get $bottom) (call $renderer_engine_laidOutPadding (local.get $index) (local.get $node) (global.get $ENGINE_LAYOUT_NODE_OFFSET_PADDING_BOTTOM) (i32.const 2))))))))
               (local.set $width (f32.max (f32.const 0) (f32.sub (local.get $width) (f32.add (local.get $x) (local.get $right)))))
               (local.set $height (f32.max (f32.const 0) (f32.sub (local.get $height) (f32.add (local.get $y) (local.get $bottom)))))))
-            (if (i32.or (i32.eq (i32.load16_u offset=2 (local.get $clip)) (i32.const 65535))
-              (i32.or (i32.or (f32.ne (local.get $x) (f32.load offset=48 (local.get $clip))) (f32.ne (local.get $y) (f32.load offset=52 (local.get $clip))))
-                (i32.or (f32.ne (local.get $width) (f32.load offset=56 (local.get $clip))) (f32.ne (local.get $height) (f32.load offset=60 (local.get $clip)))))) (then
-              (global.set $svgPathTextLength (i32.const 0))
-              (local.set $coordinate (i32.const 0))
-              (local.set $count (i32.load offset=16 (local.get $definition)))
-              ;; A shape other than a polygon (clip-shapes.watpart); an inset
-              ;; without radii is a rectangle, with no path.
-              (if (call $clipShapeRectangle (local.get $definition) (local.get $clip)
-                    (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y))
-                    (f64.promote_f32 (local.get $width)) (f64.promote_f32 (local.get $height)))
-                (then
-                  (f32.store offset=48 (local.get $clip) (local.get $x)) (f32.store offset=52 (local.get $clip) (local.get $y))
-                  (f32.store offset=56 (local.get $clip) (local.get $width)) (f32.store offset=60 (local.get $clip) (local.get $height))
-                  (local.set $index (i32.add (local.get $index) (i32.const 1)))
-                  (br $nodes)))
-              (i32.store8 (i32.add (local.get $clip) (global.get $ENGINE_CLIP_PATH_OFFSET_RECTANGLE)) (i32.const 0))
-              (if (i32.load offset=20 (local.get $definition))
-                (then
-                  (call $clipShapeOutline (local.get $definition) (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y))
-                    (f64.promote_f32 (local.get $width)) (f64.promote_f32 (local.get $height))))
-                (else
-                  (call $clipPolygonOutline (local.get $definition) (f64.promote_f32 (local.get $x)) (f64.promote_f32 (local.get $y))
-                    (f64.promote_f32 (local.get $width)) (f64.promote_f32 (local.get $height)))))
-              (local.set $request (call $svgPathOutputReserve (global.get $EngineSvgRequest_SIZE)))
-              (memory.fill (local.get $request) (i32.const 0) (global.get $EngineSvgRequest_SIZE))
-              (i32.store (i32.add (local.get $request) (global.get $EngineSvgRequest_fillRule)) (i32.load offset=8 (local.get $definition)))
-              (local.set $path (call $svgPathEntryFor (global.get $svgPathText) (global.get $svgPathTextLength) (local.get $request) (i32.const 0)))
-              (if (i32.lt_s (local.get $path) (i32.const 0)) (then (unreachable)))
-              (i32.store16 offset=2 (local.get $clip) (local.get $path))
-              (local.set $path (call $svgPathEntry (local.get $path)))
-              (f32.store offset=8 (local.get $clip) (f32.demote_f64 (f64.load offset=48 (local.get $path))))
-              (f32.store offset=12 (local.get $clip) (f32.demote_f64 (f64.load offset=56 (local.get $path))))
-              (f32.store offset=16 (local.get $clip) (f32.demote_f64 (f64.load offset=64 (local.get $path))))
-              (f32.store offset=20 (local.get $clip) (f32.demote_f64 (f64.load offset=72 (local.get $path))))
-              (f32.store offset=48 (local.get $clip) (local.get $x)) (f32.store offset=52 (local.get $clip) (local.get $y))
-              (f32.store offset=56 (local.get $clip) (local.get $width)) (f32.store offset=60 (local.get $clip) (local.get $height))))))))))
+            (call $clipPlace (local.get $definition) (local.get $clip) (local.get $x) (local.get $y) (local.get $width) (local.get $height))))))))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $nodes)))
     ;; The motion paths (offset-motion.watpart) follow the same layout.
     (call $motionLayout (local.get $nodeCount)))

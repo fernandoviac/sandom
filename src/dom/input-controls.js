@@ -6,6 +6,8 @@ import { inputFiles, SDFileList, selectInputFiles } from "./file-list.js";
 import { withCustomElementReactions } from "./custom-elements.js";
 
 const SELECTION_FIELD_DIRECTION = layoutConstant("SELECTION_FIELD_DIRECTION");
+const SELECTION_FIELD_START = layoutConstant("SELECTION_FIELD_START");
+const SELECTION_FIELD_END = layoutConstant("SELECTION_FIELD_END");
 const NUMBER_STEP_CHANGED = layoutConstant("NUMBER_STEP_CHANGED");
 
 function status(node, operation, ...args) {
@@ -29,7 +31,20 @@ function selectionChanged(node, changed) {
   documentSelectionChanged(node);
   if (!changed) return;
   node._notifyMutation("selection");
+  scheduleSelectionChange(node);
   queueSelectEvents(node._domCore);
+}
+// The controls whose "has scheduled selectionchange event" is true.
+const scheduledSelectionChanges = new WeakSet();
+// Selection API, "schedule a selectionchange event" on a text control: one
+// event for the changes before the task, which bubbles.
+function scheduleSelectionChange(node) {
+  if (scheduledSelectionChanges.has(node)) return;
+  scheduledSelectionChanges.add(node);
+  documentScripts(node.ownerDocument).queueTask(() => {
+    scheduledSelectionChanges.delete(node);
+    dispatchEvent(node, createEvent("selectionchange", { bubbles: true }));
+  });
 }
 // Fires each select event that the core's selection setters queued, on its
 // control's document's task queue.
@@ -50,6 +65,7 @@ function documentSelectionChanged(node) {
 export function controlSelectionQueued(node) {
   documentSelectionChanged(node);
   node._notifyMutation("selection");
+  scheduleSelectionChange(node);
   documentScripts(node.ownerDocument).queueTask(() => dispatchEvent(node, createEvent("select", { bubbles: true })));
 }
 // The core set a text control's value as the user edits it, with its
@@ -57,13 +73,17 @@ export function controlSelectionQueued(node) {
 // changed value's style).
 export function controlValueEdited(node, valueChanged, selectionChanged) {
   if (valueChanged) node._notifyMutation("property");
-  if (selectionChanged) node._notifyMutation("selection");
+  if (!selectionChanged) return;
+  node._notifyMutation("selection");
+  scheduleSelectionChange(node);
 }
 // The core set a text control's selection as setSelectionRange does (input
-// run state 7): the select event follows when the core says it is due.
-export function controlSelectionSet(node, selectDue) {
+// run state 7): the select and the selectionchange events follow when the
+// core says that they are due.
+export function controlSelectionSet(node, selectDue, changed) {
   if (selectDue) dispatchEvent(node, createEvent("select", { bubbles: true }));
   node._notifyMutation("selection");
+  if (changed) scheduleSelectionChange(node);
 }
 function stepBy(node, n, down) {
   const changed = status(node, "step", Number(n), n === null || n === undefined ? 0 : 1, down, localNow(node.ownerDocument));
@@ -97,10 +117,17 @@ export const inputControlRuntime = {
     // select's is a plain DOMString.
     const select = status(node, "is_select");
     const normalized = value === null && !select ? "" : String(value);
+    const offsets = () => `${status(node, "selection_offset", SELECTION_FIELD_START)},${status(node, "selection_offset", SELECTION_FIELD_END)}`;
+    const previous = select ? null : offsets();
     status(node, "value_set", ...node._domCore.input(normalized));
     node._deliverCoreTreeRecords();
-    if (select) node._domCore.deliverSelectedContent();
-    else documentSelectionChanged(node);
+    if (select) {
+      node._domCore.deliverSelectedContent();
+      return;
+    }
+    documentSelectionChanged(node);
+    // A new value moves the text entry cursor to its end.
+    if (offsets() !== previous) scheduleSelectionChange(node);
   },
   // defaultValue: a textarea's text content, else the value attribute
   // (input_control_default_value); the setter changes the tree, so its

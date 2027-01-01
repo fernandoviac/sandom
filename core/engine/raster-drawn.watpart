@@ -17,9 +17,10 @@
   ;; Image rows (40 bytes): the image index (i32), the base image index
   ;; (i32), the next row + 1 of the same base (i32, 0 for the last), the
   ;; size key width and height (i32), then the concrete width and height
-  ;; (f64, NaN without a concrete size). The engine's image table holds at
-  ;; most IMAGE_TABLE_MAX_ENTRIES indices, so a scan has at most as many
-  ;; rows.
+  ;; (f64, NaN without a concrete size). Each row takes an index of the
+  ;; engine's image table, so a scan has at most as many rows as the table
+  ;; has entries: the arrays below grow with it ($drawnImagesReserve).
+  (global $drawnImageCapacity (mut i32) (i32.const 0))
   (global $drawnImageRows (mut i32) (i32.const 0))
   (global $drawnImageCount (mut i32) (i32.const 0))
   ;; Per base image index: its first row + 1 in this scan, or 0.
@@ -92,7 +93,7 @@
             (i32.and
               (f32.gt (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_W))) (f32.const 0))
               (f32.gt (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_IMAGE_OFFSET_H))) (f32.const 0)))
-            (i32.lt_u (local.get $index) (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES)))))
+            (i32.lt_u (local.get $index) (global.get $renderer_engine_IMAGE_TABLE_CAPACITY)))))
       (then (return (i32.const -1) (i32.const 0) (i32.const 0) (f64.const nan) (f64.const nan))))
     (local.set $base (call $imageVariantBase (local.get $index)))
     (local.set $entry (call $drawnImageEntry (local.get $base)))
@@ -156,6 +157,21 @@
       (br $rows)))
     (global.set $drawnImageCount (i32.const 0)))
 
+  ;; Gives each array one entry for each index of the image table.
+  (func $drawnImagesReserve
+    (local $old i32) (local $new i32)
+    (local.set $old (global.get $drawnImageCapacity))
+    (local.set $new (global.get $renderer_engine_IMAGE_TABLE_CAPACITY))
+    (if (i32.eq (local.get $old) (local.get $new)) (then (return)))
+    (global.set $drawnImageRows (call $imageArrayGrown (global.get $drawnImageRows)
+      (i32.mul (local.get $old) (global.get $DRAWN_IMAGE_ROW_SIZE)) (i32.mul (local.get $new) (global.get $DRAWN_IMAGE_ROW_SIZE))))
+    (global.set $drawnImageRowOf (call $imageArrayGrown (global.get $drawnImageRowOf)
+      (i32.shl (local.get $old) (i32.const 2)) (i32.shl (local.get $new) (i32.const 2))))
+    (global.set $drawnImageKeyOf (call $imageArrayGrown (global.get $drawnImageKeyOf)
+      (i32.shl (local.get $old) (i32.const 3)) (i32.shl (local.get $new) (i32.const 3))))
+    (global.set $drawnImageClaimed (call $imageArrayGrown (global.get $drawnImageClaimed) (local.get $old) (local.get $new)))
+    (global.set $drawnImageCapacity (local.get $new)))
+
   ;; Scans the $bytes command bytes of the last emission and writes the
   ;; index of each image draw's size into its command. Returns the number of
   ;; image rows; frame_drawn_slot_count gives the number of slots.
@@ -170,27 +186,14 @@
     (local $offset i32) (local $size i32) (local $command i32) (local $flags i32) (local $index i32)
     (local $row i32) (local $entry i32) (local $width f64) (local $height f64) (local $slot i32)
     (local $base i32) (local $keyW i32) (local $keyH i32) (local $next i32) (local $last i32)
-    (if (i32.eqz (global.get $drawnImageRows))
+    (call $drawnImagesReserve)
+    (if (i32.eqz (global.get $drawnSlots))
       (then
-        (global.set $drawnImageRows (call $tryAllocate (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (global.get $DRAWN_IMAGE_ROW_SIZE))))
-        (global.set $drawnImageRowOf (call $tryAllocate (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 4))))
-        (global.set $drawnImageKeyOf (call $tryAllocate (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 8))))
-        (global.set $drawnImageClaimed (call $tryAllocate (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES)))
-        (global.set $drawnSlots (call $tryAllocate (i32.mul
+        (global.set $drawnSlots (call $allocate (i32.mul
           (i32.sub (global.get $renderer_engine_COLOR_GLYPH_CACHE_INDEX_BASE) (global.get $renderer_engine_COLOR_GLYPH_IMAGE_INDEX_BASE))
           (i32.const 4))))
-        (global.set $drawnSlotSeen (call $tryAllocate
-          (i32.sub (global.get $renderer_engine_COLOR_GLYPH_CACHE_INDEX_BASE) (global.get $renderer_engine_COLOR_GLYPH_IMAGE_INDEX_BASE))))
-        (if (i32.or
-              (i32.or (i32.or (i32.eqz (global.get $drawnImageRows)) (i32.eqz (global.get $drawnImageRowOf)))
-                (i32.or (i32.eqz (global.get $drawnImageKeyOf)) (i32.eqz (global.get $drawnImageClaimed))))
-              (i32.or (i32.eqz (global.get $drawnSlots)) (i32.eqz (global.get $drawnSlotSeen))))
-          (then (unreachable)))
-        (memory.fill (global.get $drawnImageRowOf) (i32.const 0) (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 4)))
-        (memory.fill (global.get $drawnImageKeyOf) (i32.const 0) (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 8)))
-        (memory.fill (global.get $drawnImageClaimed) (i32.const 0) (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES))
-        (memory.fill (global.get $drawnSlotSeen) (i32.const 0)
-          (i32.sub (global.get $renderer_engine_COLOR_GLYPH_CACHE_INDEX_BASE) (global.get $renderer_engine_COLOR_GLYPH_IMAGE_INDEX_BASE)))))
+        (global.set $drawnSlotSeen (call $imageArrayGrown (i32.const 0) (i32.const 0)
+          (i32.sub (global.get $renderer_engine_COLOR_GLYPH_CACHE_INDEX_BASE) (global.get $renderer_engine_COLOR_GLYPH_IMAGE_INDEX_BASE))))))
     (call $drawnImageForget)
     (local.set $row (i32.const 0))
     (block $slotsCleared (loop $slots
@@ -231,11 +234,12 @@
                   (local.set $entry (call $drawnImageRow (local.get $base) (local.get $keyW) (local.get $keyH)))
                   (if (i32.eqz (local.get $entry))
                     (then
-                      (if (i32.ge_u (global.get $drawnImageCount) (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES))
+                      (if (i32.eqz (call $imageIndicesReserve (i32.add (global.get $drawnImageCount) (i32.const 1))))
                         (then
                           (call $imageTableOverflow (i32.add (global.get $drawnImageCount) (i32.const 1)))
                           (call $drawnImageForget)
                           (return (global.get $DRAWN_SCAN_TABLE_FULL))))
+                      (call $drawnImagesReserve)
                       (local.set $entry (i32.add (global.get $drawnImageRows)
                         (i32.mul (global.get $drawnImageCount) (global.get $DRAWN_IMAGE_ROW_SIZE))))
                       (global.set $drawnImageCount (i32.add (global.get $drawnImageCount) (i32.const 1)))
@@ -315,6 +319,9 @@
             (local.set $index (call $imageVariantNext (local.get $index) (local.get $base) (i32.const 1)))
             (if (i32.lt_s (local.get $index) (i32.const 0))
               (then (call $drawnImageForget) (return (global.get $DRAWN_SCAN_TABLE_FULL))))
+            ;; A new variant can grow the table, and its rows move with it.
+            (call $drawnImagesReserve)
+            (local.set $entry (i32.add (global.get $drawnImageRows) (i32.mul (local.get $row) (global.get $DRAWN_IMAGE_ROW_SIZE))))
             (br $indices)))))
       (local.set $row (i32.add (local.get $row) (i32.const 1)))
       (br $rows)))

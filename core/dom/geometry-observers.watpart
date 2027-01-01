@@ -103,14 +103,93 @@
   (global $GEOMETRY_INTERSECTION_VALUE_COUNT i32 (i32.const 13)) (; host ;)
   (global $GEOMETRY_INTERSECTION_INTERSECTING i32 (i32.const 104)) (; host ;)
   (global $GEOMETRY_INTERSECTION_THRESHOLD i32 (i32.const 108)) (; host ;)
+  ;; Moves the rectangle $geometryMapLeft, Top, Right and Bottom from the
+  ;; space of record $from's box to that of record $to, or to client space
+  ;; with $to 0: the bounds of its four corners there. Returns 0 when the
+  ;; transform of $to is singular and gives its box no area.
+  (global $geometryMapLeft (mut f64) (f64.const 0))
+  (global $geometryMapTop (mut f64) (f64.const 0))
+  (global $geometryMapRight (mut f64) (f64.const 0))
+  (global $geometryMapBottom (mut f64) (f64.const 0))
+  (func $geometryMapRectangle (param $s i32) (param $from i32) (param $to i32) (result i32)
+    (local $corner i32) (local $x f64) (local $y f64) (local $px f64) (local $py f64) (local $dx f64) (local $dy f64)
+    (local $left f64) (local $top f64) (local $right f64) (local $bottom f64) (local $bounds i32)
+    (if (i32.eq (local.get $from) (local.get $to)) (then (return (i32.const 1))))
+    (if (call $geometryProjective (local.get $from))
+      (then
+        (local.set $bounds (call $allocateTransient (i32.const 32)))
+        (call $geometryClientBounds (local.get $s) (local.get $from) (global.get $geometryMapLeft) (global.get $geometryMapTop)
+          (f64.sub (global.get $geometryMapRight) (global.get $geometryMapLeft))
+          (f64.sub (global.get $geometryMapBottom) (global.get $geometryMapTop)) (local.get $bounds))
+        (global.set $geometryMapLeft (f64.load (local.get $bounds)))
+        (global.set $geometryMapTop (f64.load offset=8 (local.get $bounds)))
+        (global.set $geometryMapRight (f64.add (f64.load (local.get $bounds)) (f64.load offset=16 (local.get $bounds))))
+        (global.set $geometryMapBottom (f64.add (f64.load offset=8 (local.get $bounds)) (f64.load offset=24 (local.get $bounds))))
+        (if (i32.eqz (local.get $to)) (then (return (i32.const 1))))))
+    (local.set $left (f64.const inf)) (local.set $top (f64.const inf))
+    (local.set $right (f64.const -inf)) (local.set $bottom (f64.const -inf))
+    (local.set $dx (call $geometryScrollShift (local.get $s) (local.get $from) (i32.const 0) (i32.const 1)))
+    (local.set $dy (call $geometryScrollShift (local.get $s) (local.get $from) (i32.const 1) (i32.const 1)))
+    (block $done (loop $corners
+      (br_if $done (i32.ge_u (local.get $corner) (i32.const 4)))
+      (local.set $px (select (global.get $geometryMapRight) (global.get $geometryMapLeft) (i32.and (local.get $corner) (i32.const 1))))
+      (local.set $py (select (global.get $geometryMapBottom) (global.get $geometryMapTop) (i32.and (local.get $corner) (i32.const 2))))
+      (if (local.get $bounds)
+        ;; The client bounds of the projected rectangle.
+        (then (local.set $x (local.get $px)) (local.set $y (local.get $py)))
+        (else
+          (local.set $x (f64.sub (f64.add (f64.add (f64.mul (f64.load offset=464 (local.get $from)) (local.get $px))
+            (f64.mul (f64.load offset=480 (local.get $from)) (local.get $py))) (f64.load offset=496 (local.get $from))) (local.get $dx)))
+          (local.set $y (f64.sub (f64.add (f64.add (f64.mul (f64.load offset=472 (local.get $from)) (local.get $px))
+            (f64.mul (f64.load offset=488 (local.get $from)) (local.get $py))) (f64.load offset=504 (local.get $from))) (local.get $dy)))))
+      (if (local.get $to)
+        (then
+          (if (i32.eqz (call $geometryLocalPoint (local.get $s) (local.get $to) (local.get $x) (local.get $y))) (then (return (i32.const 0))))
+          (local.set $x (global.get $geometryLocalX))
+          (local.set $y (global.get $geometryLocalY))))
+      (local.set $left (f64.min (local.get $left) (local.get $x)))
+      (local.set $right (f64.max (local.get $right) (local.get $x)))
+      (local.set $top (f64.min (local.get $top) (local.get $y)))
+      (local.set $bottom (f64.max (local.get $bottom) (local.get $y)))
+      (local.set $corner (i32.add (local.get $corner) (i32.const 1)))
+      (br $corners)))
+    (global.set $geometryMapLeft (local.get $left)) (global.set $geometryMapTop (local.get $top))
+    (global.set $geometryMapRight (local.get $right)) (global.set $geometryMapBottom (local.get $bottom))
+    (i32.const 1))
+  ;; Cuts that rectangle at the four edges. Returns whether an edge took a
+  ;; part of it: a rectangle that nothing cuts is the target's own.
+  (func $geometryCutRectangle (param $left f64) (param $top f64) (param $right f64) (param $bottom f64) (result i32)
+    (local $cuts i32)
+    (local.set $cuts (i32.or
+      (i32.or (f64.gt (local.get $left) (global.get $geometryMapLeft)) (f64.gt (local.get $top) (global.get $geometryMapTop)))
+      (i32.or (f64.lt (local.get $right) (global.get $geometryMapRight)) (f64.lt (local.get $bottom) (global.get $geometryMapBottom)))))
+    (global.set $geometryMapLeft (f64.max (local.get $left) (global.get $geometryMapLeft)))
+    (global.set $geometryMapTop (f64.max (local.get $top) (global.get $geometryMapTop)))
+    (global.set $geometryMapRight (f64.min (local.get $right) (global.get $geometryMapRight)))
+    (global.set $geometryMapBottom (f64.min (local.get $bottom) (global.get $geometryMapBottom)))
+    (local.get $cuts))
+  ;; Whether that rectangle is one: a cut can leave nothing, and edges that
+  ;; meet leave a rectangle without area.
+  (func $geometryRectangleHolds (result i32)
+    (i32.and (f64.ge (global.get $geometryMapRight) (global.get $geometryMapLeft))
+      (f64.ge (global.get $geometryMapBottom) (global.get $geometryMapTop))))
+  ;; Checks observed target $node against the root (Intersection Observer,
+  ;; 3.2.7): the element $root, or the viewport with $root 0. The target's
+  ;; box passes through the clip of each container on its containing block
+  ;; chain below the root, in the space of that container, and then through
+  ;; the root intersection rectangle, in the space of the root. The box goes
+  ;; from one space to the next only where a clip needs it, so that a
+  ;; rotated container without a clip does not enlarge it. The output is in
+  ;; client space. Returns whether the observation is due.
   (func $geometry_intersection (export "geometry_intersection")
     (param $state i64) (param $snapshot i64) (param $node i64) (param $root i64)
     (param $margins i32) (param $thresholds i32) (param $count i32) (result i32)
     (local $s i32) (local $o i32) (local $r i32) (local $p i32) (local $rootIndex i32) (local $i i32) (local $threshold i32) (local $intersect i32)
-    (local $result i32)
+    (local $result i32) (local $space i32) (local $rootRecord i32) (local $escape i32) (local $cut i32) (local $clips i32)
     (local $x f64) (local $y f64) (local $w f64) (local $h f64)
     (local $left f64) (local $top f64) (local $right f64) (local $bottom f64)
-    (local $il f64) (local $it f64) (local $ir f64) (local $ib f64) (local $iw f64) (local $ih f64) (local $ratio f64)
+    (local $rootLeft f64) (local $rootTop f64) (local $rootRight f64) (local $rootBottom f64)
+    (local $il f64) (local $it f64) (local $iw f64) (local $ih f64) (local $ratio f64)
     (call $beginOperation) (local.set $s (call $geometryRequire (local.get $snapshot)))
     (if (i32.eqz (local.get $s)) (then (return (i32.const 0))))
     (local.set $o (call $geometryObserverRequire (local.get $state) (local.get $s)))
@@ -129,13 +208,18 @@
       (local.set $rootIndex (call $geometryFind (local.get $s) (local.get $root)))
       (if (i32.lt_s (local.get $rootIndex) (i32.const 0)) (then (return (i32.const 0))))
       (local.set $p (call $geometryRecord (local.get $s) (local.get $rootIndex)))
+      (local.set $rootRecord (local.get $p))
       (if (i32.eqz (i32.and (i32.load offset=16 (local.get $p)) (i32.const 1))) (then (return (i32.const 0))))
-      (local.set $x (f64.sub (f64.add (f64.load offset=32 (local.get $p)) (f64.load offset=344 (local.get $p)))
-        (call $geometryScrollShift (local.get $s) (local.get $p) (i32.const 0) (i32.const 0))))
-      (local.set $y (f64.sub (f64.add (f64.load offset=40 (local.get $p)) (f64.load offset=320 (local.get $p)))
-        (call $geometryScrollShift (local.get $s) (local.get $p) (i32.const 1) (i32.const 0))))
-      (local.set $w (f64.max (f64.const 0) (f64.sub (f64.sub (f64.load offset=48 (local.get $p)) (f64.load offset=344 (local.get $p))) (f64.load offset=328 (local.get $p)))))
-      (local.set $h (f64.max (f64.const 0) (f64.sub (f64.sub (f64.load offset=56 (local.get $p)) (f64.load offset=320 (local.get $p))) (f64.load offset=336 (local.get $p)))))))
+      ;; The root intersection rectangle, in the space of the root's box: its
+      ;; padding area when it clips its content, else its border box.
+      (local.set $x (f64.load offset=32 (local.get $p))) (local.set $y (f64.load offset=40 (local.get $p)))
+      (local.set $w (f64.load offset=48 (local.get $p))) (local.set $h (f64.load offset=56 (local.get $p)))
+      (if (i32.or (i32.load offset=20 (local.get $p)) (i32.load offset=24 (local.get $p)))
+        (then
+          (local.set $x (f64.add (local.get $x) (f64.load offset=344 (local.get $p))))
+          (local.set $y (f64.add (local.get $y) (f64.load offset=320 (local.get $p))))
+          (local.set $w (f64.max (f64.const 0) (f64.sub (f64.sub (local.get $w) (f64.load offset=344 (local.get $p))) (f64.load offset=328 (local.get $p)))))
+          (local.set $h (f64.max (f64.const 0) (f64.sub (f64.sub (local.get $h) (f64.load offset=320 (local.get $p))) (f64.load offset=336 (local.get $p)))))))))
     ;; The four margins: top, right, bottom, left.
     (local.set $top (f64.sub (local.get $y) (call $geometryMargin (local.get $margins) (local.get $h))))
     (local.set $right (f64.add (f64.add (local.get $x) (local.get $w))
@@ -144,29 +228,79 @@
       (call $geometryMargin (i32.add (local.get $margins) (i32.mul (i32.const 2) (global.get $GEOMETRY_MARGIN_SIZE))) (local.get $h))))
     (local.set $left (f64.sub (local.get $x)
       (call $geometryMargin (i32.add (local.get $margins) (i32.mul (i32.const 3) (global.get $GEOMETRY_MARGIN_SIZE))) (local.get $w))))
-    ;; Client coordinates ($geometryScrollShift) of each ancestor's clip
-    ;; and of the target.
-    (local.set $i (i32.load offset=8 (local.get $r)))
-    (block $done (loop $anc
-      (br_if $done (i32.or (i32.lt_s (local.get $i) (i32.const 0)) (i32.eq (local.get $i) (local.get $rootIndex))))
+    ;; The bounding client rectangle (getBoundingClientRect).
+    (call $geometryClientBox (local.get $s) (local.get $r))
+    (local.set $h) (local.set $w) (local.set $y) (local.set $x)
+    (global.set $geometryMapLeft (f64.load offset=32 (local.get $r)))
+    (global.set $geometryMapTop (f64.load offset=40 (local.get $r)))
+    (global.set $geometryMapRight (f64.add (f64.load offset=32 (local.get $r)) (f64.load offset=48 (local.get $r))))
+    (global.set $geometryMapBottom (f64.add (f64.load offset=40 (local.get $r)) (f64.load offset=56 (local.get $r))))
+    (local.set $space (local.get $r))
+    (local.set $intersect (i32.const 1))
+    ;; An ancestor below the containing block of an absolute or fixed box
+    ;; does not clip it ($geometryClipEscape), and the element of a top-layer
+    ;; entry (flag 32768) descends from the viewport.
+    (local.set $escape (call $geometryClipEscape (local.get $r)))
+    (local.set $i (select (i32.const -1) (i32.load offset=8 (local.get $r)) (i32.and (i32.load offset=16 (local.get $r)) (i32.const 32768))))
+    (block $done (loop $containers
+      (br_if $done (i32.or (i32.lt_s (local.get $i) (i32.const 0)) (i32.eqz (local.get $intersect))))
       (local.set $p (call $geometryRecord (local.get $s) (local.get $i)))
-      (if (i32.or (i32.load offset=20 (local.get $p)) (i32.load offset=24 (local.get $p))) (then
-        (local.set $x (f64.sub (f64.load offset=32 (local.get $p)) (call $geometryScrollShift (local.get $s) (local.get $p) (i32.const 0) (i32.const 0))))
-        (local.set $y (f64.sub (f64.load offset=40 (local.get $p)) (call $geometryScrollShift (local.get $s) (local.get $p) (i32.const 1) (i32.const 0))))
-        (local.set $left (f64.max (local.get $left) (f64.add (local.get $x) (f64.load offset=344 (local.get $p)))))
-        (local.set $top (f64.max (local.get $top) (f64.add (local.get $y) (f64.load offset=320 (local.get $p)))))
-        (local.set $right (f64.min (local.get $right) (f64.sub (f64.add (local.get $x) (f64.load offset=48 (local.get $p))) (f64.load offset=328 (local.get $p)))))
-        (local.set $bottom (f64.min (local.get $bottom) (f64.sub (f64.add (local.get $y) (f64.load offset=56 (local.get $p))) (f64.load offset=336 (local.get $p)))))))
-      (local.set $i (i32.load offset=8 (local.get $p))) (br $anc)))
-    (local.set $x (f64.sub (f64.load offset=32 (local.get $r)) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 0) (i32.const 0))))
-    (local.set $y (f64.sub (f64.load offset=40 (local.get $r)) (call $geometryScrollShift (local.get $s) (local.get $r) (i32.const 1) (i32.const 0))))
-    (local.set $w (f64.load offset=48 (local.get $r))) (local.set $h (f64.load offset=56 (local.get $r)))
-    (local.set $il (f64.max (local.get $x) (local.get $left))) (local.set $it (f64.max (local.get $y) (local.get $top)))
-    (local.set $ir (f64.min (f64.add (local.get $x) (local.get $w)) (local.get $right)))
-    (local.set $ib (f64.min (f64.add (local.get $y) (local.get $h)) (local.get $bottom)))
-    (local.set $intersect (i32.and (f64.ge (local.get $ir) (local.get $il)) (f64.ge (local.get $ib) (local.get $it))))
-    (if (local.get $intersect) (then (local.set $iw (f64.max (f64.const 0) (f64.sub (local.get $ir) (local.get $il))))
-      (local.set $ih (f64.max (f64.const 0) (f64.sub (local.get $ib) (local.get $it))))))
+      (local.set $clips (i32.const 1))
+      (if (local.get $escape)
+        (then (local.set $clips (call $geometryOffsetContainerFor (local.get $p) (local.get $escape)))))
+      ;; A root outside the containing block chain has no part of the
+      ;; target.
+      (if (i32.eq (local.get $i) (local.get $rootIndex))
+        (then (local.set $intersect (local.get $clips)) (br $done)))
+      (if (local.get $clips)
+        (then
+          (local.set $escape (call $geometryClipEscape (local.get $p)))
+          (if (i32.or (i32.load offset=20 (local.get $p)) (i32.load offset=24 (local.get $p)))
+            (then
+              (local.set $intersect (call $geometryMapRectangle (local.get $s) (local.get $space) (local.get $p)))
+              (local.set $space (local.get $p))
+              (local.set $cut (i32.or (local.get $cut) (call $geometryCutRectangle
+                (f64.load offset=512 (local.get $p)) (f64.load offset=520 (local.get $p))
+                (f64.load offset=528 (local.get $p)) (f64.load offset=536 (local.get $p)))))
+              (local.set $intersect (i32.and (local.get $intersect) (call $geometryRectangleHolds)))))))
+      (local.set $i (select (i32.const -1) (i32.load offset=8 (local.get $p)) (i32.and (i32.load offset=16 (local.get $p)) (i32.const 32768))))
+      (br $containers)))
+    (if (i32.and (i32.ge_s (local.get $rootIndex) (i32.const 0)) (i32.ne (local.get $i) (local.get $rootIndex)))
+      (then (local.set $intersect (i32.const 0))))
+    (if (local.get $intersect)
+      (then
+        (local.set $intersect (call $geometryMapRectangle (local.get $s) (local.get $space) (local.get $rootRecord)))
+        ;; The mapped box of a target that nothing cut is its bounding
+        ;; client rectangle, to the last bit.
+        (if (i32.eqz (i32.or (local.get $cut) (local.get $rootRecord)))
+          (then
+            (global.set $geometryMapLeft (local.get $x)) (global.set $geometryMapTop (local.get $y))
+            (global.set $geometryMapRight (f64.add (local.get $x) (local.get $w)))
+            (global.set $geometryMapBottom (f64.add (local.get $y) (local.get $h)))))
+        (local.set $cut (i32.or (local.get $cut) (call $geometryCutRectangle
+          (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))))
+        (local.set $intersect (i32.and (local.get $intersect) (call $geometryRectangleHolds)))
+        (if (i32.and (local.get $intersect) (i32.ne (local.get $rootRecord) (i32.const 0)))
+          (then (drop (call $geometryMapRectangle (local.get $s) (local.get $rootRecord) (i32.const 0)))))
+        (if (local.get $intersect)
+          (then
+            (local.set $il (global.get $geometryMapLeft)) (local.set $it (global.get $geometryMapTop))
+            (local.set $iw (f64.sub (global.get $geometryMapRight) (global.get $geometryMapLeft)))
+            (local.set $ih (f64.sub (global.get $geometryMapBottom) (global.get $geometryMapTop)))
+            (if (i32.eqz (local.get $cut))
+              (then
+                (local.set $il (local.get $x)) (local.set $it (local.get $y))
+                (local.set $iw (local.get $w)) (local.set $ih (local.get $h))))))))
+    ;; The root intersection rectangle, in client space.
+    (local.set $rootLeft (local.get $left)) (local.set $rootTop (local.get $top))
+    (local.set $rootRight (local.get $right)) (local.set $rootBottom (local.get $bottom))
+    (if (local.get $rootRecord)
+      (then
+        (global.set $geometryMapLeft (local.get $left)) (global.set $geometryMapTop (local.get $top))
+        (global.set $geometryMapRight (local.get $right)) (global.set $geometryMapBottom (local.get $bottom))
+        (drop (call $geometryMapRectangle (local.get $s) (local.get $rootRecord) (i32.const 0)))
+        (local.set $rootLeft (global.get $geometryMapLeft)) (local.set $rootTop (global.get $geometryMapTop))
+        (local.set $rootRight (global.get $geometryMapRight)) (local.set $rootBottom (global.get $geometryMapBottom))))
     (local.set $ratio (if (result f64) (f64.gt (f64.mul (local.get $w) (local.get $h)) (f64.const 0))
       (then (f64.div (f64.mul (local.get $iw) (local.get $ih)) (f64.mul (local.get $w) (local.get $h))))
       (else (f64.convert_i32_u (local.get $intersect)))))
@@ -182,9 +316,9 @@
     (i32.store offset=48 (local.get $o) (local.get $intersect))
     ;; The thirteen values of the output, in order.
     (local.set $result (i32.add (local.get $o) (global.get $GEOMETRY_OBSERVER_INTERSECTION)))
-    (f64.store offset=0 (local.get $result) (local.get $left)) (f64.store offset=8 (local.get $result) (local.get $top))
-    (f64.store offset=16 (local.get $result) (f64.sub (local.get $right) (local.get $left)))
-    (f64.store offset=24 (local.get $result) (f64.sub (local.get $bottom) (local.get $top)))
+    (f64.store offset=0 (local.get $result) (local.get $rootLeft)) (f64.store offset=8 (local.get $result) (local.get $rootTop))
+    (f64.store offset=16 (local.get $result) (f64.sub (local.get $rootRight) (local.get $rootLeft)))
+    (f64.store offset=24 (local.get $result) (f64.sub (local.get $rootBottom) (local.get $rootTop)))
     (f64.store offset=32 (local.get $result) (local.get $x)) (f64.store offset=40 (local.get $result) (local.get $y))
     (f64.store offset=48 (local.get $result) (local.get $w)) (f64.store offset=56 (local.get $result) (local.get $h))
     (f64.store offset=64 (local.get $result) (local.get $il)) (f64.store offset=72 (local.get $result) (local.get $it))

@@ -234,6 +234,9 @@
         (return (i32.const 1))))
     (local.set $kind (call $lengthResolve (local.get $start) (i32.sub (local.get $end) (local.get $start))))
     (if (i32.lt_u (local.get $kind) (i32.const 2)) (then (return (i32.const 0))))
+    ;; 0% resolves to pixels, and stays a percentage in the text.
+    (if (i32.and (i32.eq (local.get $kind) (i32.const 2)) (i32.eq (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 37)))
+      (then (local.set $kind (global.get $LENGTH_RESULT_PERCENTAGE))))
     (if (i32.eq (local.get $kind) (i32.const 2))
       (then
         (if (global.get $lengthUnitless)
@@ -1103,19 +1106,19 @@
       (br $names)))
     (local.get $cursor))
 
-  ;; The interned definition of the parsed shape for layout, or 0 for a
-  ;; value without one (url() and a box alone).
+  ;; The interned definition of the parsed shape for layout, or 0 for
+  ;; url(). A box alone has kind 6 and no coordinates.
   (func $shapeDefinition (result i32)
     (local $count i32) (local $bytes i32) (local $scratch i32) (local $index i32) (local $reference i32) (local $kind i32)
-    (if (i32.eqz (global.get $shapeKind)) (then (return (i32.const 0))))
     (if (i32.ge_u (global.get $shapeKind) (i32.const 6)) (then (return (i32.const 0))))
-    (local.set $kind (global.get $shapeKind))
+    (local.set $kind (select (global.get $shapeKind) (i32.const 6) (global.get $shapeKind)))
     ;; The reference box as clip-polygons.watpart reads it: 0 border-box,
-    ;; 1 padding-box, 2 content-box, 3 margin-box; fill-box is the
-    ;; content box, stroke-box and view-box the border box.
+    ;; 1 padding-box, 2 content-box, 3 margin-box, 4 view-box; fill-box is
+    ;; the content box, stroke-box the border box.
     (local.set $reference (select (global.get $shapeBox) (i32.const 0) (i32.ge_s (global.get $shapeBox) (i32.const 0))))
-    (if (i32.eq (local.get $reference) (i32.const 4)) (then (local.set $reference (i32.const 2))))
-    (if (i32.ge_u (local.get $reference) (i32.const 5)) (then (local.set $reference (i32.const 0))))
+    (if (i32.eq (local.get $reference) (i32.const 6))
+      (then (local.set $reference (i32.const 4)))
+      (else (if (i32.ge_u (local.get $reference) (i32.const 4)) (then (local.set $reference (select (i32.const 2) (i32.const 0) (i32.eq (local.get $reference) (i32.const 4))))))))
     ;; A polygon: clipPolygonParse read the function without the box.
     (if (i32.eq (local.get $kind) (i32.const 5))
       (then
@@ -1295,12 +1298,23 @@
   ;; the rectangle of clip pool record $clip: its bounds [left, top, right,
   ;; bottom] from the border box's origin, with CLIP_PATH_OFFSET_RECTANGLE
   ;; set and no path. The engine clips such a record as a rectangle, which
-  ;; has no mask to rasterize. Returns 0, the record untouched, for another
-  ;; shape or a rounded inset.
+  ;; has no mask to rasterize. For a box alone the flag is 2: the engine
+  ;; gives the rectangle the corners of that box. Returns 0, the record
+  ;; untouched, for another shape or a rounded inset.
   (func $clipShapeRectangle (param $definition i32) (param $clip i32)
     (param $x f64) (param $y f64) (param $width f64) (param $height f64) (result i32)
-    (local $index i32) (local $top f64) (local $right f64) (local $bottom f64) (local $left f64)
-    (if (i32.ne (i32.load offset=20 (local.get $definition)) (i32.const 1)) (then (return (i32.const 0))))
+    (local $kind i32) (local $index i32) (local $top f64) (local $right f64) (local $bottom f64) (local $left f64)
+    (local.set $kind (i32.load offset=20 (local.get $definition)))
+    (if (i32.eq (local.get $kind) (i32.const 6))
+      (then
+        (i32.store8 (i32.add (local.get $clip) (global.get $ENGINE_CLIP_PATH_OFFSET_RECTANGLE)) (i32.const 2))
+        (i32.store16 (i32.add (local.get $clip) (global.get $ENGINE_CLIP_PATH_OFFSET_PATH_INDEX)) (i32.const 65535))
+        (f32.store offset=8 (local.get $clip) (f32.demote_f64 (local.get $x)))
+        (f32.store offset=12 (local.get $clip) (f32.demote_f64 (local.get $y)))
+        (f32.store offset=16 (local.get $clip) (f32.demote_f64 (f64.add (local.get $x) (local.get $width))))
+        (f32.store offset=20 (local.get $clip) (f32.demote_f64 (f64.add (local.get $y) (local.get $height))))
+        (return (i32.const 1))))
+    (if (i32.ne (local.get $kind) (i32.const 1)) (then (return (i32.const 0))))
     ;; Coordinates 4-7 are the horizontal radii, 8-11 the vertical ones.
     (local.set $index (i32.const 4))
     (block $flat (loop $radii

@@ -5,7 +5,9 @@
   ;; pattern template is an instance too: its source is the referenced
   ;; pattern, +76 its role (1 fill, 2 stroke), and its children instances
   ;; of the pattern content; a mask template's role is 3, a clip
-  ;; template's 3 with bit 5 (SVG_PATTERN_ROLE_SVG_CLIP).
+  ;; template's 3 with bit 5 (SVG_PATTERN_ROLE_SVG_CLIP). A marker
+  ;; template's role is 1 for marker-start, 2 for marker-mid and 3 for
+  ;; marker-end (SVG_MARKER_ROLE_*).
   (global $sceneSvgInstanceCount (mut i32) (i32.const 0))
   (global $sceneSvgInstanceDepth (mut i32) (i32.const 0))
   (global $sceneSvgActiveInstance (mut i32) (i32.const 0))
@@ -327,6 +329,70 @@
     (global.set $sceneCacheTaint (i32.const 1))
     (call $sceneFillElement (local.get $root))
     (global.set $sceneSvgReferenceCount (i32.sub (global.get $sceneSvgReferenceCount) (i32.const 1))))
+
+  ;; A shape whose marker-start, marker-mid or marker-end names a <marker>
+  ;; (SVG 2 §13.7.2) takes a template for each: an instance of the marker,
+  ;; appended to the shape's box, whose children are instances of the
+  ;; marker's content. The content inherits from the marker's ancestors,
+  ;; not from the shape. The engine paints the template at the vertices of
+  ;; its role ($emitSvgMarkers). A url that names no element or no marker,
+  ;; and one that the marker's own content gives, a circular reference, is
+  ;; not valid: "no marker will be drawn at the given vertex or vertices".
+  ;; Clip content is geometry only and takes no marker.
+  (func $sceneSvgMarkerTemplates (param $boxIndex i32) (param $node i32)
+    (local $role i32) (local $name i32) (local $store i32) (local $slot i32) (local $text i32) (local $end i32)
+    (local $target i32) (local $handle i64) (local $index i32) (local $parent i32) (local $parentRecord i32)
+    (local $owner i32) (local $root i32)
+    (if (global.get $sceneSvgClipDepth) (then (return)))
+    (local.set $name (i32.const 0x036bc000))
+    (block $done (loop $roles
+      (br_if $done (i32.ge_u (local.get $role) (i32.const 3)))
+      (local.set $role (i32.add (local.get $role) (i32.const 1)))
+      (local.set $store (call $sceneStore (local.get $node)))
+      (local.set $slot (call $sceneStoreScalar (local.get $store) (i32.add (local.get $name) (i32.const 1)) (i32.load8_u (local.get $name))))
+      (local.set $name (i32.add (local.get $name) (i32.add (i32.load8_u (local.get $name)) (i32.const 1))))
+      (br_if $roles (i32.eqz (local.get $slot)))
+      (br_if $roles (i32.ne (i32.load offset=4 (local.get $slot)) (i32.const 4)))
+      (local.set $text (i32.add (call $storeArena (local.get $store)) (i32.load offset=52 (local.get $slot))))
+      (local.set $end (i32.add (local.get $text) (i32.load offset=56 (local.get $slot))))
+      (br_if $roles (i32.ne (call $fieldPaintServerFallback (local.get $text) (local.get $end)) (local.get $end)))
+      (local.set $target (call $svgPaintTarget (local.get $node) (global.get $cssUrlPointer) (global.get $cssUrlLength)))
+      (br_if $roles (i32.eqz (local.get $target)))
+      (br_if $roles (i32.ne (call $sceneSvgTag (local.get $target)) (i32.const 23)))
+      (local.set $handle (call $handleForIndex (call $nodeIndexFromPointer (local.get $target))))
+      (local.set $index (i32.const 0))
+      (block $checked (loop $references
+        (br_if $checked (i32.ge_u (local.get $index) (global.get $sceneSvgReferenceCount)))
+        (br_if $roles (i64.eq (local.get $handle)
+          (i64.load (i32.add (global.get $sceneSvgReferences) (i32.mul (local.get $index) (i32.const 8))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $references)))
+      (if (i32.ge_u (global.get $sceneSvgReferenceCount) (i32.const 256)) (then
+        (call $setError (i32.const 9) (i32.const 0x036ef120) (i32.const 67)
+          (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)) (i32.const 256)) (return)))
+      (local.set $owner (local.get $boxIndex))
+      (if (i32.eq (i32.load (call $sceneBox (local.get $boxIndex))) (i32.const 18))
+        (then (local.set $owner (i32.load offset=12 (call $sceneBox (local.get $boxIndex))))))
+      ;; The template's own record: the marker cascaded on its parent's.
+      (local.set $parentRecord (i32.const 0))
+      (local.set $parent (i32.load offset=16 (local.get $target)))
+      (if (local.get $parent) (then
+        (local.set $parent (call $scopeNode (local.get $parent)))
+        (if (i32.eq (i32.load (local.get $parent)) (i32.const 1)) (then
+          (if (i32.eqz (call $styleElementResolve (local.get $parent))) (then (return)))
+          (local.set $parentRecord (global.get $computedCurrent))))))
+      (local.set $root (call $sceneSvgNewInstance (local.get $handle) (local.get $parentRecord) (local.get $owner) (local.get $role)))
+      (if (global.get $errorKind) (then (return)))
+      (call $sceneAppendChild (local.get $boxIndex) (local.get $root))
+      (if (i32.eqz (global.get $sceneSvgReferences))
+        (then (global.set $sceneSvgReferences (call $allocate (i32.const 2048)))))
+      (i64.store (i32.add (global.get $sceneSvgReferences) (i32.mul (global.get $sceneSvgReferenceCount) (i32.const 8))) (local.get $handle))
+      (global.set $sceneSvgReferenceCount (i32.add (global.get $sceneSvgReferenceCount) (i32.const 1)))
+      (global.set $sceneCacheTaint (i32.const 1))
+      (call $sceneFillElement (local.get $root))
+      (global.set $sceneSvgReferenceCount (i32.sub (global.get $sceneSvgReferenceCount) (i32.const 1)))
+      (if (global.get $errorKind) (then (return)))
+      (br $roles))))
 
   ;; An SVG element whose clip-path is one url(#id) that names a <clipPath>
   ;; (CSS Masking 1 §5.1, §6.1) takes a template: an instance of the

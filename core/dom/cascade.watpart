@@ -136,10 +136,19 @@
     (i32.load (i32.add (global.get $cascadeBuckets)
       (i32.shl (i32.and (i32.load offset=64 (local.get $candidate)) (global.get $cascadeBucketMask)) (i32.const 3)))))
 
+  ;; The all candidates take part for a property that all covers
+  ;; (all-shorthand.watpart).
   (func $cascadeBestForProperty
     (param $candidate i32) (param $excludedOrigin i32) (result i32)
-    (local $current i32)
     (local $best i32)
+    (local.set $best (call $cascadeBestInChain (local.get $candidate) (local.get $excludedOrigin) (i32.const 0)))
+    (if (call $cascadeAllJoins (local.get $candidate))
+      (then (local.set $best (call $cascadeBestInChain (global.get $cascadeAllHead) (local.get $excludedOrigin) (local.get $best)))))
+    (local.get $best))
+  ;; The best of $best and the candidates of $candidate's property.
+  (func $cascadeBestInChain
+    (param $candidate i32) (param $excludedOrigin i32) (param $best i32) (result i32)
+    (local $current i32)
     (local.set $current (call $cascadeBucketHead (local.get $candidate)))
     (block $done
       (loop $candidates
@@ -172,7 +181,6 @@
   (func $cascadeResolvedWinner (param $candidate i32) (result i32)
     (local $best i32)
     (local $excludedOrigin i32)
-    (local $current i32)
     (local.set $best
       (call $cascadeBestForProperty (local.get $candidate) (i32.const -1)))
     (block $settled (loop $layers
@@ -180,25 +188,9 @@
       (br_if $settled (i32.eqz (call $htmlEqualInsensitive
         (i32.load offset=12 (local.get $best)) (i32.load offset=16 (local.get $best))
         (i32.const 0x036fe600) (i32.const 12))))
-      (local.set $current (call $cascadeBucketHead (local.get $candidate)))
-      (block $marked (loop $candidates
-        (br_if $marked (i32.eqz (local.get $current)))
-        ;; The style attribute's declarations (specificity 0x7fffffff, the
-        ;; unlayered order) form a layer of their own above the unlayered
-        ;; rules.
-        (if (i32.and (call $cascadeSameProperty (local.get $candidate) (local.get $current))
-              (i32.and
-                (i32.and
-                  (i32.and (i32.eq (i32.load offset=24 (local.get $current)) (i32.load offset=24 (local.get $best)))
-                    (i32.eq (i32.load offset=20 (local.get $current)) (i32.load offset=20 (local.get $best))))
-                  (i32.and (i32.eq (i32.load offset=56 (local.get $current)) (i32.load offset=56 (local.get $best)))
-                    (f64.eq (f64.load offset=40 (local.get $current)) (f64.load offset=40 (local.get $best)))))
-                (i32.eq (i32.eq (i32.load offset=28 (local.get $current)) (i32.const 0x7fffffff))
-                  (i32.eq (i32.load offset=28 (local.get $best)) (i32.const 0x7fffffff)))))
-          (then (if (i32.eqz (i32.load offset=60 (local.get $current)))
-            (then (i32.store offset=60 (local.get $current) (i32.const 1))))))
-        (local.set $current (i32.load offset=68 (local.get $current)))
-        (br $candidates)))
+      (call $cascadeLayerExclude (local.get $candidate) (local.get $best))
+      (if (call $cascadeAllJoins (local.get $candidate))
+        (then (call $cascadeLayerExclude (global.get $cascadeAllHead) (local.get $best))))
       (local.set $best
         (call $cascadeBestForProperty (local.get $candidate) (i32.const -1)))
       (br $layers)))
@@ -217,6 +209,33 @@
     ;; The revert-layer exclusions (1) hold for this property's resolution
     ;; only; a devolved widget's native declarations (2,
     ;; $cascadeDevolve) stay excluded.
+    (call $cascadeLayerRestore (local.get $candidate))
+    (if (call $cascadeAllJoins (local.get $candidate)) (then (call $cascadeLayerRestore (global.get $cascadeAllHead))))
+    (local.get $best))
+  ;; Excludes the candidates of $candidate's property in the cascade layer
+  ;; of $best. The style attribute's declarations (specificity 0x7fffffff,
+  ;; the unlayered order) form a layer of their own above the unlayered
+  ;; rules.
+  (func $cascadeLayerExclude (param $candidate i32) (param $best i32)
+    (local $current i32)
+    (local.set $current (call $cascadeBucketHead (local.get $candidate)))
+    (block $marked (loop $candidates
+      (br_if $marked (i32.eqz (local.get $current)))
+      (if (i32.and (call $cascadeSameProperty (local.get $candidate) (local.get $current))
+            (i32.and
+              (i32.and
+                (i32.and (i32.eq (i32.load offset=24 (local.get $current)) (i32.load offset=24 (local.get $best)))
+                  (i32.eq (i32.load offset=20 (local.get $current)) (i32.load offset=20 (local.get $best))))
+                (i32.and (i32.eq (i32.load offset=56 (local.get $current)) (i32.load offset=56 (local.get $best)))
+                  (f64.eq (f64.load offset=40 (local.get $current)) (f64.load offset=40 (local.get $best)))))
+              (i32.eq (i32.eq (i32.load offset=28 (local.get $current)) (i32.const 0x7fffffff))
+                (i32.eq (i32.load offset=28 (local.get $best)) (i32.const 0x7fffffff)))))
+        (then (if (i32.eqz (i32.load offset=60 (local.get $current)))
+          (then (i32.store offset=60 (local.get $current) (i32.const 1))))))
+      (local.set $current (i32.load offset=68 (local.get $current)))
+      (br $candidates))))
+  (func $cascadeLayerRestore (param $candidate i32)
+    (local $current i32)
     (local.set $current (call $cascadeBucketHead (local.get $candidate)))
     (block $cleared (loop $clear
       (br_if $cleared (i32.eqz (local.get $current)))
@@ -224,8 +243,7 @@
             (i32.eq (i32.load offset=60 (local.get $current)) (i32.const 1)))
         (then (i32.store offset=60 (local.get $current) (i32.const 0))))
       (local.set $current (i32.load offset=68 (local.get $current)))
-      (br $clear)))
-    (local.get $best))
+      (br $clear))))
 
   ;; Candidates and results live across the offer and result operations of one
   ;; cascade; the next cascade_begin frees them.
@@ -254,6 +272,8 @@
     (global.set $cascadeResultPointer (i32.const 0))
     (global.set $cascadeResultCount (i32.const 0))
     (global.set $cascadeOfferContext (i32.const 0))
+    (global.set $cascadeAllHead (i32.const 0))
+    (global.set $cascadeAllMode (i32.const 0))
     (global.set $cascadeTopLayer (i32.const 0)))
   (data (i32.const 0x036c35d0) "position")
   (data (i32.const 0x036c35e0) "absolute")
@@ -381,14 +401,19 @@
           (call $cascadePropertyListed (i32.const 0x0360a748) (local.get $pointer) (local.get $length))))))
     (i32.const 1))
 
+  ;; 1 once an important declaration entered a cascade: until then no
+  ;; animation weighs its properties against them ($frameCssImportant).
+  (global $cascadeImportantMet (mut i32) (i32.const 0))
+
   (func $cascadeOfferLonghand
     (param $propertyPointer i32) (param $propertyLength i32)
     (param $valuePointer i32) (param $valueLength i32)
     (param $important i32) (param $origin i32)
     (param $specificityA i32) (param $specificityB i32) (param $specificityC i32)
     (param $layerOrder f64) (param $sourceOrder f64)
-    (local $candidate i32)
-    (if (global.get $cascadeOfferPseudo)
+    (local $candidate i32) (local $all i32)
+    (local.set $all (call $allNamed (local.get $propertyPointer) (local.get $propertyLength)))
+    (if (i32.and (i32.ne (global.get $cascadeOfferPseudo) (i32.const 0)) (i32.eqz (local.get $all)))
       (then (if (i32.eqz (call $cascadePseudoAllows (local.get $propertyPointer) (local.get $propertyLength))) (then (return)))))
     (local.set $candidate (call $allocate (global.get $cascadeCandidateRecordSize)))
     (memory.fill (local.get $candidate) (i32.const 0) (global.get $cascadeCandidateRecordSize))
@@ -400,6 +425,7 @@
       (call $copyString (local.get $valuePointer) (local.get $valueLength) (i32.const 0)))
     (i32.store offset=16 (local.get $candidate) (local.get $valueLength))
     (i32.store offset=20 (local.get $candidate) (local.get $important))
+    (if (local.get $important) (then (global.set $cascadeImportantMet (i32.const 1))))
     (i32.store offset=24 (local.get $candidate) (local.get $origin))
     (i32.store offset=28 (local.get $candidate) (local.get $specificityA))
     (i32.store offset=32 (local.get $candidate) (local.get $specificityB))
@@ -407,6 +433,7 @@
     (f64.store offset=40 (local.get $candidate) (local.get $layerOrder))
     (f64.store offset=48 (local.get $candidate) (local.get $sourceOrder))
     (i32.store offset=56 (local.get $candidate) (global.get $cascadeOfferContext))
+    (if (i32.and (local.get $all) (i32.eqz (global.get $cascadeAllHead))) (then (global.set $cascadeAllHead (local.get $candidate))))
     (if (global.get $cascadeCandidateTail)
       (then
         (i32.store (global.get $cascadeCandidateTail) (local.get $candidate)))
@@ -438,6 +465,13 @@
       (loop $candidates
         (br_if $collected (i32.eqz (local.get $candidate)))
         (local.set $winner (call $cascadeResolvedWinner (local.get $candidate)))
+        ;; all has no result of its own (all-shorthand.watpart).
+        (if (i32.and (i32.ne (global.get $cascadeAllHead) (i32.const 0)) (i32.ne (local.get $winner) (i32.const 0)))
+          (then
+            (if (call $allCandidate (local.get $winner))
+              (then (local.set $winner (if (result i32) (call $allCandidate (local.get $candidate))
+                (then (i32.const 0))
+                (else (select (local.get $candidate) (i32.const 0) (call $cascadeAllResolve (local.get $candidate) (local.get $winner))))))))))
         (if (i32.eq (local.get $winner) (local.get $candidate))
           (then
             (i32.store
@@ -480,6 +514,7 @@
             (br $inner)))
         (local.set $index (i32.add (local.get $index) (i32.const 1)))
         (br $outer)))
+    (call $cascadeAllFinish)
     (call $cascadeTopLayerAdjust)
     (global.get $cascadeResultCount))
 

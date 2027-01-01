@@ -1,7 +1,8 @@
   ;; Portable pointer interpreter. Only batches own presented snapshots.
-  ;; Kind54 physical records (392 bytes): next40, references44, id48:f64,
+  ;; Kind54 physical records (400 bytes): next40, references44, id48:f64,
   ;; state56:i64, down64, type68, primary72, suppressMouse76, target80:i64,
-  ;; capture88:i64, hover96:pointer/count100, start104/112, last120/128,
+  ;; pending capture88:i64 (the pending pointer capture target override,
+  ;; Pointer Events 3 §10), hover96:pointer/count100, start104/112, last120/128,
   ;; time136, velocity144/152, pan directions160 (1 left, 2 right, 4 up,
   ;; 8 down), pan decided164, textSelection168,
   ;; scrollbar172 (0 none,1 horizontal,2 vertical), dragging176,
@@ -15,14 +16,14 @@
   ;; only pans, Pointer Events 3 §4.1.3.3); 316..319 reserved; the
   ;; pressure320, point328/336, tilt344/352, twist360, width368,
   ;; height376 and tangentialPressure384 (f64) of its last pointerdown or
-  ;; pointermove, which a pointercancel repeats (§4.2.7).
+  ;; pointermove, which a pointercancel repeats (§4.2.7); capture392:i64
+  ;; (the pointer capture target override, to which its events go).
   ;; State list
   ;; owns one reference; every suspended batch owns another. Node handles
   ;; and hover paths retain their nodes. Disposal never invokes callbacks
   ;; or resets error registers.
   ;; Batch scratch: pointer outcome168, focusAllowed172, target retained176,
-  ;; event target184:i64 (retained; $inputPointerEventTarget), capture
-  ;; old192:i64, auxiliary200, velocity208/216,
+  ;; event target184:i64 (retained; $inputPointerEventTarget), auxiliary200, velocity208/216,
   ;; entry type232/primary236/hadInteraction240. Batch pointer104 owns kind54.
   ;; Event aux:1 button=-1;2 buttons=0;4 buttons=1;8 position/pressure=0;
   ;; 16 type/primary from queue c/d;32 pointerId-only capture;64 viewport.
@@ -55,6 +56,7 @@
     (if (i32.eqz (i32.load offset=44 (local.get $pointer))) (then
       (call $selectionRetainNode (i64.load offset=80 (local.get $pointer)) (i32.const -1))
       (call $selectionRetainNode (i64.load offset=88 (local.get $pointer)) (i32.const -1))
+      (call $selectionRetainNode (i64.load offset=392 (local.get $pointer)) (i32.const -1))
       (call $inputPointerPathDrop (i32.load offset=96 (local.get $pointer)) (i32.load offset=100 (local.get $pointer)))
       (call $continuationRelease (local.get $pointer)))))
   (func $inputPointerDispose (param $state i32)
@@ -68,7 +70,7 @@
       (local.set $pointer (local.get $next)) (br $pointers))))
   (func $inputPointerCreate (param $state i32) (param $id f64) (result i32)
     (local $handle i64) (local $pointer i32)
-    (local.set $handle (call $continuationCreate (i32.const 54) (i64.load offset=16 (local.get $state)) (i32.const 352)))
+    (local.set $handle (call $continuationCreate (i32.const 54) (i64.load offset=16 (local.get $state)) (i32.const 360)))
     (if (i64.eqz (local.get $handle)) (then (return (i32.const 0))))
     (local.set $pointer (call $continuationFind (local.get $handle) (i32.const 54)))
     (i32.store offset=44 (local.get $pointer) (i32.const 1))
@@ -102,6 +104,8 @@
       (i32.store offset=96 (local.get $current) (i32.const 0)) (i32.store offset=100 (local.get $current) (i32.const 0))
       (i64.store offset=88 (local.get $next) (i64.load offset=88 (local.get $current)))
       (i64.store offset=88 (local.get $current) (i64.const 0))
+      (i64.store offset=392 (local.get $next) (i64.load offset=392 (local.get $current)))
+      (i64.store offset=392 (local.get $current) (i64.const 0))
       (call $inputPointerUnlink (local.get $state) (local.get $current))))
     (i64.store offset=104 (local.get $batch) (i64.load offset=8 (local.get $next)))
     (i32.store offset=44 (local.get $next) (i32.const 2))
@@ -110,15 +114,27 @@
   (func $inputPointerCaptureGet (param $state i32) (param $pointer i32) (result i64)
     (local.set $pointer (call $inputPointerFind (local.get $state) (f64.load offset=48 (local.get $pointer))))
     (if (i32.eqz (local.get $pointer)) (then (return (i64.const 0))))
-    (i64.load offset=88 (local.get $pointer)))
-  (func $inputPointerCaptureSet (param $state i32) (param $pointer i32) (param $target i64)
+    (i64.load offset=392 (local.get $pointer)))
+  ;; Ends the capture of $pointer: no element has it, and none is pending.
+  (func $inputPointerCaptureClear (param $state i32) (param $pointer i32)
     (local $current i32)
     (local.set $current (call $inputPointerFind (local.get $state) (f64.load offset=48 (local.get $pointer))))
-    (if (i32.eqz (local.get $current)) (then
-      (if (i64.eqz (local.get $target)) (then (return)))
-      (local.set $current (call $inputPointerCreate (local.get $state) (f64.load offset=48 (local.get $pointer))))
-      (if (i32.eqz (local.get $current)) (then (return)))))
-    (call $inputPointerNodeSet (local.get $current) (i32.const 88) (local.get $target)))
+    (if (i32.eqz (local.get $current)) (then (return)))
+    (call $inputPointerNodeSet (local.get $current) (i32.const 88) (i64.const 0))
+    (call $inputPointerNodeSet (local.get $current) (i32.const 392) (i64.const 0)))
+  ;; Whether $pointer has a capture or a pending one.
+  (func $inputPointerCaptured (param $pointer i32) (result i32)
+    (i64.ne (i64.or (i64.load offset=88 (local.get $pointer)) (i64.load offset=392 (local.get $pointer))) (i64.const 0)))
+  ;; The implicit release right after a pointerup or a pointercancel
+  ;; (§10.5): the capture ends, and the element that had it gets
+  ;; lostpointercapture.
+  (func $inputPointerCaptureRelease (param $batch i32) (param $state i32) (param $pointer i32)
+    (local $capture i64)
+    (local.set $capture (call $inputPointerCaptureGet (local.get $state) (local.get $pointer)))
+    ;; The event retains its target.
+    (if (i64.ne (local.get $capture) (i64.const 0)) (then
+      (call $inputPointerEvent (local.get $batch) (i32.const 16) (i32.const 5) (i32.const 32) (local.get $capture) (i64.const 0))))
+    (call $inputPointerCaptureClear (local.get $state) (local.get $pointer)))
   (func $inputPointerBatchDrop (param $batch i32)
     (local $pointer i32) (local $state i32) (local $link i32) (local $current i32)
     (local.set $pointer (call $continuationFind (i64.load offset=104 (local.get $batch)) (i32.const 54)))
@@ -130,7 +146,7 @@
         (if (i32.eq (call $inputPointerFind (local.get $state) (f64.load offset=48 (local.get $pointer))) (local.get $pointer))
           (then (call $inputPointerNodeSet (local.get $pointer) (i32.const 80) (i64.const 0))))))
       (if (i32.and (i32.eqz (i32.load offset=64 (local.get $pointer))) (i32.and
-          (i32.eqz (i32.load offset=100 (local.get $pointer))) (i64.eqz (i64.load offset=88 (local.get $pointer))))) (then
+          (i32.eqz (i32.load offset=100 (local.get $pointer))) (i32.eqz (call $inputPointerCaptured (local.get $pointer))))) (then
         (local.set $state (call $continuationFind (i64.load offset=56 (local.get $pointer)) (i32.const 50)))
         (if (local.get $state) (then
           (local.set $link (i32.add (local.get $state) (i32.const 64)))
@@ -143,17 +159,23 @@
             (local.set $link (i32.add (local.get $current) (i32.const 40))) (br $list)))))))
       (call $inputPointerDrop (local.get $pointer))))
     (call $inputPointerNodeSet (local.get $batch) (i32.const 176) (i64.const 0))
-    (call $inputPointerNodeSet (local.get $batch) (i32.const 184) (i64.const 0))
-    (call $inputPointerNodeSet (local.get $batch) (i32.const 192) (i64.const 0)))
+    (call $inputPointerNodeSet (local.get $batch) (i32.const 184) (i64.const 0)))
   ;; Records the target of the pointer events of a move or a release of a
   ;; pointer that is down, whose default actions keep $target (the capture
-  ;; target or the pressed element): the element under a mouse that no
-  ;; element captured, as a mouse has no implicit capture (Pointer Events 3
-  ;; §4.1.3.3, §4.1.3.4 and §10.1; UI Events §4.3.3), else $target.
+  ;; target or the pressed element): the element under a pointer that no
+  ;; element captured, else $target. A mouse has no implicit capture
+  ;; (Pointer Events 3 §4.1.3.3, §4.1.3.4 and §10.1; UI Events §4.3.3), and
+  ;; the implicit capture of a touch ends when the pressed element leaves
+  ;; the tree (§10.4): then its tree is not that of the element under the
+  ;; pointer.
   (func $inputPointerEventTarget (param $batch i32) (param $pointer i32) (param $type i32) (param $target i64)
     (local $under i64)
-    (if (i32.and (i32.eq (local.get $type) (i32.const 1)) (i64.eqz (i64.load offset=88 (local.get $pointer)))) (then
-      (local.set $under (i64.load (i32.add (i32.load offset=96 (local.get $batch)) (i32.mul (i32.load offset=68 (local.get $batch)) (i32.const 8)))))))
+    (if (i64.eqz (i64.load offset=392 (local.get $pointer))) (then
+      (local.set $under (i64.load (i32.add (i32.load offset=96 (local.get $batch)) (i32.mul (i32.load offset=68 (local.get $batch)) (i32.const 8)))))
+      (if (i32.and (i64.ne (local.get $under) (i64.const 0)) (i32.ne (local.get $type) (i32.const 1))) (then
+        (if (i32.eq (call $nodeShadowIncludingRoot (call $requireNode (local.get $under)))
+              (call $nodeShadowIncludingRoot (call $requireNode (local.get $target))))
+          (then (local.set $under (i64.const 0))))))))
     (call $inputPointerNodeSet (local.get $batch) (i32.const 184)
       (select (local.get $under) (local.get $target) (i64.ne (local.get $under) (i64.const 0)))))
   ;; The aux bit of a pointer event whose target is the viewport (a capture
@@ -846,7 +868,7 @@
       (i32.store offset=312 (local.get $current) (i32.const 0))
       (if (i32.and (i32.ne (local.get $current) (local.get $pointer)) (i32.eq (i32.load offset=44 (local.get $current)) (i32.const 1))) (then
         (call $inputPointerNodeSet (local.get $current) (i32.const 80) (i64.const 0))
-        (if (i32.and (i32.eqz (i32.load offset=100 (local.get $current))) (i64.eqz (i64.load offset=88 (local.get $current))))
+        (if (i32.and (i32.eqz (i32.load offset=100 (local.get $current))) (i32.eqz (call $inputPointerCaptured (local.get $current))))
           (then (call $inputPointerUnlink (local.get $state) (local.get $current)))))))))
   (func $inputPointerAbort (param $batch i32) (param $state i32) (param $record i32)
     (local $pointer i32) (local $phase i32)
@@ -856,7 +878,7 @@
       (local.set $pointer (call $continuationFind (i64.load offset=104 (local.get $batch)) (i32.const 54)))
       (if (local.get $pointer) (then
         (call $inputPointerSequenceEnd (local.get $state) (local.get $pointer))
-        (call $inputPointerCaptureSet (local.get $state) (local.get $pointer) (i64.const 0)))))))
+        (call $inputPointerCaptureClear (local.get $state) (local.get $pointer)))))))
 
   ;; The pointerId of the mouse. A connected mouse is always an active
   ;; pointer (Pointer Events 3, "active pointer"), also before any input
@@ -909,8 +931,8 @@
     (if (i32.eqz (local.get $pressed)) (then (return (i32.const 0))))
     (i32.eq (call $nodeShadowIncludingRoot (local.get $pressed)) (call $nodeShadowIncludingRoot (local.get $element))))
 
-  ;; hasPointerCapture (Pointer Events 3 §5.2.1) of element $node for
-  ;; pointer $id in input state $stateHandle, 0 for a document without host
+  ;; hasPointerCapture (Pointer Events 3 §5.2.1) of element $node, which has
+  ;; the pending capture, for pointer $id in input state $stateHandle, 0 for a document without host
   ;; input, where no element has a capture.
   (func (export "input_pointer_has_capture") (param $stateHandle i64) (param $node i64) (param $id f64) (result i32)
     (local $state i32) (local $pointer i32) (call $inputBeginOperation)
@@ -922,33 +944,22 @@
     (i32.and (i64.ne (local.get $node) (i64.const 0)) (i64.eq (i64.load offset=88 (local.get $pointer)) (local.get $node))))
   ;; setPointerCapture, or releasePointerCapture with $release, of element
   ;; $node for pointer $id in input state $stateHandle (0 for a document
-  ;; without host input): the capture batch that sets or clears the
-  ;; capture, with its lostpointercapture and gotpointercapture, or 0 when
-  ;; the steps terminate or throw ($inputPointerCaptureAllowed).
-  (func (export "input_pointer_capture_begin") (param $stateHandle i64) (param $node i64) (param $id f64) (param $release i32) (result i64)
-    (local $state i32) (local $batch i32) (local $record i32) (local $handle i64)
+  ;; without host input): sets or clears the pending capture of the pointer
+  ;; (§10.1 step 6, §10.2 step 3). Its events fire when the pointer has its
+  ;; next event ($inputPointerPrepare, phase 210). 1 when the capture
+  ;; changed, and 0 when the steps terminate or throw
+  ;; ($inputPointerCaptureAllowed).
+  (func (export "input_pointer_capture") (param $stateHandle i64) (param $node i64) (param $id f64) (param $release i32) (result i32)
+    (local $state i32)
     (call $inputBeginOperation)
     (if (i64.ne (local.get $stateHandle) (i64.const 0)) (then
       (local.set $state (call $inputStateRequire (local.get $stateHandle)))
-      (if (i32.eqz (local.get $state)) (then (return (i64.const 0))))
-      (if (i32.load offset=60 (local.get $state)) (then (call $continuationError) (return (i64.const 0))))))
+      (if (i32.eqz (local.get $state)) (then (return (i32.const 0))))))
     (if (i32.eqz (call $inputPointerCaptureAllowed (local.get $state) (local.get $node) (local.get $id) (local.get $release)))
-      (then (return (i64.const 0))))
-    (local.set $handle (call $continuationCreate (i32.const 51) (i64.load offset=16 (local.get $state)) (i32.const 256)))
-    (if (i64.eqz (local.get $handle)) (then (return (i64.const 0))))
-    (local.set $batch (call $continuationFind (local.get $handle) (i32.const 51)))
-    (local.set $record (call $allocate (global.get $INPUT_RECORD_SIZE)))
-    (memory.fill (local.get $record) (i32.const 0) (global.get $INPUT_RECORD_SIZE))
-    (i32.store (local.get $record) (select (i32.const 14) (i32.const 13) (local.get $release)))
-    (f64.store offset=16 (local.get $record) (local.get $id))
-    (i64.store offset=88 (local.get $record) (local.get $node))
-    (i64.store offset=40 (local.get $batch) (local.get $stateHandle))
-    (i32.store offset=56 (local.get $batch) (local.get $record))
-    (i32.store offset=60 (local.get $batch) (global.get $INPUT_RECORD_SIZE))
-    (i32.store offset=64 (local.get $batch) (i32.const 1))
-    (i32.store offset=56 (local.get $state) (i32.add (i32.load offset=56 (local.get $state)) (i32.const 1)))
-    (call $inputPointerNodeSet (local.get $batch) (i32.const 176) (local.get $node))
-    (local.get $handle))
+      (then (return (i32.const 0))))
+    (call $inputPointerNodeSet (call $inputPointerFind (local.get $state) (local.get $id)) (i32.const 88)
+      (select (i64.const 0) (local.get $node) (local.get $release)))
+    (i32.const 1))
 
   (func $inputPointerHover (param $batch i32) (param $state i32) (param $pointer i32) (param $target i64) (param $mouse i32) (param $aux i32)
     (local $snapshot i64) (local $node i64) (local $oldTarget i64)
@@ -1367,10 +1378,6 @@
       (if (i32.eqz (local.get $pointer)) (then
         (if (i32.or (i32.eq (local.get $kind) (i32.const 3)) (i32.eq (local.get $kind) (i32.const 4)))
           (then (call $inputPointerError (f64.load offset=16 (local.get $record)) (i32.const 0)) (return (i32.const 0))))
-        ;; A capture or release batch that a run driver ran after its
-        ;; pointer's sequence ended has nothing to change: the call that
-        ;; made it passed the checks of input_pointer_capture_begin.
-        (if (i32.ge_u (local.get $kind) (i32.const 13)) (then (return (i32.const 0))))
         (local.set $pointer (call $inputPointerCreate (local.get $state) (f64.load offset=16 (local.get $record))))
         (if (i32.eqz (local.get $pointer)) (then (return (i32.const 0))))))
       (i64.store offset=104 (local.get $batch) (i64.load offset=8 (local.get $pointer)))
@@ -1378,8 +1385,26 @@
       (i32.store offset=232 (local.get $batch) (select (i32.load offset=68 (local.get $pointer)) (i32.const 1) (i32.load offset=64 (local.get $pointer))))
       (i32.store offset=236 (local.get $batch) (select (i32.load offset=72 (local.get $pointer)) (i32.const 1) (i32.load offset=64 (local.get $pointer))))
       (i32.store offset=240 (local.get $batch) (i32.load offset=64 (local.get $pointer)))
-      (if (i32.ge_u (local.get $kind) (i32.const 13)) (then
-        (i32.store offset=100 (local.get $batch) (i32.const 200)) (return (i32.const 1))))
+      (local.set $phase (select (i32.const 5) (i32.const 210) (i64.eq (i64.load offset=88 (local.get $pointer)) (i64.load offset=392 (local.get $pointer)))))
+      (i32.store offset=100 (local.get $batch) (local.get $phase))))
+    ;; The pending capture before the events of the record (Pointer Events 3
+    ;; §4.1.3.2, "process pending pointer capture"): lostpointercapture at the
+    ;; element that had it, then gotpointercapture at the one that has it. A
+    ;; capture that a listener sets waits for the next event.
+    (if (i32.eq (local.get $phase) (i32.const 210)) (then
+      (local.set $pointer (call $continuationFind (i64.load offset=104 (local.get $batch)) (i32.const 54)))
+      (if (i32.eqz (local.get $pointer)) (then (call $continuationError) (return (i32.const 0))))
+      (local.set $capture (i64.load offset=392 (local.get $pointer)))
+      (local.set $target (i64.load offset=88 (local.get $pointer)))
+      (if (i64.ne (local.get $capture) (i64.const 0)) (then
+        (call $inputPointerEvent (local.get $batch) (i32.const 16) (i32.const 5) (i32.const 32) (local.get $capture) (i64.const 0))))
+      (call $inputPointerNodeSet (local.get $pointer) (i32.const 392) (local.get $target))
+      (if (i64.ne (local.get $target) (i64.const 0)) (then
+        (call $inputPointerEvent (local.get $batch) (i32.const 17) (i32.const 5) (i32.const 32) (local.get $target) (i64.const 0))))
+      (i32.store offset=100 (local.get $batch) (i32.const 5)) (return (i32.const 1))))
+    (if (i32.eq (local.get $phase) (i32.const 5)) (then
+      (local.set $pointer (call $continuationFind (i64.load offset=104 (local.get $batch)) (i32.const 54)))
+      (if (i32.eqz (local.get $pointer)) (then (call $continuationError) (return (i32.const 0))))
       ;; A pointer whose stream a pan suppressed fires no more pointer
       ;; events (Pointer Events 3 §4.1.3.3) and designates nothing: a move
       ;; only pans (phase 23), a release starts the momentum without a
@@ -1408,11 +1433,10 @@
         (then (call $inputPointerError (f64.load offset=16 (local.get $record)) (i32.const 0)) (return (i32.const 0))))
       (if (i32.eqz (i32.load offset=64 (local.get $pointer))) (then
         (i32.store offset=100 (local.get $batch) (i32.const 49)) (return (i32.const 1))))
-      (local.set $target (i64.load offset=88 (local.get $pointer)))
+      (local.set $target (i64.load offset=392 (local.get $pointer)))
       (if (i64.eqz (local.get $target)) (then (local.set $target (i64.load offset=80 (local.get $pointer)))))
       (call $inputPointerNodeSet (local.get $batch) (i32.const 176) (local.get $target))
       (call $inputPointerEventTarget (local.get $batch) (local.get $pointer) (local.get $type) (local.get $target))
-      (call $inputPointerNodeSet (local.get $batch) (i32.const 192) (i64.load offset=88 (local.get $pointer)))
       (call $inputActiveQueue (local.get $batch) (i64.load offset=80 (local.get $pointer)) (i32.const 0))
       (i32.store offset=100 (local.get $batch) (select (i32.const 31) (i32.const 41) (i32.eq (local.get $kind) (i32.const 3))))
       (return (i32.const 1))))
@@ -1420,26 +1444,6 @@
     (if (i32.eqz (local.get $pointer)) (then (call $continuationError) (return (i32.const 0))))
     (local.set $target (i64.load offset=176 (local.get $batch)))
     (if (i32.eq (local.get $phase) (i32.const 99)) (then (return (i32.const 0))))
-
-    ;; Capture replacements deliberately wait for lostpointercapture before
-    ;; installing the new capture. Nested capture has its own batch/token.
-    (if (i32.eq (local.get $phase) (i32.const 200)) (then
-      (local.set $capture (call $inputPointerCaptureGet (local.get $state) (local.get $pointer)))
-      (if (i32.eq (local.get $kind) (i32.const 14)) (then
-        (if (i64.ne (local.get $capture) (local.get $target)) (then (return (i32.const 0))))
-        (call $inputPointerCaptureSet (local.get $state) (local.get $pointer) (i64.const 0))
-        (call $inputPointerEvent (local.get $batch) (i32.const 16) (i32.const 5) (i32.const 32) (local.get $target) (i64.const 0))
-        (i32.store offset=100 (local.get $batch) (i32.const 99)) (return (i32.const 1))))
-      (if (i32.eqz (i32.load offset=64 (local.get $pointer))) (then (return (i32.const 0))))
-      (if (i64.eq (local.get $capture) (local.get $target)) (then (return (i32.const 0))))
-      (call $inputPointerNodeSet (local.get $batch) (i32.const 192) (local.get $capture))
-      (call $inputPointerEvent (local.get $batch) (i32.const 16) (i32.const 5) (i32.const 32) (local.get $capture) (i64.const 0))
-      (i32.store offset=100 (local.get $batch) (i32.const 201)) (return (i32.const 1))))
-    (if (i32.eq (local.get $phase) (i32.const 201)) (then
-      (call $inputPointerCaptureSet (local.get $state) (local.get $pointer) (local.get $target))
-      (if (global.get $errorKind) (then (return (i32.const 0))))
-      (call $inputPointerEvent (local.get $batch) (i32.const 17) (i32.const 5) (i32.const 32) (local.get $target) (i64.const 0))
-      (i32.store offset=100 (local.get $batch) (i32.const 99)) (return (i32.const 1))))
 
     (if (i32.eq (local.get $phase) (i32.const 10)) (then
       (local.set $pointer (call $inputPointerStart (local.get $batch) (local.get $state) (local.get $pointer)))
@@ -1693,7 +1697,6 @@
               (f64.sub (f64.load offset=128 (local.get $pointer)) (local.get $y)))
             (if (i32.eq (i32.load offset=312 (local.get $pointer)) (i32.const 1)) (then
               (i32.store offset=312 (local.get $pointer) (i32.const 2))
-              (call $inputPointerNodeSet (local.get $batch) (i32.const 192) (i64.load offset=88 (local.get $pointer)))
               (call $inputActiveQueue (local.get $batch) (i64.load offset=80 (local.get $pointer)) (i32.const 0))
               (i32.store offset=100 (local.get $batch) (i32.const 41)) (return (i32.const 1))))
             (if (i32.and (i32.load offset=160 (local.get $pointer)) (i32.const 3))
@@ -1736,10 +1739,7 @@
       ;; choice of a select popover's option ($selectListRelease).
       (global.set $inputMouseUpCanceled (i32.and (i32.and (local.get $mouse) (i32.eqz (i32.load offset=76 (local.get $pointer))))
         (i32.ne (i32.load offset=144 (local.get $batch)) (i32.const 0))))
-      (local.set $capture (call $inputPointerCaptureGet (local.get $state) (local.get $pointer)))
-      (if (i64.ne (local.get $capture) (i64.const 0)) (then
-        (call $inputPointerCaptureSet (local.get $state) (local.get $pointer) (i64.const 0))
-        (call $inputPointerEvent (local.get $batch) (i32.const 16) (i32.const 5) (i32.const 32) (local.get $capture) (i64.const 0))))
+      (call $inputPointerCaptureRelease (local.get $batch) (local.get $state) (local.get $pointer))
       (i32.store offset=100 (local.get $batch)
         (select (i32.const 36) (i32.const 34) (i32.eq (local.get $type) (global.get $INPUT_POINTER_TYPE_TOUCH))))
       (return (i32.const 1))))
@@ -1801,10 +1801,7 @@
         (i32.or (i32.const 2) (global.get $INPUT_AUX_POINTER_LAST)) (local.get $target) (i64.const 0))
       (i32.store offset=100 (local.get $batch) (i32.const 42)) (return (i32.const 1))))
     (if (i32.eq (local.get $phase) (i32.const 42)) (then
-      (local.set $capture (i64.load offset=192 (local.get $batch)))
-      (if (i32.and (i64.ne (local.get $capture) (i64.const 0)) (i64.eq (local.get $capture) (call $inputPointerCaptureGet (local.get $state) (local.get $pointer)))) (then
-        (call $inputPointerCaptureSet (local.get $state) (local.get $pointer) (i64.const 0))
-        (call $inputPointerEvent (local.get $batch) (i32.const 16) (i32.const 5) (i32.const 32) (local.get $capture) (i64.const 0))))
+      (call $inputPointerCaptureRelease (local.get $batch) (local.get $state) (local.get $pointer))
       (i32.store offset=100 (local.get $batch) (i32.const 43)) (return (i32.const 1))))
     ;; A pan's suppression of a moving pointer (kind 2) keeps the
     ;; sequence and the scroll interaction, and only stops the hover.

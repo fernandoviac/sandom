@@ -126,10 +126,13 @@
   ;; that paired a node with this index as its predecessor; 92 and 96 the
   ;; paint order where the node's box commands begin and end in this walk
   ;; ($damageRectBegin, $damageRectEnd; 0: none); 100 and 104 the same of
-  ;; the last painted walk.
+  ;; the last painted walk; 112 where the node's text lies in this walk
+  ;; ($damageTextPlace; 0: no text) and 116 the same of the last painted
+  ;; one, whose text area is at 120; 136 the third row (g, h, i) of the
+  ;; transform at 20.
   (global $damageNodes (mut i32) (i32.const 0))
   (global $damageNodeCapacity (mut i32) (i32.const 0))
-  (global $DAMAGE_NODE_SIZE i32 (i32.const 112))
+  (global $DAMAGE_NODE_SIZE i32 (i32.const 148))
 
   ;; Row predecessors. A full publication of DOM-backed rows names, for
   ;; each row, the row of the same box in the publication it was built
@@ -218,6 +221,7 @@
       (local.set $entry (call $damageNode (local.get $i)))
       (i32.store offset=16 (local.get $entry) (i32.and (i32.load offset=16 (local.get $entry)) (i32.const -10)))
       (i64.store offset=92 (local.get $entry) (i64.const 0))
+      (i32.store offset=112 (local.get $entry) (i32.const 0))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $nodes))))
   ;; The paint order of the box commands of the walk ($emitNodeRect): each
@@ -268,7 +272,8 @@
   ;; covers nothing. The command
   ;; bytes carry the ambient scroll offset ($usx, $scrollAdjE), which the
   ;; area leaves out. Another command, or a text shadow, makes the area the
-  ;; whole scene.
+  ;; whole scene, and $damageAreaWhole 1.
+  (global $damageAreaWhole (mut i32) (i32.const 0))
   (func $damageCommandsArea (param $start i32) (result f32 f32 f32 f32)
     (local $command i32) (local $opcode i32) (local $flags i32)
     (local $transform i32) (local $size i32) (local $corner i32)
@@ -278,6 +283,7 @@
     (local $left f32) (local $top f32) (local $right f32) (local $bottom f32)
     (local.set $left (f32.const inf)) (local.set $top (f32.const inf))
     (local.set $right (f32.const -inf)) (local.set $bottom (f32.const -inf))
+    (global.set $damageAreaWhole (i32.const 0))
     ;; A walk in the counting state is walked again: its commands are not read.
     (if (global.get $commandOverflow)
       (then (return (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))))
@@ -377,7 +383,7 @@
           (local.set $command (i32.add (local.get $command) (call $retainedCommandSize (local.get $command))))
           (br $commands)))
       (if (i32.eqz (local.get $size))
-        (then (return (f32.const 0) (f32.const 0)
+        (then (global.set $damageAreaWhole (i32.const 1)) (return (f32.const 0) (f32.const 0)
           (f32.convert_i32_u (i32.load (i32.add (global.get $TILE_CONFIG_BASE) (i32.const 0x0C))))
           (f32.convert_i32_u (i32.load (i32.add (global.get $TILE_CONFIG_BASE) (i32.const 0x10)))))))
       (local.set $corner (i32.const 0))
@@ -414,6 +420,16 @@
     (f32.sub (local.get $left) (local.get $x)) (f32.sub (local.get $top) (local.get $y))
     (f32.sub (local.get $right) (local.get $x)) (f32.sub (local.get $bottom) (local.get $y)))
 
+  ;; $damageCommandsArea of commands inside the projections of the walk in
+  ;; progress, on the page.
+  (func $damageCommandsAreaOut (param $start i32) (result f32 f32 f32 f32)
+    (local $left f32) (local $top f32) (local $right f32) (local $bottom f32)
+    (call $damageCommandsArea (local.get $start))
+    (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
+    (if (i32.or (global.get $damageAreaWhole) (i32.eqz (global.get $projectionDepth)))
+      (then (return (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))))
+    (call $projectionMapOut (local.get $left) (local.get $top) (local.get $right) (local.get $bottom)))
+
 ;; The bytes from the pattern push at $command through its matching pop
   ;; (a walk inside the pattern ends at the command cursor first).
   (func $damagePatternSkip (param $command i32) (result i32)
@@ -439,12 +455,39 @@
   (global $damagePatternRight (mut f32) (f32.const 0))
   (global $damagePatternBottom (mut f32) (f32.const 0))
 
-  ;; The display that damage reads node $nodePtr's area by: a pattern
-  ;; template paints as an SVG shape, through its ink ($emitSvgPattern).
+  ;; The display that damage reads node $nodePtr's area by: a pattern or
+  ;; a marker template paints as an SVG shape, through its ink
+  ;; ($emitSvgPattern, $emitSvgMarkers).
   (func $damageDisplay (param $nodePtr i32) (result i32)
-    (if (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_KIND))) (global.get $SVG_KIND_PATTERN))
+    (local $kind i32)
+    (local.set $kind (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SVG_KIND))))
+    (if (i32.or (i32.eq (local.get $kind) (global.get $SVG_KIND_PATTERN)) (i32.eq (local.get $kind) (global.get $SVG_KIND_MARKER)))
       (then (return (global.get $DISPLAY_SVG_SHAPE))))
     (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+
+  ;; Content that paints more than once in a walk (a marker at each vertex
+  ;; of its shape, and the fill and the stroke that markers part): while
+  ;; $damageUniteDepth is above 0, a node's area is the bounds of all its
+  ;; areas in the walk, and the box below takes each of them.
+  (global $damageUniteDepth (mut i32) (i32.const 0))
+  (global $damageUniteLeft (mut f32) (f32.const inf))
+  (global $damageUniteTop (mut f32) (f32.const inf))
+  (global $damageUniteRight (mut f32) (f32.const -inf))
+  (global $damageUniteBottom (mut f32) (f32.const -inf))
+  (func $damageUniteBox (param $left f32) (param $top f32) (param $right f32) (param $bottom f32)
+    (if (i32.eqz (f32.lt (local.get $left) (local.get $right))) (then (return)))
+    (global.set $damageUniteLeft (f32.min (global.get $damageUniteLeft) (local.get $left)))
+    (global.set $damageUniteTop (f32.min (global.get $damageUniteTop) (local.get $top)))
+    (global.set $damageUniteRight (f32.max (global.get $damageUniteRight) (local.get $right)))
+    (global.set $damageUniteBottom (f32.max (global.get $damageUniteBottom) (local.get $bottom))))
+  (func $damageUniteReset
+    (global.set $damageUniteLeft (f32.const inf)) (global.set $damageUniteTop (f32.const inf))
+    (global.set $damageUniteRight (f32.const -inf)) (global.set $damageUniteBottom (f32.const -inf)))
+  ;; Joins the box to the area of SVG node $i in this walk.
+  (func $damageUniteNode (param $i i32)
+    (if (global.get $queryEmitMode) (then (return)))
+    (call $damageAreaStore (local.get $i) (i32.const 0) (i32.const 1)
+      (global.get $damageUniteLeft) (global.get $damageUniteTop) (global.get $damageUniteRight) (global.get $damageUniteBottom)))
 
   ;; Records, at $offset of node $i's damage entry with flag $flag, the
   ;; area that the node's commands from $start cover.
@@ -459,8 +502,34 @@
         (local.set $left (global.get $damagePatternLeft)) (local.set $top (global.get $damagePatternTop))
         (local.set $right (global.get $damagePatternRight)) (local.set $bottom (global.get $damagePatternBottom)))
       (else
-        (call $damageCommandsArea (local.get $start))
+        (call $damageCommandsAreaOut (local.get $start))
         (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)))
+    (if (global.get $damageUniteDepth)
+      (then (call $damageUniteBox (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))))
+    (call $damageAreaStore (local.get $i) (local.get $offset) (local.get $flag)
+      (local.get $left) (local.get $top) (local.get $right) (local.get $bottom)))
+
+  ;; Writes an area at $offset of node $i's damage entry with flag $flag;
+  ;; under $damageUniteDepth, joined to the one that this walk wrote there.
+  (func $damageAreaStore (param $i i32) (param $offset i32) (param $flag i32)
+    (param $left f32) (param $top f32) (param $right f32) (param $bottom f32)
+    (local $entry i32)
+    (local.set $entry (call $damageNode (local.get $i)))
+    (if (i32.and (i32.ne (global.get $damageUniteDepth) (i32.const 0))
+          (i32.ne (i32.and (i32.load offset=16 (local.get $entry)) (local.get $flag)) (i32.const 0)))
+      (then
+        (local.set $entry (i32.add (local.get $entry) (local.get $offset)))
+        ;; An area that covers nothing joins nothing.
+        (if (i32.eqz (f32.lt (local.get $left) (local.get $right))) (then (return)))
+        (if (f32.lt (f32.load (local.get $entry)) (f32.load offset=8 (local.get $entry))) (then
+          (local.set $left (f32.min (local.get $left) (f32.load (local.get $entry))))
+          (local.set $top (f32.min (local.get $top) (f32.load offset=4 (local.get $entry))))
+          (local.set $right (f32.max (local.get $right) (f32.load offset=8 (local.get $entry))))
+          (local.set $bottom (f32.max (local.get $bottom) (f32.load offset=12 (local.get $entry))))))))
+    (if (i32.eqz (f32.lt (local.get $left) (local.get $right)))
+      (then
+        (local.set $left (f32.const 0)) (local.set $top (f32.const 0))
+        (local.set $right (f32.const 0)) (local.set $bottom (f32.const 0))))
     (local.set $entry (i32.add (call $damageNode (local.get $i)) (local.get $offset)))
     (f32.store (local.get $entry) (local.get $left))
     (f32.store offset=4 (local.get $entry) (local.get $top))
@@ -477,10 +546,97 @@
   (func $damageTextRecord (param $i i32) (param $start i32)
     (call $damageAreaRecord (local.get $i) (local.get $start) (i32.const 64) (i32.const 8)))
 
+  ;; Where node $i's text commands from $start lie, folded into its entry:
+  ;; the origin, the glyph count, the first cluster and the advance of each
+  ;; line. Text that flows beside other inline content moves while its row
+  ;; and its box keep their bytes; this value is what differs. Origins are
+  ;; page positions, as in $damageCommandsArea.
+  (func $damageTextPlace (param $i i32) (param $start i32)
+    (local $command i32) (local $place i32) (local $transform i32)
+    (local $glyph i32) (local $glyphEnd i32) (local $advance f32)
+    (local $x f32) (local $y f32) (local $localX f32)
+    (if (i32.or (global.get $queryEmitMode) (global.get $commandOverflow)) (then (return)))
+    (local.set $place (i32.load offset=112 (call $damageNode (local.get $i))))
+    (local.set $command (local.get $start))
+    (block $done (loop $commands
+      (br_if $done (i32.ge_u (local.get $command) (global.get $commandCursor)))
+      (if (i32.eq (i32.load8_u (local.get $command)) (global.get $CMD_TEXT))
+        (then
+          (local.set $x (f32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_X))))
+          (local.set $y (f32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_Y))))
+          (if (i32.and (i32.load8_u offset=1 (local.get $command)) (global.get $CMD_TEXT_FLAG_TRANSFORM))
+            (then
+              (local.set $transform (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_XFORM)))
+              (local.set $localX (local.get $x))
+              (local.set $x (f32.add (f32.add
+                (f32.mul (f32.load (local.get $transform)) (local.get $localX))
+                (f32.mul (f32.load offset=8 (local.get $transform)) (local.get $y)))
+                (f32.load offset=16 (local.get $transform))))
+              (local.set $y (f32.add (f32.add
+                (f32.mul (f32.load offset=4 (local.get $transform)) (local.get $localX))
+                (f32.mul (f32.load offset=12 (local.get $transform)) (local.get $y)))
+                (f32.load offset=20 (local.get $transform))))))
+          (local.set $place (call $damagePlaceFold (local.get $place)
+            (call $damagePlaceUnits (f32.sub (local.get $x) (call $luToPx (global.get $scrollAmbX))))))
+          (local.set $place (call $damagePlaceFold (local.get $place)
+            (call $damagePlaceUnits (f32.sub (local.get $y) (call $luToPx (global.get $scrollAmbY))))))
+          (local.set $glyph (i32.add (global.get $GLYPH_BUFFER_BASE)
+            (i32.load (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_GOFF)))))
+          (local.set $glyphEnd (i32.add (local.get $glyph)
+            (i32.mul (i32.load16_u (i32.add (local.get $command) (global.get $CMD_TEXT_OFFSET_GCOUNT)))
+              (global.get $GLYPH_ENTRY_SIZE))))
+          (local.set $place (call $damagePlaceFold (local.get $place)
+            (i32.sub (local.get $glyphEnd) (local.get $glyph))))
+          (if (i32.lt_u (local.get $glyph) (local.get $glyphEnd))
+            (then (local.set $place (call $damagePlaceFold (local.get $place)
+              (i32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_CLUSTER_START)))))))
+          (local.set $advance (f32.const 0))
+          (block $glyphsDone (loop $glyphs
+            (br_if $glyphsDone (i32.ge_u (local.get $glyph) (local.get $glyphEnd)))
+            (local.set $advance (f32.add (local.get $advance)
+              (f32.load (i32.add (local.get $glyph) (global.get $GLYPH_OFFSET_X_ADVANCE)))))
+            (local.set $glyph (i32.add (local.get $glyph) (global.get $GLYPH_ENTRY_SIZE)))
+            (br $glyphs)))
+          (local.set $place (call $damagePlaceFold (local.get $place)
+            (i32.reinterpret_f32 (local.get $advance))))))
+      (local.set $command (i32.add (local.get $command)
+        (call $emittedCommandSize (local.get $command) (global.get $commandCursor))))
+      (br $commands)))
+    (i32.store offset=112 (call $damageNode (local.get $i)) (local.get $place)))
+  ;; A position in 1/64 px, the layout unit: a position that a scroll
+  ;; offset was added to and taken from again keeps its value.
+  (func $damagePlaceUnits (param $position f32) (result i32)
+    (i32.trunc_sat_f32_s (f32.nearest (f32.mul (local.get $position) (f32.const 64)))))
+  ;; $place with $value folded in (FNV-1a over words, mixed down); never 0.
+  (func $damagePlaceFold (param $place i32) (param $value i32) (result i32)
+    (local.set $place (i32.mul (i32.xor (local.get $place) (local.get $value)) (i32.const 0x01000193)))
+    (local.set $place (i32.xor (local.get $place) (i32.shr_u (local.get $place) (i32.const 15))))
+    (select (local.get $place) (i32.const 1) (local.get $place)))
+  ;; Repaints the text of node $i that lies elsewhere than in the last
+  ;; painted emit: where it was and where it is.
+  (func $damageMarkTextMoved (param $i i32) (param $previous i32)
+    (local $entry i32) (local $prior i32)
+    (local.set $entry (call $damageNode (local.get $i)))
+    (local.set $prior (call $damageNode (local.get $previous)))
+    (if (i32.eq (i32.load offset=112 (local.get $entry)) (i32.load offset=116 (local.get $prior)))
+      (then (return)))
+    (if (i32.load offset=116 (local.get $prior))
+      (then (call $markPaintedArea
+        (f32.load offset=120 (local.get $prior)) (f32.load offset=124 (local.get $prior))
+        (f32.load offset=128 (local.get $prior)) (f32.load offset=132 (local.get $prior)))))
+    (if (i32.load offset=112 (local.get $entry))
+      (then (call $markPaintedArea
+        (f32.load offset=64 (local.get $entry)) (f32.load offset=68 (local.get $entry))
+        (f32.load offset=72 (local.get $entry)) (f32.load offset=76 (local.get $entry))))))
+
   ;; Whether the node's paint wraps the paint of its descendants: a group
   ;; (opacity below 1, a blend mode, a filter, isolation, a mask or a clip
   ;; path) or a transform. A change of the node changes their pixels.
   (func $damageGroup (param $nodePtr i32) (result i32)
+    (if (call $lineTruncationHidden (local.get $nodePtr)) (then (return (i32.const 1))))
+    ;; A place in a scene: it changes the planes of the DOM children.
+    (if (i32.and (call $sceneFlags (local.get $nodePtr)) (i32.xor (global.get $SCENE_FLAGS_PARENT) (i32.const -1)))
+      (then (return (i32.const 1))))
     (i32.or
       (i32.or
         (i32.or
@@ -500,27 +656,34 @@
   (func $damageHandDown (param $i i32) (param $nodePtr i32) (param $entry i32)
     (local $child i32) (local $end i32) (local $target i32) (local $flag i32)
     (local $a f32) (local $b f32) (local $c f32) (local $d f32) (local $e f32) (local $f f32)
+    (local $g f32) (local $h f32) (local $w f32)
     (local $na f32) (local $nb f32) (local $nc f32) (local $nd f32)
     (local.set $end (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT))))
     (if (i32.eqz (local.get $end)) (then (return)))
     (local.set $flag (i32.and (i32.load offset=16 (local.get $entry)) (i32.const 4)))
-    (local.set $a (f32.const 1)) (local.set $d (f32.const 1))
+    (local.set $a (f32.const 1)) (local.set $d (f32.const 1)) (local.set $w (f32.const 1))
     (if (local.get $flag)
       (then
         (local.set $a (f32.load offset=20 (local.get $entry))) (local.set $b (f32.load offset=24 (local.get $entry)))
         (local.set $c (f32.load offset=28 (local.get $entry))) (local.set $d (f32.load offset=32 (local.get $entry)))
-        (local.set $e (f32.load offset=36 (local.get $entry))) (local.set $f (f32.load offset=40 (local.get $entry)))))
+        (local.set $e (f32.load offset=36 (local.get $entry))) (local.set $f (f32.load offset=40 (local.get $entry)))
+        (local.set $g (f32.load offset=136 (local.get $entry))) (local.set $h (f32.load offset=140 (local.get $entry)))
+        (local.set $w (f32.load offset=144 (local.get $entry)))))
     (if (call $hasTransform (local.get $nodePtr))
       (then
         ;; The children's transform: the ancestors' after the node's own.
         (call $nodeOwnAffine (local.get $i) (local.get $nodePtr))
         (local.set $flag (i32.const 4))
-        (local.set $na (f32.add (f32.mul (local.get $a) (global.get $resolvedXformA)) (f32.mul (local.get $c) (global.get $resolvedXformB))))
-        (local.set $nb (f32.add (f32.mul (local.get $b) (global.get $resolvedXformA)) (f32.mul (local.get $d) (global.get $resolvedXformB))))
-        (local.set $nc (f32.add (f32.mul (local.get $a) (global.get $resolvedXformC)) (f32.mul (local.get $c) (global.get $resolvedXformD))))
-        (local.set $nd (f32.add (f32.mul (local.get $b) (global.get $resolvedXformC)) (f32.mul (local.get $d) (global.get $resolvedXformD))))
-        (local.set $e (f32.add (f32.add (f32.mul (local.get $a) (global.get $resolvedXformE)) (f32.mul (local.get $c) (global.get $resolvedXformF))) (local.get $e)))
-        (local.set $f (f32.add (f32.add (f32.mul (local.get $b) (global.get $resolvedXformE)) (f32.mul (local.get $d) (global.get $resolvedXformF))) (local.get $f)))
+        (local.set $na (f32.add (f32.add (f32.mul (local.get $a) (global.get $resolvedXformA)) (f32.mul (local.get $c) (global.get $resolvedXformB))) (f32.mul (local.get $e) (global.get $resolvedXformG))))
+        (local.set $nb (f32.add (f32.add (f32.mul (local.get $b) (global.get $resolvedXformA)) (f32.mul (local.get $d) (global.get $resolvedXformB))) (f32.mul (local.get $f) (global.get $resolvedXformG))))
+        (local.set $nc (f32.add (f32.add (f32.mul (local.get $a) (global.get $resolvedXformC)) (f32.mul (local.get $c) (global.get $resolvedXformD))) (f32.mul (local.get $e) (global.get $resolvedXformH))))
+        (local.set $nd (f32.add (f32.add (f32.mul (local.get $b) (global.get $resolvedXformC)) (f32.mul (local.get $d) (global.get $resolvedXformD))) (f32.mul (local.get $f) (global.get $resolvedXformH))))
+        (local.set $e (f32.add (f32.add (f32.mul (local.get $a) (global.get $resolvedXformE)) (f32.mul (local.get $c) (global.get $resolvedXformF))) (f32.mul (local.get $e) (global.get $resolvedXformI))))
+        (local.set $f (f32.add (f32.add (f32.mul (local.get $b) (global.get $resolvedXformE)) (f32.mul (local.get $d) (global.get $resolvedXformF))) (f32.mul (local.get $f) (global.get $resolvedXformI))))
+        (local.set $a (f32.add (f32.add (f32.mul (local.get $g) (global.get $resolvedXformA)) (f32.mul (local.get $h) (global.get $resolvedXformB))) (f32.mul (local.get $w) (global.get $resolvedXformG))))
+        (local.set $c (f32.add (f32.add (f32.mul (local.get $g) (global.get $resolvedXformC)) (f32.mul (local.get $h) (global.get $resolvedXformD))) (f32.mul (local.get $w) (global.get $resolvedXformH))))
+        (local.set $w (f32.add (f32.add (f32.mul (local.get $g) (global.get $resolvedXformE)) (f32.mul (local.get $h) (global.get $resolvedXformF))) (f32.mul (local.get $w) (global.get $resolvedXformI))))
+        (local.set $g (local.get $a)) (local.set $h (local.get $c))
         (local.set $a (local.get $na)) (local.set $b (local.get $nb))
         (local.set $c (local.get $nc)) (local.set $d (local.get $nd))))
     (local.set $child (call $nodeFirstChildIdx (local.get $nodePtr)))
@@ -533,6 +696,8 @@
       (f32.store offset=20 (local.get $target) (local.get $a)) (f32.store offset=24 (local.get $target) (local.get $b))
       (f32.store offset=28 (local.get $target) (local.get $c)) (f32.store offset=32 (local.get $target) (local.get $d))
       (f32.store offset=36 (local.get $target) (local.get $e)) (f32.store offset=40 (local.get $target) (local.get $f))
+      (f32.store offset=136 (local.get $target) (local.get $g)) (f32.store offset=140 (local.get $target) (local.get $h))
+      (f32.store offset=144 (local.get $target) (local.get $w))
       (local.set $child (i32.add (local.get $child) (i32.const 1)))
       (br $children))))
 
@@ -932,12 +1097,7 @@
         (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)))
     (if (i32.and (i32.load offset=16 (local.get $entry)) (i32.const 4))
       (then
-        (global.set $resolvedXformA (f32.load offset=20 (local.get $entry)))
-        (global.set $resolvedXformB (f32.load offset=24 (local.get $entry)))
-        (global.set $resolvedXformC (f32.load offset=28 (local.get $entry)))
-        (global.set $resolvedXformD (f32.load offset=32 (local.get $entry)))
-        (global.set $resolvedXformE (f32.load offset=36 (local.get $entry)))
-        (global.set $resolvedXformF (f32.load offset=40 (local.get $entry)))
+        (call $damageChainLoad (local.get $entry))
         (call $damageMapBounds (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
         (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)))
     (if (local.get $occludable)
@@ -995,9 +1155,13 @@
       (br_if $areasDone (i32.ge_u (local.get $i) (local.get $nodeCount)))
       (local.set $nodePtr (call $nodePtrOf (local.get $i)))
       (local.set $entry (call $damageNode (local.get $i)))
+      (call $sceneDamageChain (local.get $i) (local.get $nodePtr) (local.get $entry))
       (call $nodePaintedArea (local.get $i) (local.get $nodePtr)
         (i32.add (global.get $COMPUTED_BOX_BUFFER_BASE) (i32.mul (local.get $i) (global.get $BOX_SIZE))))
       (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)
+      ;; A box past the end of a truncated line paints nowhere.
+      (if (call $lineTruncationHidden (local.get $nodePtr))
+        (then (local.set $right (local.get $left)) (local.set $bottom (local.get $top))))
       (f32.store offset=48 (local.get $entry) (local.get $left))
       (f32.store offset=52 (local.get $entry) (local.get $top))
       (f32.store offset=56 (local.get $entry) (local.get $right))
@@ -1022,6 +1186,8 @@
         (local.set $changed (i32.or (local.get $moved) (call $damageRowChanged (local.get $i))))
         (if (i32.eqz (local.get $changed))
           (then (local.set $changed (call $textChildChanged (local.get $nodePtr)))))
+        (if (i32.eqz (local.get $isNew))
+          (then (call $damageMarkTextMoved (local.get $i) (local.get $previous))))
         (local.set $group (call $damageGroup (local.get $nodePtr)))
         (if (local.get $changed)
           (then
@@ -1083,6 +1249,9 @@
       ;; keep this walk's paint order.
       (i32.store offset=80 (call $damageNode (local.get $i)) (local.get $i))
       (i64.store offset=100 (call $damageNode (local.get $i)) (i64.load offset=92 (call $damageNode (local.get $i))))
+      (i32.store offset=116 (call $damageNode (local.get $i)) (i32.load offset=112 (call $damageNode (local.get $i))))
+      (memory.copy (i32.add (call $damageNode (local.get $i)) (i32.const 120))
+        (i32.add (call $damageNode (local.get $i)) (i32.const 64)) (i32.const 16))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $mirror)))
     (call $damageMapCommit)
@@ -1214,12 +1383,7 @@
         (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)))
     (if (i32.and (i32.load offset=16 (local.get $entry)) (i32.const 4))
       (then
-        (global.set $resolvedXformA (f32.load offset=20 (local.get $entry)))
-        (global.set $resolvedXformB (f32.load offset=24 (local.get $entry)))
-        (global.set $resolvedXformC (f32.load offset=28 (local.get $entry)))
-        (global.set $resolvedXformD (f32.load offset=32 (local.get $entry)))
-        (global.set $resolvedXformE (f32.load offset=36 (local.get $entry)))
-        (global.set $resolvedXformF (f32.load offset=40 (local.get $entry)))
+        (call $damageChainLoad (local.get $entry))
         (call $damageMapBounds (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
         (local.set $bottom) (local.set $right) (local.set $top) (local.set $left)))
     ;; The text area, when it covers any pixel.
@@ -1232,12 +1396,27 @@
         (local.set $bottom (f32.max (local.get $bottom) (f32.load offset=76 (local.get $entry))))))
     (local.get $left) (local.get $top) (local.get $right) (local.get $bottom))
 
-  ;; The bounds of a rectangle's four corners mapped through the
-  ;; $resolvedXform* affine.
+  ;; The ancestors' transform of the damage entry $entry in
+  ;; $resolvedXform*.
+  (func $damageChainLoad (param $entry i32)
+    (global.set $resolvedXformA (f32.load offset=20 (local.get $entry)))
+    (global.set $resolvedXformB (f32.load offset=24 (local.get $entry)))
+    (global.set $resolvedXformC (f32.load offset=28 (local.get $entry)))
+    (global.set $resolvedXformD (f32.load offset=32 (local.get $entry)))
+    (global.set $resolvedXformE (f32.load offset=36 (local.get $entry)))
+    (global.set $resolvedXformF (f32.load offset=40 (local.get $entry)))
+    (global.set $resolvedXformG (f32.load offset=136 (local.get $entry)))
+    (global.set $resolvedXformH (f32.load offset=140 (local.get $entry)))
+    (global.set $resolvedXformI (f32.load offset=144 (local.get $entry))))
+
+  ;; The bounds of a rectangle mapped through $resolvedXform*: its four
+  ;; corners, or its part in front of the viewer of a projective map.
   (func $damageMapBounds (param $left f32) (param $top f32) (param $right f32) (param $bottom f32)
     (result f32 f32 f32 f32)
     (local $x0 f32) (local $x1 f32) (local $x2 f32) (local $x3 f32)
     (local $y0 f32) (local $y1 f32) (local $y2 f32) (local $y3 f32)
+    (if (call $resolvedXformProjective)
+      (then (return (call $projectionMapBounds (local.get $left) (local.get $top) (local.get $right) (local.get $bottom)))))
     (local.set $x0 (call $affineX (local.get $left) (local.get $top)))
     (local.set $y0 (call $affineY (local.get $left) (local.get $top)))
     (local.set $x1 (call $affineX (local.get $right) (local.get $top)))

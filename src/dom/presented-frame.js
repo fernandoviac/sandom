@@ -267,12 +267,13 @@ export function buildInteractionSnapshot({ root, viewport, viewportIndex = 0, re
     kind: "presented-interaction-frame", version: 1, revision, timeMilliseconds,
     viewport: Object.freeze({ width: viewport.width, height: viewport.height, deviceScale: viewport.deviceScale }),
     // Inspection overlays must describe the delivered pixels, without
-    // triggering a fresh live layout or decoding every geometry record.
+    // triggering a fresh live layout or decoding every geometry record. The
+    // answer is a plain object, which a host can copy.
     getBoundingClientRect(element) {
       if (element?._domCore !== geometry.core || element.nodeType !== 1) {
         throw new TypeError("Presented bounds require an element from this DOM core");
       }
-      return geometryRect(geometry.core, geometry.handle, element._coreHandle);
+      return geometryRect(geometry.core, geometry.handle, element._coreHandle).toJSON();
     },
     geometry, geometryCore: geometry.core, geometryHandle: geometry.handle,
     // The text geometry store the snapshot holds.

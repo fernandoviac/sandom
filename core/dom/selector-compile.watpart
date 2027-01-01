@@ -171,6 +171,11 @@
     (i32.const 0))
 
   (func $selectorPseudoElementKnown (param $pointer i32) (param $length i32) (result i32)
+    ;; Every other -webkit- name is a valid pseudo-element that matches
+    ;; nothing (Selectors 4, Appendix B); $selectorFormPartShape rejects a
+    ;; functional one.
+    (if (call $selectorWebkitName (local.get $pointer) (local.get $length))
+      (then (global.set $selectorUnknownWebkit (i32.const 1)) (return (i32.const 1))))
     (if (call $selectorNameInTable (i32.const 0x036056b0) (local.get $pointer) (local.get $length)) (then (return (i32.const 1))))
     ;; ::marker (CSS Pseudo 4 §3.1) cascades as pseudo-element kind 7.
     (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03602800) (i32.const 6)) (then (return (i32.const 1))))
@@ -215,7 +220,8 @@
       (if (result i32) (i32.lt_u (local.get $nameEnd) (local.get $end))
         (then (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $nameEnd))) (i32.const 40)))
         (else (i32.const 0))))
-    (if (call $selectorNameInTable (i32.const 0x036de100) (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+    (if (i32.or (call $selectorWebkitName (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart)))
+          (call $selectorNameInTable (i32.const 0x036de100) (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))))
       (then (return (i32.eqz (local.get $functional)))))
     (if (i32.eqz (call $htmlEqualInsensitive (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))
           (i32.const 0x036eabe8) (i32.const 6)))
@@ -1132,6 +1138,7 @@
     (local $canonical i32)
     (local $length i32)
     (global.set $selectorRejectedLength (i32.const 0))
+    (global.set $selectorUnknownWebkit (i32.const 0))
     (local.set $canonical (call $selectorLegacyPseudoCanonical (i32.add (local.get $pointer) (local.get $start))
       (i32.sub (local.get $end) (local.get $start)) (i32.const 0)))
     (local.set $length (global.get $selectorCanonicalLength))
@@ -1470,9 +1477,6 @@
     (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360559e) (i32.const 10)) (then (return (i32.const 34))))
     (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036037aa) (i32.const 11)) (then (return (i32.const 35))))
     (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x0360552a) (i32.const 8)) (then (return (i32.const 36))))
-    ;; :-webkit-autofill, the legacy alias of :autofill (HTML §4.16.3; the
-    ;; name is in autofill.watpart).
-    (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x036bdc70) (i32.const 16)) (then (return (i32.const 36))))
     (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605652) (i32.const 6)) (then (return (i32.const 37))))
     (if (call $htmlEqualInsensitive (local.get $pointer) (local.get $length) (i32.const 0x03605659) (i32.const 13)) (then (return (i32.const 38))))
     ;; The validity pseudo-classes (constraint-validation.watpart; names
@@ -2735,7 +2739,44 @@
     (call $selectorNameInTable (i32.const 0x03605350)
       (i32.add (local.get $pointer) (local.get $nameStart)) (i32.sub (local.get $nameEnd) (local.get $nameStart))))
 
-  ;; CSSOM selector text: legacy pseudo-elements have two colons; selector
+  ;; Whether a compile since the last $selectorCompileValidate began read an
+  ;; unknown -webkit- pseudo-element.
+  (global $selectorUnknownWebkit (mut i32) (i32.const 0))
+  ;; Whether the name [$pointer, +$length) begins with -webkit-, in any case.
+  (func $selectorWebkitName (param $pointer i32) (param $length i32) (result i32)
+    (if (i32.le_u (local.get $length) (i32.const 8)) (then (return (i32.const 0))))
+    (i64.eq (i64.or (i64.load align=1 (local.get $pointer)) (i64.const 0x2020202020202020)) (i64.const 0x2d74696b6265772d)))
+  ;; The -webkit- name whose colon is byte $index of [$pointer, +$length):
+  ;; 1 ::-webkit-input-placeholder, the legacy selector alias of
+  ;; ::placeholder (Compatibility Standard §3.6.1), 2 :-webkit-autofill, the
+  ;; one of :autofill, 3 another pseudo-element, whose name serializes in
+  ;; lowercase (Selectors 4 §3.10 and Appendix B); else 0.
+  (func $selectorWebkitAliasAt (param $pointer i32) (param $index i32) (param $length i32) (result i32)
+    (local $start i32) (local $name i32) (local $nameLength i32)
+    (if (i32.gt_u (i32.add (local.get $index) (i32.const 10)) (local.get $length)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load8_u (i32.add (local.get $pointer) (local.get $index))) (i32.const 58)) (then (return (i32.const 0))))
+    (if (local.get $index)
+      (then (if (i32.eq (i32.load8_u (i32.add (local.get $pointer) (i32.sub (local.get $index) (i32.const 1)))) (i32.const 58))
+        (then (return (i32.const 0))))))
+    (local.set $start (i32.add (local.get $index) (i32.const 1)))
+    (local.set $start (i32.add (local.get $start) (i32.eq (i32.load8_u (i32.add (local.get $pointer) (local.get $start))) (i32.const 58))))
+    (local.set $name (i32.add (local.get $pointer) (local.get $start)))
+    (if (i32.ne (i32.load8_u (local.get $name)) (i32.const 45)) (then (return (i32.const 0))))
+    (local.set $nameLength (i32.sub (call $selectorIdentifierEnd (local.get $pointer) (local.get $start) (local.get $length)) (local.get $start)))
+    (if (i32.eqz (call $selectorWebkitName (local.get $name) (local.get $nameLength))) (then (return (i32.const 0))))
+    (if (i32.eq (i32.sub (local.get $start) (local.get $index)) (i32.const 1))
+      (then (return (i32.shl
+        (call $htmlEqualInsensitive (local.get $name) (local.get $nameLength) (i32.const 0x036db460) (i32.const 16)) (i32.const 1)))))
+    (select (i32.const 1) (i32.const 3)
+      (call $htmlEqualInsensitive (local.get $name) (local.get $nameLength) (i32.const 0x036db400) (i32.const 25))))
+  (data (i32.const 0x036db400) "-webkit-input-placeholder")
+  (data (i32.const 0x036db420) "::placeholder")
+  (data (i32.const 0x036db430) ":autofill")
+  (data (i32.const 0x036db440) "-webkit-keyframes")
+  (data (i32.const 0x036db460) "-webkit-autofill")
+
+  ;; CSSOM selector text: legacy pseudo-elements have two colons, and a
+  ;; legacy selector alias is its standard name; selector
   ;; list commas have one following space. Strings and attribute brackets
   ;; retain their tokens. With $owned the caller frees the result; otherwise
   ;; unchanged text is borrowed and changed text is transient.
@@ -2743,7 +2784,7 @@
   (global $selectorCanonicalLength (mut i32) (i32.const 0))
   (func $selectorLegacyPseudoCanonical (param $pointer i32) (param $length i32) (param $owned i32) (result i32)
     (local $index i32) (local $byte i32) (local $quote i32) (local $bracket i32) (local $count i32)
-    (local $copy i32) (local $cursor i32)
+    (local $copy i32) (local $cursor i32) (local $alias i32) (local $aliased i32) (local $nameEnd i32)
     (global.set $selectorCanonicalLength (local.get $length))
     (block $counted (loop $scan
       (br_if $counted (i32.ge_u (local.get $index) (local.get $length)))
@@ -2759,12 +2800,15 @@
           (if (i32.eq (local.get $byte) (i32.const 93)) (then (local.set $bracket (i32.const 0))))
           (if (i32.and (i32.eqz (local.get $bracket)) (i32.eq (local.get $byte) (i32.const 44)))
             (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))
-          (if (i32.and (i32.eqz (local.get $bracket))
-                (call $selectorLegacyPseudoAt (local.get $pointer) (local.get $index) (local.get $length)))
-            (then (local.set $count (i32.add (local.get $count) (i32.const 1)))))))
+          (if (i32.and (i32.eqz (local.get $bracket)) (i32.eq (local.get $byte) (i32.const 58)))
+            (then
+              (local.set $aliased (i32.or (local.get $aliased)
+                (call $selectorWebkitAliasAt (local.get $pointer) (local.get $index) (local.get $length))))
+              (local.set $count (i32.add (local.get $count)
+                (call $selectorLegacyPseudoAt (local.get $pointer) (local.get $index) (local.get $length))))))))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $scan)))
-    (if (i32.eqz (local.get $count))
+    (if (i32.eqz (i32.or (local.get $count) (local.get $aliased)))
       (then (return (if (result i32) (local.get $owned)
         (then (call $copyString (local.get $pointer) (local.get $length) (i32.const 0)))
         (else (local.get $pointer))))))
@@ -2792,6 +2836,28 @@
             (then (local.set $quote (local.get $byte))))
           (if (i32.eq (local.get $byte) (i32.const 91)) (then (local.set $bracket (i32.const 1))))
           (if (i32.eq (local.get $byte) (i32.const 93)) (then (local.set $bracket (i32.const 0))))
+          (if (i32.and (i32.ne (local.get $aliased) (i32.const 0)) (i32.eqz (local.get $bracket)))
+            (then
+              (local.set $alias (call $selectorWebkitAliasAt (local.get $pointer) (local.get $index) (local.get $length)))
+              (if (local.get $alias)
+                (then
+                  (local.set $nameEnd (call $selectorIdentifierEnd (local.get $pointer)
+                    (i32.add (local.get $index) (select (i32.const 1) (i32.const 2) (i32.eq (local.get $alias) (i32.const 2)))) (local.get $length)))
+                  (if (i32.eq (local.get $alias) (i32.const 3))
+                    (then
+                      (loop $lower
+                        (i32.store8 (i32.add (local.get $copy) (local.get $cursor))
+                          (call $htmlLowerByte (i32.load8_u (i32.add (local.get $pointer) (local.get $index)))))
+                        (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))
+                        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                        (br_if $lower (i32.lt_u (local.get $index) (local.get $nameEnd)))))
+                    (else
+                      (local.set $count (select (i32.const 13) (i32.const 9) (i32.eq (local.get $alias) (i32.const 1))))
+                      (memory.copy (i32.add (local.get $copy) (local.get $cursor))
+                        (select (i32.const 0x036db420) (i32.const 0x036db430) (i32.eq (local.get $alias) (i32.const 1))) (local.get $count))
+                      (local.set $cursor (i32.add (local.get $cursor) (local.get $count)))
+                      (local.set $index (local.get $nameEnd))))
+                  (br $write)))))
           (if (i32.and (i32.eqz (local.get $bracket))
                 (call $selectorLegacyPseudoAt (local.get $pointer) (local.get $index) (local.get $length)))
             (then

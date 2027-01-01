@@ -773,16 +773,20 @@
   ;; each consumer sizes it by the default sizing algorithm of CSS Images 3
   ;; §5.2 ($imageConcreteSize), with the natural ratio (width / height, 0
   ;; for none).
-  ;; 16 B/entry × 256 entries = 4096 B.
-  (global $IMAGE_TABLE_BASE i32 (i32.const 0x0042B140)) (; host ;)
-  (global $IMAGE_TABLE_SIZE i32 (i32.const 0x00001000)) (; host ;)
+  ;; 16 B/entry. The table starts in the fixed map with 256 entries
+  ;; (4096 B); a scene with more images moves it to an allocated block of
+  ;; twice the entries ($imageTableEnsure). Its indices end where those of
+  ;; the color glyph bitmaps start (COLOR_GLYPH_IMAGE_INDEX_BASE).
+  (global $IMAGE_TABLE_BASE (mut i32) (i32.const 0x0042B140))
+  (global $IMAGE_TABLE_CAPACITY (mut i32) (i32.const 256))
   (global $IMAGE_TABLE_ENTRY_SIZE i32 (i32.const 16)) (; host ;)
-  (global $IMAGE_TABLE_MAX_ENTRIES i32 (i32.const 256)) (; host ;)
+  (global $IMAGE_TABLE_MAX_ENTRIES i32 (i32.const 0x8000)) (; host ;)
   (global $IMAGE_TABLE_OFFSET_WIDTH  i32 (i32.const 0x00)) (; host ;)   ;; u32
   (global $IMAGE_TABLE_OFFSET_HEIGHT i32 (i32.const 0x04)) (; host ;)   ;; u32
   (global $IMAGE_TABLE_OFFSET_RATIO  i32 (i32.const 0x08)) (; host ;)   ;; f32
   (global $IMAGE_TABLE_OFFSET_FLAGS  i32 (i32.const 0x0C)) (; host ;)   ;; u32
   (global $IMAGE_FLAG_DEFAULT_SIZED  i32 (i32.const 1)) (; host ;)
+  (global $IMAGE_FLAG_REGISTERED     i32 (i32.const 2))  ;; the entry holds an image, or held one
 
   ;; Background-layer pool (Slice P5c): one fixed-size entry per
   ;; background-image LAYER, bump-allocated fresh every emit_commands
@@ -1080,7 +1084,9 @@
   ;; 0 while the stack still lives in the fixed map (nothing to free).
   (global $exclusionScratchBlock    (mut i32) (i32.const 0))
   (global $EXCLUSION_ENTRIES_PER_LEVEL (mut i32) (i32.const 64)) (; host ;)
-  (global $EXCLUSION_HEADER_SIZE    i32 (i32.const 16)) (; host ;)   ;; count u32 + 12 reserved
+  (global $EXCLUSION_HEADER_SIZE    i32 (i32.const 16)) (; host ;)   ;; count u32, query top f32, enclosing generation u32, 4 reserved
+  (global $EXCLUSION_QUERY_TOP      i32 (i32.const 4))   ;; f32: see $exclusionQueriedAt
+  (global $EXCLUSION_ENCLOSING_GEN  i32 (i32.const 8))   ;; u32: see $exclusionPopLevel
   (global $EXCLUSION_ENTRY_SIZE     i32 (i32.const 24)) (; host ;)
   (global $EXCL_BLOCK_START  i32 (i32.const 0x00)) (; host ;)  ;; f32: margin-box top
   (global $EXCL_BLOCK_END    i32 (i32.const 0x04)) (; host ;)  ;; f32: margin-box bottom
@@ -1190,12 +1196,19 @@
   (global $ANIMATION_PROPERTY_LAYOUT_TAG i32 (i32.const 4)) (; host ;)
   (global $ANIMATION_PROPERTY_LAYOUT_PERCENTAGE i32 (i32.const 8)) (; host ;)
   (global $ANIMATION_PROPERTY_LAYOUT_KIND i32 (i32.const 12)) (; host ;)
-  (global $ANIMATION_BASE_SIZE i32 (i32.const 28)) (; host ;)
+  ;; A base: its tag, six values, then for a transform the percentages
+  ;; its form ($animationFormFromRow, ANIMATION_FORM_SIZE bytes): the
+  ;; percentages (NODE_TRANSFORM_PERCENT, 16 bytes), u32 NODE_TRANSFORM_KIND,
+  ;; NODE_DEPTH (36 bytes) and u32 1 while SCENE_FLAG_DEPTH is set.
+  (global $ANIMATION_FORM_SIZE i32 (i32.const 60))
+  (global $ANIMATION_BASE_SIZE i32 (i32.const 88)) (; host ;)
   (global $ANIMATION_BASE_TAG i32 (i32.const 0)) (; host ;)
   (global $ANIMATION_BASE_VALUES i32 (i32.const 4)) (; host ;)
   (global $ANIMATION_START_SIZE i32 (i32.const 36)) (; host ;)
   (global $ANIMATION_START_TAG i32 (i32.const 0)) (; host ;)
   (global $ANIMATION_START_VALUES i32 (i32.const 4)) (; host ;)
+  ;; The shadow entries, or for a transform its three components of 28 bytes
+  ;; when it is a 3D matrix (else 0).
   (global $ANIMATION_START_SHADOW_SPAN i32 (i32.const 28)) (; host ;)
   (global $ANIMATION_START_SHADOW_COUNT i32 (i32.const 32)) (; host ;)
   (global $ANIMATION_EASING_SIZE i32 (i32.const 32)) (; host ;)
@@ -1239,9 +1252,19 @@
   (global $ANIMATION_FRAME_VALUES i32 (i32.const 40)) (; host ;)
   (global $ANIMATION_FRAME_COMPONENT_COUNT i32 (i32.const 88)) (; host ;)
   (global $ANIMATION_FRAME_COMPONENTS i32 (i32.const 92)) (; host ;)
-  ;; Frame composition: 0 inherits the effect, 1 replace, 2 add, 3 accumulate.
+  ;; Frame composition: 0 inherits the effect, 1 replace, 2 add, 3
+  ;; accumulate, 4 neutral: an implicit keyframe, whose value is that of
+  ;; the effects beneath the track ($animationNeutralFrame), and the
+  ;; frame's own value where there are none.
   (global $ANIMATION_FRAME_COMPOSITE i32 (i32.const 96)) (; host ;)
+  (global $ANIMATION_COMPOSITE_NEUTRAL i32 (i32.const 4)) (; host ;)
   (global $KEYFRAME_COMPOSITE i32 (i32.const 5))
+  ;; The track holds its timing and sends its events, and writes no sample:
+  ;; an important declaration of the property wins over the animation.
+  (global $ANIMATION_DECLARATION_WITHHELD i32 (i32.const 2)) (; host ;)
+  ;; ANIMATION_RECORD_FLAGS: bits 0-1 the fill, 2-3 the direction, 4 a
+  ;; transition, 5 withheld.
+  (global $ANIMATION_RECORD_WITHHELD i32 (i32.const 32)) (; host ;)
   (global $ANIMATION_BEGIN_SIZE i32 (i32.const 128)) (; host ;)
   (global $ANIMATION_BEGIN_STACK i32 (i32.const 0)) (; host ;)
   (global $ANIMATION_BEGIN_NODE i32 (i32.const 4)) (; host ;)
@@ -1598,8 +1621,10 @@
   ;; records, its capacity and length in records. A record holds the
   ;; context's node index, the content-box origin (LayoutUnits) its inline
   ;; boxes and line fragments are placed from, the inline fragment store
-  ;; entries its boxes' lines appended ([first, end) indices), and the
-  ;; inline box store records of its OPEN items ([first, end)). The walk
+  ;; entries appended while its lines were placed ([first, end) indices,
+  ;; which hold the ranges of the contexts inside those lines; their
+  ;; records follow this one), and the inline box store records of its
+  ;; OPEN items ([first, end)). The walk
   ;; places every inline box at the origin plus an offset that does not
   ;; depend on the origin ($emitInlineLineDecorations), so a frame that
   ;; replays the retained commands moves them with their context's content
@@ -1636,12 +1661,16 @@
   (global $inlineCaptureBase (mut i32) (i32.const -1))
   ;; Inline item scratch: one shared-allocator block of i32 entries for
   ;; the context whose lines $emitInlineLineDecorations paints. While the
-  ;; retained walk captures a context, entry k (k below the context's item
-  ;; count) is the inline box store index of its item k when that item is
-  ;; OPEN. The entries after the item count hold the item chains of one
-  ;; line ($inlineChainPush).
+  ;; retained walk captures a context, entry $inlineItemScratchBase + k (k
+  ;; below the context's item count) is the inline box store index of its
+  ;; item k when that item is OPEN. The entries from $inlineItemScratchTop
+  ;; hold the item chains of one line ($inlineChainPush). A context placed
+  ;; inside a line of another one (a float in an inline-block, or in a
+  ;; block in inline content) takes the entries from that top.
   (global $inlineItemScratch (mut i32) (i32.const 0))
   (global $inlineItemScratchCapacity (mut i32) (i32.const 0))
+  (global $inlineItemScratchBase (mut i32) (i32.const 0))
+  (global $inlineItemScratchTop (mut i32) (i32.const 0))
   ;; Inline formatting contexts whose inline boxes were computed from
   ;; their lines (engine counter, observability only).
   (global $inlineContextGeometryCount (mut i32) (i32.const 0))
@@ -1691,6 +1720,10 @@
   (global $animationD (mut f32) (f32.const 1))
   (global $animationE (mut f32) (f32.const 0))
   (global $animationF (mut f32) (f32.const 0))
+  ;; The third row of the matrix in $animationA..F: 0, 0, 1 for an affine.
+  (global $animationG (mut f32) (f32.const 0))
+  (global $animationH (mut f32) (f32.const 0))
+  (global $animationI (mut f32) (f32.const 1))
   ;; $findLayoutOpportunity results (scratch-global returns, same shape as
   ;; $retTopPos/$textContentHeight): the winning block offset and the
   ;; available inline band at it.
@@ -1810,7 +1843,12 @@
   ;; (0,0)-based sub-layouts must never leak decisions), and before a
   ;; PINNED child's relayout (the pin ate the margins — internal
   ;; decisions must go fresh against the now-solid base).
+  ;; A level that ends restores its encloser's generation
+  ;; ($exclusionPopLevel), so an item inside a block does not end the
+  ;; block's decisions; $layoutPassGenNewest is the last one given out,
+  ;; and no generation is given out twice.
   (global $layoutPassGen (mut i32) (i32.const 0))
+  (global $layoutPassGenNewest (mut i32) (i32.const 0))
   ;; A grid/flex item relayout temporarily rewrites its style size to an exact
   ;; length. Preserve the authored height tag for table-caption height semantics.
   ;; css-flexbox §4 / css-grid §5.1: a flex or grid ITEM establishes an
@@ -1830,7 +1868,9 @@
   ;; The forced block size is only the item's own measured content height
   ;; (a non-stretched flex-row/grid item), not an imposed size. Blink's
   ;; ComputeRows resolves such a table's CSS block size to kIndefiniteSize,
-  ;; so table block-size distribution must not run against it.
+  ;; so table block-size distribution must not run against it. 1 for such
+  ;; an item, plus 2 when the height is no basis for its children's
+  ;; percentages either ($itemHeightIsContent).
   (global $forcedItemContentSizedBlock (mut i32) (i32.const 0))
   ;; F4 finding (#4103-third): the whole-tree layout() invocation gen.
   ;; Bumped ONCE per layout() entry, and NEVER by the internal pin
@@ -1846,6 +1886,11 @@
   ;; sticky for the parent's whole processing of the child, not
   ;; gen-invalidated.
   (global $layoutInvocationGen (mut i32) (i32.const 0))
+  ;; The last layout() call before the natural size of a registered image
+  ;; changed ($registerImage). The layout and measure records of that call
+  ;; and of earlier ones do not answer later calls: no node generation tells
+  ;; of the new size.
+  (global $imageSizesInvocationGen (mut i32) (i32.const 0))
 
   ;; --- Computed-box field offsets (i32, 1/64-px units) ---
   ;; Border-box (the element's outer box) + content-box (inside padding+border),
@@ -1917,7 +1962,7 @@
   ;; layout-cache hit restores them with its subtree. Two shared-allocator
   ;; blocks (the working records and the pristine copy) and their capacity
   ;; in nodes ($flowRecordsEnsure).
-  (global $FLOW_RECORD_SIZE i32 (i32.const 48))
+  (global $FLOW_RECORD_SIZE i32 (i32.const 68))
   (global $FLOW_RELATIVE_LEFT i32 (i32.const 0x00))
   (global $FLOW_RELATIVE_TOP i32 (i32.const 0x04))
   (global $FLOW_END_MARGIN i32 (i32.const 0x08))
@@ -1932,6 +1977,27 @@
   (global $FLOW_PADDING_BASIS i32 (i32.const 0x24))
   (global $FLOW_FIRST_BASELINE_SOURCE i32 (i32.const 0x28))
   (global $FLOW_LAST_BASELINE_SOURCE i32 (i32.const 0x2C))
+  ;; The one-based index of the line of an inline formatting context that
+  ;; has the line clamp marker, 0 for none (engine-line-clamp.watpart).
+  (global $FLOW_CLAMPED_LINE i32 (i32.const 0x30))
+  ;; Whether an atomic inline box is past the end of a truncated line and
+  ;; paints nothing ($lineTruncationHide).
+  (global $FLOW_TRUNCATED i32 (i32.const 0x34))
+  ;; A flex or grid item's $forcedItemContentSizedBlock flags, with which a
+  ;; page end inside the item lays it out again ($pageBreakInsideBand).
+  (global $FLOW_ITEM_SIZED i32 (i32.const 0x38))
+  ;; The size (f32) of the containing block that an absolutely positioned
+  ;; box laid out in ($pageSettleContained), in the fields of an atomic
+  ;; inline and of a flex or grid item, which it is not. The width is -1 for
+  ;; a box that anchor positioning placed.
+  (global $FLOW_CONTAINING_WIDTH i32 (i32.const 0x34))
+  (global $FLOW_CONTAINING_HEIGHT i32 (i32.const 0x38))
+  ;; The break masks before the first band (u8) and after the last band (u8)
+  ;; of a flex or grid container in fragmentation ($breakEdgeMask).
+  (global $FLOW_ITEM_BREAKS i32 (i32.const 0x3C))
+  ;; How far (LayoutUnits) the content of a flex or grid item reaches below
+  ;; its box in the container's whole layout ($pageItemsOverflow).
+  (global $FLOW_ITEM_OVERFLOW i32 (i32.const 0x40))
   (global $flowRecords (mut i32) (i32.const 0))
   (global $pristineFlowRecords (mut i32) (i32.const 0))
   (global $flowRecordCapacity (mut i32) (i32.const 0))
@@ -2206,9 +2272,15 @@
   ;; units, whole tiles from the tile at the origin) through the affine
   ;; map of tile units to CSS px of the frame (f32 a, b, c, d, e, f, as
   ;; CMD transforms), under the clip in effect at the push.
+  ;;
+  ;; With a nonzero PROJECTION (f32 g, h, i) the pair paints an element
+  ;; whose transform is projective (engine-projection.watpart): its paint,
+  ;; in the element's own CSS px, once through the map
+  ;; ((a x + c y + e) / w, (b x + d y + f) / w), w = g x + h y + i. DEST is
+  ;; then the box of that paint, and the tile's size is DEST's.
   (global $CMD_PUSH_PATTERN i32 (i32.const 0x18)) (; host ;)
   (global $CMD_POP_PATTERN i32 (i32.const 0x19)) (; host ;)
-  (global $CMD_PUSH_PATTERN_SIZE i32 (i32.const 56)) (; host ;)
+  (global $CMD_PUSH_PATTERN_SIZE i32 (i32.const 64)) (; host ;)
   (global $CMD_POP_PATTERN_SIZE i32 (i32.const 4)) (; host ;)
   (global $CMD_PUSH_PATTERN_OFFSET_TILE_WIDTH i32 (i32.const 4))
   (global $CMD_PUSH_PATTERN_OFFSET_TILE_HEIGHT i32 (i32.const 8))
@@ -2217,6 +2289,7 @@
   (global $CMD_PUSH_PATTERN_OFFSET_DEST_Y i32 (i32.const 40))
   (global $CMD_PUSH_PATTERN_OFFSET_DEST_WIDTH i32 (i32.const 44))
   (global $CMD_PUSH_PATTERN_OFFSET_DEST_HEIGHT i32 (i32.const 48))
+  (global $CMD_PUSH_PATTERN_OFFSET_PROJECTION i32 (i32.const 52))
   (global $CMD_PUSH_BACKGROUND_SIZE  i32 (i32.const 4)) (; host ;)
   (global $CMD_POP_BACKGROUND_SIZE   i32 (i32.const 4)) (; host ;)
   (global $CMD_PUSH_BLEND_LAYER_SIZE i32 (i32.const 4)) (; host ;)
@@ -2306,6 +2379,9 @@
   ;; The entry's affine translation is a color glyph's origin, snapped as
   ;; CMD_SVG_PATH_FLAG_GLYPH_ORIGIN snaps it. Mirrors layout.js.
   (global $CLIP_ENTRY_FLAG_GLYPH_ORIGIN i32 (i32.const 0x20)) (; host ;)
+  ;; An edge of an oriented entry gives each pixel whole to the side that
+  ;; has its centre, as an axis-aligned one does.
+  (global $CLIP_ENTRY_FLAG_CENTRE      i32 (i32.const 0x40)) (; host ;)
   (global $CMD_POP_CLIP_SIZE           i32 (i32.const 4)) (; host ;)
 
   ;; --- CMD_PUSH_OPACITY / CMD_POP_OPACITY field offsets (Slice 8A) ---
@@ -2708,6 +2784,27 @@
   (global $TEXT_BEHAVIOR_LINE_HEIGHT_FLOOR i32 (i32.const 0x80))
   (global $NODE_VERTICAL_ALIGN_TAG   i32 (i32.const 0x149)) (; host ;)  ;; u8
   (global $NODE_VERTICAL_ALIGN_VALUE i32 (i32.const 0x1B8)) (; host ;)  ;; f32
+  ;; The overflow alignment of the alignment properties (CSS Box Alignment
+  ;; 3 §4.4), as ALIGN_OVERFLOW_* bits. Without a bit a box that overflows
+  ;; keeps its alignment, as unsafe does; an absolutely positioned box is
+  ;; safe ($absAlignShare), and so it tells unsafe apart.
+  (global $NODE_ALIGN_OVERFLOW i32 (i32.const 0x14A))  ;; u8
+  (global $ALIGN_OVERFLOW_JUSTIFY_CONTENT_SAFE i32 (i32.const 0x01))
+  (global $ALIGN_OVERFLOW_ALIGN_CONTENT_SAFE i32 (i32.const 0x02))
+  (global $ALIGN_OVERFLOW_JUSTIFY_ITEMS_SAFE i32 (i32.const 0x04))
+  (global $ALIGN_OVERFLOW_ALIGN_ITEMS_SAFE i32 (i32.const 0x08))
+  (global $ALIGN_OVERFLOW_JUSTIFY_SELF_SAFE i32 (i32.const 0x10))
+  (global $ALIGN_OVERFLOW_ALIGN_SELF_SAFE i32 (i32.const 0x20))
+  (global $ALIGN_OVERFLOW_JUSTIFY_SELF_UNSAFE i32 (i32.const 0x40))
+  (global $ALIGN_OVERFLOW_ALIGN_SELF_UNSAFE i32 (i32.const 0x80))
+  ;; hyphens and hyphenate-character of a text node, 24 bits
+  ;; (engine-soft-hyphen.watpart): the code point of the hyphen, 0 for
+  ;; auto, with HYPHENATION_NONE for hyphens: none and HYPHENATION_EMPTY
+  ;; for an empty string.
+  (global $NODE_HYPHENATION i32 (i32.const 0x14B))  ;; u24
+  (global $HYPHENATION_CODE_POINT i32 (i32.const 0x1FFFFF))
+  (global $HYPHENATION_NONE i32 (i32.const 0x200000))
+  (global $HYPHENATION_EMPTY i32 (i32.const 0x400000))
   ;; float / clear (design/floats.md). P0-reserved offsets; enums
   ;; mirror layout.js's FLOAT_* / CLEAR_* — keep in lockstep.
   (global $NODE_FLOAT           i32 (i32.const 0x136)) (; host ;)  ;; u8: 0=none,1=left,2=right
@@ -2756,11 +2853,13 @@
   ;; blend normal), bounding descendants' mix-blend-mode to this subtree.
   (global $NODE_ISOLATION     i32 (i32.const 0x135)) (; host ;)  ;; u8: 0=auto, 1=isolate
   ;; background-clip (P10, P0-reserved). 0 = border-box (the shipped P2
-  ;; default), 1 = padding-box, 2 = content-box. The value doubles as the
+  ;; default), 1 = padding-box, 2 = content-box, 3 = text
+  ;; (engine-text-clip.watpart). A box value doubles as the
   ;; $computeInsetBoxRadii nesting level: the background's paint box is
   ;; the border box contracted 0, 1, or 2 inset tiers. Governs the CLIP
   ;; only — the POSITIONING area is $NODE_BACKGROUND_ORIGIN's box below.
-  (global $NODE_BACKGROUND_CLIP i32 (i32.const 0x134)) (; host ;)  ;; u8: 0=border,1=padding,2=content
+  (global $NODE_BACKGROUND_CLIP i32 (i32.const 0x134)) (; host ;)  ;; u8: 0=border,1=padding,2=content,3=text
+  (global $BACKGROUND_CLIP_TEXT i32 (i32.const 3)) (; host ;)
   ;; background-origin (BUG-background-origin-not-modeled, resolved; see
   ;; activity/reports/REPORT-2026-10-09-resolved-bug-records.md): the box
   ;; the background POSITIONING area is — gradient geometry (line
@@ -2785,6 +2884,9 @@
   (global $NODE_TEXT_UNDERLINE_OFFSET i32 (i32.const 0x36C)) (; host ;)
   (global $NODE_TEXT_DECORATION_STYLES i32 (i32.const 0x370)) (; host ;)
   (global $NODE_TEXT_UNDERLINE_POSITION i32 (i32.const 0x373)) (; host ;)
+  ;; paint-order: of SVG text, 0 or SVG_PAINT_ORDER_STROKE_FIRST; of a
+  ;; shape, 0 for the normal order, or three steps of two bits, the first
+  ;; lowest: 1 the fill, 2 the stroke, 3 the markers.
   (global $NODE_SVG_PAINT_ORDER i32 (i32.const 0x374)) (; host ;)
   (global $NODE_TEXT_DECORATION_SKIP_INK i32 (i32.const 0x375)) (; host ;)
   (global $NODE_TEXT_EMPHASIS_FLAGS i32 (i32.const 0x376)) (; host ;)
@@ -2859,6 +2961,9 @@
   (global $NODE_OBJECT_POSITION_Y_TAG  i32 (i32.const 0x246)) (; host ;)  ;; u8
   (global $NODE_OBJECT_POSITION_X      i32 (i32.const 0x248)) (; host ;)  ;; f32
   (global $NODE_OBJECT_POSITION_Y      i32 (i32.const 0x24C)) (; host ;)  ;; f32
+  ;; The fractions of the free space that add to the lengths of a
+  ;; TAG_CALC_PAIR position.
+  (global $NODE_OBJECT_POSITION_FRACTION i32 (i32.const 0x324))  ;; f32[2]
   ;; Stroke-outline atlas index (design/svg-rendering.md): the SECOND CMD_SVG_PATH
   ;; draw a stroked svg-path/svg-polygon/svg-polyline node needs, alongside
   ;; NODE_SVG_PATH_INDEX (the fill shape's own atlas entry) — see
@@ -3038,7 +3143,8 @@
   ;; CSS transform form (layout.js TRANSFORM_KIND_*): 1 keeps the affine's
   ;; translation linear in the border box (NODE_TRANSFORM_PERCENT: ew, eh,
   ;; fw, fh) and unfolded around transform-origin; $resolveNodeTransform
-  ;; produces the form-0 affine from the laid-out box.
+  ;; produces the form-0 affine from the laid-out box. 2 and above are the
+  ;; projective forms (engine-record-layout.watpart).
   (global $NODE_TRANSFORM_KIND i32 (i32.const 0x2D5)) (; host ;)
   ;; Multi-column containers; see LAYOUT_NODE_OFFSET_COLUMN_COUNT.
   (global $NODE_COLUMN_COUNT i32 (i32.const 0x2D6)) (; host ;)  ;; u8: 0=auto
@@ -3056,7 +3162,11 @@
   (global $NODE_COLUMN_FILL i32 (i32.const 0x271)) (; host ;)  ;; u8: 0=balance, 1=auto; aliases GRID_AUTO_ROWS_MAX_TYPE
   (global $NODE_COLUMN_HEIGHT i32 (i32.const 0x194)) (; host ;)  ;; f32 px, -1=auto; aliases GRID_AUTO_ROWS_MIN_PERCENTAGE
   (global $NODE_COLUMN_WRAP i32 (i32.const 0x272)) (; host ;)  ;; u8 COLUMN_WRAP_*; aliases GRID_AUTO_COLS_MIN_TYPE
-  (global $NODE_COLUMN_SPAN i32 (i32.const 0xD9)) (; host ;)  ;; u8: 0=none, 1=all
+  (global $NODE_COLUMN_SPAN i32 (i32.const 0xD9)) (; host ;)  ;; u8: bit 0 all; BREAK_INSIDE_AVOID_*
+  ;; Which breaks break-inside avoids, in NODE_COLUMN_SPAN beside bit 0 of
+  ;; NODE_BREAK_INSIDE; neither for avoid, which avoids every break.
+  (global $BREAK_INSIDE_AVOID_COLUMN i32 (i32.const 2))
+  (global $BREAK_INSIDE_AVOID_PAGE i32 (i32.const 4))
   ;; The native-appearance control, its checked bit and its indeterminate
   ;; bit; see LAYOUT_NODE_OFFSET_NATIVE_APPEARANCE.
   (global $NODE_NATIVE_APPEARANCE i32 (i32.const 0xDA)) (; host ;)  ;; u8
@@ -3080,6 +3190,15 @@
   (global $SVG_PAINT_CURRENT_COLOR_FILL i32 (i32.const 0x01)) (; host ;)
   (global $SVG_PAINT_CURRENT_COLOR_STROKE i32 (i32.const 0x02)) (; host ;)
   (global $SVG_PAINT_NON_SCALING_STROKE i32 (i32.const 0x04)) (; host ;)
+  ;; The fill is context-fill (bit 3) or context-stroke (bit 4), and the
+  ;; stroke context-fill (bit 5) or context-stroke (bit 6): the paint of
+  ;; the shape whose marker holds the element (SVG 2 §13.2,
+  ;; $svgContextPaint). The record's own color of such a paint is not
+  ;; painted.
+  (global $SVG_PAINT_FILL_CONTEXT_FILL i32 (i32.const 0x08))
+  (global $SVG_PAINT_FILL_CONTEXT_STROKE i32 (i32.const 0x10))
+  (global $SVG_PAINT_FILL_CONTEXT_BITS i32 (i32.const 0x18))
+  (global $SVG_PAINT_CONTEXT_BITS i32 (i32.const 0x78))
   ;; Where a box came from in the flow, for an out-of-flow box's static
   ;; position: an anonymous block run, or an out-of-flow box whose display
   ;; was inline-level before blockification; see
@@ -3166,9 +3285,7 @@
   (global $TEXT_JUSTIFY_INTER_CHARACTER i32 (i32.const 0xC0)) (; host ;)
   ;; The individual transform properties; see
   ;; LAYOUT_NODE_OFFSET_INDIVIDUAL_TRANSLATE.
-  (global $NODE_INDIVIDUAL_TRANSLATE i32 (i32.const 0x310)) (; host ;)  ;; f32[4]
-  (global $NODE_INDIVIDUAL_ROTATE i32 (i32.const 0x320)) (; host ;)  ;; f32 radians
-  (global $NODE_INDIVIDUAL_SCALE i32 (i32.const 0x324)) (; host ;)  ;; f32[2]
+  (global $NODE_INDIVIDUAL_TRANSLATE i32 (i32.const 0x310)) (; host ;)  ;; f32[5]: pixels and fraction of x and of y, pixels of z
   (global $NODE_INDIVIDUAL_TRANSFORM i32 (i32.const 0x32C)) (; host ;)  ;; u8
   ;; 1 for a box of the top layer; see LAYOUT_NODE_OFFSET_TOP_LAYER.
   (global $NODE_TOP_LAYER i32 (i32.const 0x32D)) (; host ;)  ;; u8
@@ -3243,7 +3360,48 @@
   (global $NODE_TEXT_STROKE_WIDTH i32 (i32.const 0x3F0)) (; host ;)  ;; f32
   (global $NODE_TEXT_STROKE_COLOR i32 (i32.const 0x3F4)) (; host ;)  ;; u32
   (global $NODE_TEXT_STROKE_SET   i32 (i32.const 0x3F8)) (; host ;)  ;; u8
-  (global $NODE_SIZE          i32 (i32.const 1024)) (; host ;)
+  ;; The <string> of text-overflow (CSS Overflow 4 §3.2), or 0 for the
+  ;; ellipsis: the address of an interned definition, its size at 4 and the
+  ;; text from 8. The bit TEXT_OVERFLOW_OF_CONTAINER marks an anonymous run
+  ;; whose container clips its overflow and truncates its lines: the
+  ;; container's value applies to the run's lines.
+  (global $NODE_TEXT_OVERFLOW_STRING i32 (i32.const 0x3FC))  ;; u32
+  (global $TEXT_OVERFLOW_OF_CONTAINER i32 (i32.const 1))
+  ;; What a box keeps of its transform beyond the map of its plane, and of
+  ;; the properties of 3D rendering contexts (engine-scene.watpart).
+  ;; NODE_DEPTH: the entries m13, m23, m31, m32, m33, the depth z0 + zw *
+  ;; width + zh * height of the translation, and m34 of the 4 x 4 matrix, as
+  ;; NODE_TRANSFORM keeps the rest: over w0, and in the forms 0 and 5 about
+  ;; the centre of the box. It holds while SCENE_FLAG_DEPTH is set; the
+  ;; factors of form 4 have all of the matrix.
+  (global $NODE_DEPTH i32 (i32.const 0x400))  ;; f32[9]
+  ;; The depth of transform-origin.
+  (global $NODE_TRANSFORM_ORIGIN_Z i32 (i32.const 0x424))  ;; f32
+  ;; The perspective property in pixels, -1 for none, and its origin: pixels
+  ;; x and y, then fractions of the border box.
+  (global $NODE_PERSPECTIVE i32 (i32.const 0x428))  ;; f32
+  (global $NODE_PERSPECTIVE_ORIGIN i32 (i32.const 0x42C))  ;; f32[4]
+  (global $NODE_SCENE_FLAGS i32 (i32.const 0x43C))  ;; u8 SCENE_FLAG_*
+  ;; The DOM parent has transform-style: preserve-3d, or a perspective.
+  (global $SCENE_FLAG_PARENT_PRESERVES i32 (i32.const 1))
+  (global $SCENE_FLAG_PARENT_PERSPECTIVE i32 (i32.const 2))
+  (global $SCENE_FLAGS_PARENT i32 (i32.const 3))
+  ;; transform-style: preserve-3d that no overflow, clip or paint
+  ;; containment flattens ($scenePreserves tests the other properties).
+  (global $SCENE_FLAG_PRESERVES i32 (i32.const 4))
+  (global $SCENE_FLAG_BACKFACE_HIDDEN i32 (i32.const 8))
+  ;; The transform is no 2D matrix.
+  (global $SCENE_FLAG_DEPTH i32 (i32.const 16))
+  ;; transform-style: preserve-3d or a perspective, which make a stacking
+  ;; context.
+  (global $SCENE_FLAG_CONTEXT i32 (i32.const 32))
+  ;; rotate: radians, then the axis; an axis of three zeros is that of z.
+  (global $NODE_INDIVIDUAL_ROTATE i32 (i32.const 0x440)) (; host ;)  ;; f32[4]
+  (global $NODE_INDIVIDUAL_SCALE i32 (i32.const 0x450)) (; host ;)  ;; f32[3]
+  ;; letter-spacing of the element's style in px, for its transitions; a
+  ;; text run has its own (TEXT_RUN_OFFSET_LETTER_SPACING).
+  (global $NODE_LETTER_SPACING i32 (i32.const 0x45C)) (; host ;)  ;; f32
+  (global $NODE_SIZE          i32 (i32.const 1120)) (; host ;)
 
   ;; SVG (design/svg-rendering.md). Mirrors layout.js's P0-reserved offsets, plus
   ;; DISPLAY_SVG_ROOT's viewBox fields, which ALIAS the shape-only fill/
@@ -3339,6 +3497,28 @@
   (global $SVG_PATTERN_UNITS_BOX         i32 (i32.const 4)) (; host ;)
   (global $SVG_PATTERN_CONTENT_UNITS_BOX i32 (i32.const 8)) (; host ;)
   (global $SVG_PATTERN_MASK_TYPE_ALPHA   i32 (i32.const 16)) (; host ;)
+  ;; A marker template (SVG_KIND_MARKER, SVG 2 §13.7.1): the display-none
+  ;; child of a shape whose marker-start, marker-mid or marker-end names a
+  ;; <marker>, with the marker's content as its children. Its attributes
+  ;; take the fields of a pattern template: the flags byte below at
+  ;; NODE_SVG_PATTERN_FLAGS, refX and refY at NODE_SVG_X and NODE_SVG_Y,
+  ;; markerWidth and markerHeight at NODE_SVG_PATTERN_WIDTH and
+  ;; NODE_SVG_PATTERN_HEIGHT, the viewBox fields, and in place of the
+  ;; patternTransform the cosine and sine of an angle orient and the
+  ;; fractions that the four lengths add: of the nearest viewport of the
+  ;; shape for markerWidth and markerHeight, of the marker's own user size
+  ;; for refX and refY, in that order.
+  (global $NODE_SVG_MARKER_ROTATION  i32 (i32.const 0x1FC))  ;; f32[2]
+  (global $NODE_SVG_MARKER_FRACTIONS i32 (i32.const 0x204))  ;; f32[4]
+  (global $SVG_MARKER_ROLE_BITS i32 (i32.const 0x03))
+  (global $SVG_MARKER_ROLE_START i32 (i32.const 1))
+  (global $SVG_MARKER_ROLE_MID i32 (i32.const 2))
+  (global $SVG_MARKER_ROLE_END i32 (i32.const 3))
+  (global $SVG_MARKER_UNITS_USER_SPACE i32 (i32.const 0x04))
+  (global $SVG_MARKER_ORIENT_AUTO i32 (i32.const 0x08))
+  (global $SVG_MARKER_ORIENT_AUTO_START_REVERSE i32 (i32.const 0x10))
+  ;; The computed overflow is not visible: the marker's viewport clips.
+  (global $SVG_MARKER_CLIPS i32 (i32.const 0x20))
   ;; Text control intrinsic size inputs (FLAG_TEXT_CONTROL: a textarea or a
   ;; text field), aliasing shape-only fields (the stroke color, the fill
   ;; color's alpha and the line join); see layout.js's
@@ -3524,6 +3704,8 @@
   ;; NODE_IMAGE_INDEX names its image and NODE_SVG_PRESERVE_ASPECT_RATIO
   ;; its preserveAspectRatio.
   (global $SVG_KIND_IMAGE    i32 (i32.const 7))
+  ;; A marker template, painted at the vertices of its shape only.
+  (global $SVG_KIND_MARKER   i32 (i32.const 9))
   ;; An SVG text content element that holds elements: a text whose content
   ;; has them, or a tspan in such text. Like a group it paints nothing of
   ;; its own and its box is its children's; its children are its text
@@ -3551,6 +3733,19 @@
   (global $SVG_TEXT_POSITION_SUB    i32 (i32.const 32))
   (global $SVG_TEXT_POSITION_SUPER  i32 (i32.const 64))
   (global $SVG_TEXT_POSITION_SHIFT  i32 (i32.const 20))
+  ;; The element is a textPath. Entry 2 holds the f32 start offset, in the
+  ;; path's length, at 0, the f32 length of the path at 4, the u32 number
+  ;; of its points at 8 (0 without a path: its text does not render) and a
+  ;; u32 at 12, 1 for one closed subpath. The points follow, two for each
+  ;; entry: x, y and the length of the path up to the point (f32). A point
+  ;; whose length is that of the point before it starts a subpath. The
+  ;; points turn by half a degree at most between the subpath's corners
+  ;; ($engineSvgTextPathPoint).
+  (global $SVG_TEXT_POSITION_PATH   i32 (i32.const 128))
+  (global $SVG_TEXT_PATH            i32 (i32.const 48))  ;; entry 2
+  (global $SVG_TEXT_PATH_POINTS     i32 (i32.const 72))  ;; entry 3
+  ;; NODE_SVG_TEXT_ROOT of a segment that its textPath does not render.
+  (global $SVG_TEXT_ROOT_HIDDEN     i32 (i32.const -1))
 
   ;; Background gradient kinds (design/paint-coverage.md P4). Mirrors
   ;; NODE_BG_KIND's own doc comment: the low bits select the kind, bit 7
@@ -3670,6 +3865,12 @@
   ;; Physical inline-axis self alignment, independent of direction.
   (global $ALIGN_LEFT i32 (i32.const 9))
   (global $ALIGN_RIGHT i32 (i32.const 10))
+  ;; Last-baseline alignment. Where the box shares no baseline it is
+  ;; self-end ($alignSelfEdge), with the safe bit of NODE_ALIGN_OVERFLOW.
+  (global $ALIGN_LAST_BASELINE i32 (i32.const 11))
+  ;; The baseline that an item shares ($baselineKind).
+  (global $BASELINE_KIND_FIRST i32 (i32.const 1))
+  (global $BASELINE_KIND_LAST i32 (i32.const 2))
   ;; Set on NODE_JUSTIFY_ITEMS for a legacy value (CSS Align 3 §6.2,
   ;; "legacy left|right|center"): the low bits hold the side.
   (global $JUSTIFY_ITEMS_LEGACY i32 (i32.const 0x80))
@@ -3712,6 +3913,8 @@
   (global $TAG_MAX_CONTENT i32 (i32.const 4)) (; host ;)
   (global $TAG_CALC_PAIR i32 (i32.const 5)) (; host ;)
   (global $TAG_FIT_CONTENT i32 (i32.const 8)) (; host ;)
+  ;; flex-basis: content (css-flexbox-1 §7.2.3), of NODE_FLEX_BASIS_TAG only.
+  (global $TAG_CONTENT i32 (i32.const 9)) (; host ;)
 
   ;; position values.
   (global $POS_STATIC   i32 (i32.const 0)) (; host ;)

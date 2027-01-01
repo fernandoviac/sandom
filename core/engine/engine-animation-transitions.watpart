@@ -17,6 +17,8 @@
   ;;  28 u32 before-change transform component count, 32 u32 pointer
   ;;  36 u32 after-change transform component count, 40 u32 pointer
   ;;     (components of 28 bytes: u32 kind, f32 parameters[6])
+  ;;  44 f32 zoom of the records: the values of the properties that computed
+  ;;     resolution animates come without it
   ;;  48 u32 definition count      52 u32 pointer to the definitions
   ;; Definition (24 bytes): 0 u32 property, 8 f64 duration, 16 f64 delay.
   ;;
@@ -46,7 +48,7 @@
   (global $propertyLayout (mut i32) (i32.const 0))
   (func (export "animation_property_layout") (param $property i32) (result i32)
     (local $offset i32)
-    (if (i32.or (i32.eqz (local.get $property)) (i32.gt_u (local.get $property) (i32.const 38)))
+    (if (i32.or (i32.eqz (local.get $property)) (i32.gt_u (local.get $property) (global.get $ANIMATION_PROPERTY_PERSPECTIVE)))
       (then (unreachable)))
     (if (i32.eqz (global.get $propertyLayout))
       (then
@@ -72,6 +74,7 @@
   (global $ANIMATION_KIND_LINE_HEIGHT i32 (i32.const 8)) (; host ;)
   (global $ANIMATION_KIND_TRANSLATE i32 (i32.const 9)) (; host ;)
   (global $ANIMATION_KIND_SCALE i32 (i32.const 10)) (; host ;)
+  (global $ANIMATION_KIND_ROTATE i32 (i32.const 11)) (; host ;)
   ;; The value kind of a property id.
   (func $transitionPropertyKind (param $property i32) (result i32)
     (if (i32.le_u (local.get $property) (i32.const 11)) (then (return (global.get $ANIMATION_KIND_LENGTH_PERCENTAGE))))
@@ -85,6 +88,7 @@
     (if (i32.eq (local.get $property) (i32.const 25)) (then (return (global.get $ANIMATION_KIND_LINE_HEIGHT))))
     (if (i32.eq (local.get $property) (i32.const 26)) (then (return (global.get $ANIMATION_KIND_TRANSLATE))))
     (if (i32.eq (local.get $property) (i32.const 32)) (then (return (global.get $ANIMATION_KIND_SCALE))))
+    (if (i32.eq (local.get $property) (i32.const 33)) (then (return (global.get $ANIMATION_KIND_ROTATE))))
     (global.get $ANIMATION_KIND_SCALAR))
 
   ;; The count of values in a frame of $kind.
@@ -93,8 +97,9 @@
     (if (i32.eq (local.get $kind) (i32.const 3)) (then (return (i32.const 4))))
     (if (i32.eq (local.get $kind) (i32.const 7)) (then (return (i32.const 6))))
     (if (i32.eq (local.get $kind) (i32.const 8)) (then (return (i32.const 2))))
-    (if (i32.eq (local.get $kind) (i32.const 9)) (then (return (i32.const 4))))
-    (if (i32.eq (local.get $kind) (i32.const 10)) (then (return (i32.const 2))))
+    (if (i32.eq (local.get $kind) (i32.const 9)) (then (return (i32.const 5))))
+    (if (i32.eq (local.get $kind) (i32.const 10)) (then (return (i32.const 3))))
+    (if (i32.eq (local.get $kind) (i32.const 11)) (then (return (i32.const 4))))
     (if (i32.eq (local.get $kind) (i32.const 4)) (then (return (i32.const 0))))
     (i32.const 1))
 
@@ -126,6 +131,14 @@
     (local.set $dy (f32.add (f32.load (i32.add (local.get $record) (global.get $NODE_TRANSFORM_ORIGIN_Y)))
       (f32.mul (f32.sub (f32.load (i32.add (local.get $record) (global.get $NODE_TRANSFORM_ORIGIN_Y_PERCENT))) (f32.const 0.5))
         (local.get $boxH))))
+    ;; A projective form: the affine part of its matrix.
+    (if (i32.gt_u (i32.load8_u (i32.add (local.get $record) (global.get $NODE_TRANSFORM_KIND))) (global.get $TRANSFORM_KIND_CSS))
+      (then
+        (call $projectionResolve (local.get $record) (local.get $boxW) (local.get $boxH) (local.get $dx) (local.get $dy))
+        (global.set $animationA (global.get $resolvedXformA)) (global.set $animationB (global.get $resolvedXformB))
+        (global.set $animationC (global.get $resolvedXformC)) (global.set $animationD (global.get $resolvedXformD))
+        (global.set $animationE (global.get $resolvedXformE)) (global.set $animationF (global.get $resolvedXformF))
+        (return)))
     (global.set $animationE (f32.sub (f32.add (global.get $animationE) (local.get $dx))
       (f32.add (f32.mul (global.get $animationA) (local.get $dx)) (f32.mul (global.get $animationC) (local.get $dy)))))
     (global.set $animationF (f32.sub (f32.add (global.get $animationF) (local.get $dy))
@@ -237,6 +250,15 @@
               (i32.add (call $animationPropertyValueOffset (local.get $property)) (global.get $EDGE_PERCENT_DELTA)))))
             (if (f32.ne (local.get $percentage) (local.get $percentage)) (then (return (i32.const -1))))
             (f64.store offset=16 (local.get $values) (f64.promote_f32 (f32.div (local.get $percentage) (f32.const 100))))))
+        (if (call $animationPropertyComputed (local.get $property))
+          (then
+            ;; A perspective of none does not interpolate with a length.
+            (if (i32.and (i32.eq (local.get $property) (global.get $ANIMATION_PROPERTY_PERSPECTIVE)) (f32.lt (local.get $value) (f32.const 0)))
+              (then (return (i32.const -1))))
+            (if (i32.and (i32.eq (local.get $property) (global.get $ANIMATION_PROPERTY_WORD_SPACING))
+                  (i32.and (i32.load8_u (i32.add (local.get $record) (global.get $NODE_TEXT_SPACING_FLAGS))) (global.get $TEXT_SPACING_WORD_SPACING_PERCENT)))
+              (then (local.set $value (f32.mul (f32.div (local.get $value) (f32.const 100)) (f32.load (i32.add (local.get $record) (global.get $NODE_FONT_SIZE)))))))
+            (local.set $value (f32.div (local.get $value) (global.get $transitionZoom)))))
         (f64.store (local.get $values) (f64.promote_f32 (local.get $value)))
         (return (i32.const 0))))
     (if (i32.eq (local.get $kind) (i32.const 3))
@@ -262,16 +284,18 @@
         (f64.store offset=8 (local.get $values) (f64.convert_i32_u (local.get $tag)))
         (global.set $transitionValueTag (local.get $tag))
         (return (i32.const 0))))
-    ;; The individual transforms: translate (9), scale (10) and rotate (1,
-    ;; below), identity in a record without them.
-    (if (i32.or (i32.eq (local.get $kind) (i32.const 9)) (i32.eq (local.get $kind) (i32.const 10)))
+    ;; The individual transforms: translate (9), scale (10) and rotate (11),
+    ;; identity in a record without them.
+    (if (i32.le_u (i32.sub (local.get $kind) (i32.const 9)) (i32.const 2))
       (then
         (if (i32.eqz (i32.load8_u (i32.add (local.get $record) (global.get $NODE_INDIVIDUAL_TRANSFORM))))
           (then
             (if (i32.eq (local.get $kind) (i32.const 10))
               (then
                 (f64.store (local.get $values) (f64.const 1))
-                (f64.store offset=8 (local.get $values) (f64.const 1))))
+                (f64.store offset=8 (local.get $values) (f64.const 1))
+                (f64.store offset=16 (local.get $values) (f64.const 1))))
+            (if (i32.eq (local.get $kind) (i32.const 11)) (then (f64.store offset=24 (local.get $values) (f64.const 1))))
             (return (i32.const 0))))
         (block $done (loop $numbers
           (br_if $done (i32.ge_u (local.get $index) (call $transitionValueCount (local.get $kind))))
@@ -398,6 +422,22 @@
     (f64.store offset=40 (local.get $end) (local.get $lerp))
     (i32.const 1))
 
+  ;; Whether the value of $property differs between the records $previous
+  ;; and $next (as the plan's), or interpolates in one of them only.
+  ;; $scratch is 1904 bytes.
+  (func $animationTransitionValueChanged (param $property i32) (param $previous i32) (param $previousLength i32)
+    (param $next i32) (param $nextLength i32) (param $scratch i32) (result i32)
+    (i32.store offset=48 (local.get $scratch) (call $transitionRecordValue (local.get $previous) (local.get $previousLength) (local.get $property)
+      (f32.const 0) (f32.const 0) (local.get $scratch) (i32.add (local.get $scratch) (i32.const 112))))
+    (i32.store offset=52 (local.get $scratch) (i32.add (local.get $scratch) (i32.const 112)))
+    (i32.store offset=104 (local.get $scratch) (call $transitionRecordValue (local.get $next) (local.get $nextLength) (local.get $property)
+      (f32.const 0) (f32.const 0) (i32.add (local.get $scratch) (i32.const 56)) (i32.add (local.get $scratch) (i32.const 1008))))
+    (i32.store offset=108 (local.get $scratch) (i32.add (local.get $scratch) (i32.const 1008)))
+    (if (i32.or (i32.lt_s (i32.load offset=48 (local.get $scratch)) (i32.const 0)) (i32.lt_s (i32.load offset=104 (local.get $scratch)) (i32.const 0)))
+      (then (return (i32.ne (i32.load offset=48 (local.get $scratch)) (i32.load offset=104 (local.get $scratch))))))
+    (call $transitionFramesDiffer (local.get $scratch) (i32.add (local.get $scratch) (i32.const 56))))
+
+  (global $transitionZoom (mut f32) (f32.const 1))
   (func $animationTransitionPlan (export "animation_transition_plan") (param $input i32) (result i32)
     (local $previous i32) (local $next i32) (local $boxW f32) (local $boxH f32) (local $flags i32)
     (local $definition i32) (local $definitionIndex i32) (local $definitionCount i32)
@@ -414,6 +454,7 @@
     (local.set $boxW (f32.load offset=16 (local.get $input)))
     (local.set $boxH (f32.load offset=20 (local.get $input)))
     (local.set $flags (i32.load offset=24 (local.get $input)))
+    (global.set $transitionZoom (f32.load offset=44 (local.get $input)))
     ;; An element that was not rendered has no before-change style, and one
     ;; that stops being rendered has no after-change style: neither starts
     ;; a transition. A panel that appears does so at its size.

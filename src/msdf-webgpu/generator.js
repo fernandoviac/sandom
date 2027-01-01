@@ -8,6 +8,7 @@ import { MSDF_ATLAS_POPULATION_WGSL, MSDF_COMPUTE_WGSL } from './shader.js';
 import { getDefaultGpu } from '../gpu-thread.js';
 import { layoutConstant } from '../wasm/layout-table.js';
 import { gpuRefusalError } from '../gpu-capabilities.js';
+import { leaveComponentCode } from '../dom/component-code.js';
 
 // The request rows of gpu-msdf.watpart, by WAT name.
 const MSDF_REQUEST = Object.freeze(Object.fromEntries(
@@ -228,7 +229,7 @@ export async function deviceMsdfGenerator({ device }) {
   let entry = deviceGenerators.get(device);
   const creates = entry === undefined;
   if (creates) {
-    entry = { generator: createWebGpuMsdfGenerator({ device }), queue: Promise.resolve() };
+    entry = { generator: leaveComponentCode(() => createWebGpuMsdfGenerator({ device })), queue: Promise.resolve() };
     deviceGenerators.set(device, entry);
     entry.generator.then(
       (generator) => device.lost.then(() => {
@@ -246,7 +247,7 @@ export async function deviceMsdfGenerator({ device }) {
     limits: generator.limits,
     pipelineCreationMilliseconds: creates ? generator.pipelineCreationMilliseconds : 0,
     generate(preparedBuffers, options) {
-      const request = entry.queue.then(() => generator.generate(preparedBuffers, options));
+      const request = leaveComponentCode(() => entry.queue.then(() => generator.generate(preparedBuffers, options)));
       entry.queue = request.then(() => {}, () => {});
       return request;
     },

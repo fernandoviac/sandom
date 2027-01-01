@@ -1060,6 +1060,8 @@ export function createDocumentStyleSystem(document, environment = {}) {
     environment: {
       viewportWidth: 1280,
       viewportHeight: 720,
+      // The device pixels of a CSS pixel, as devicePixelRatio gives them.
+      resolution: globalThis.devicePixelRatio ?? 1,
       mediaType: "screen",
       colorScheme: "light",
       reducedMotion: false,
@@ -1441,7 +1443,10 @@ export function createDocumentStyleSystem(document, environment = {}) {
     // resource of the document has failed, only the values elements
     // resolve against are answered, so the fallbacks its diagnostic names
     // (font_answer_inherited) stay the ones elements use.
+    // The first activation of a catalog for the document drops the answers
+    // that the document holds, so it comes before the frame's first answer.
     answerDeclaredFontFamilies(root) {
+      ensureFontRegistry();
       if (core.status("font_faces_in_state", document._coreHandle, FONT_FACE_FAILED) > 0) return;
       core.mediaEnvironmentSet(this.environment);
       if (core.status("font_family_request_declared", root._coreHandle) > 0) {
@@ -1552,7 +1557,20 @@ export function createDocumentStyleSystem(document, environment = {}) {
       userAgentSheet._adopters.add(document);
       this.invalidate();
     },
+    // The style sheets and the fonts of the document, settled: with
+    // document.fonts.ready, so after the end of its load.
     async ready() {
+      await this.sheetsReady();
+      // The fonts of the document's text: the faces that a layout of the
+      // document needs, loaded or failed (document.fonts.ready).
+      await fontFaceSet.ready;
+    },
+    // The same for a frame, which can come before the end of the load.
+    async readyForFrame() {
+      await this.sheetsReady();
+      await fontFaceSet._frameFacesSettled();
+    },
+    async sheetsReady() {
       this.reconcile();
       await Promise.all([...linkedResources.values()].map((resource) => resource.pending));
       const stylesheetErrors = [...linkedResources]
@@ -1564,9 +1582,6 @@ export function createDocumentStyleSystem(document, environment = {}) {
           `${stylesheetErrors.length} stylesheet resource(s) failed`,
         );
       }
-      // The fonts of the document's text: the faces that a layout of the
-      // document needs, loaded or failed (document.fonts.ready).
-      await fontFaceSet.ready;
     },
     activeSheets(scopeRoot = document) {
       return core.activeStylesheets(scopeRoot._coreHandle)

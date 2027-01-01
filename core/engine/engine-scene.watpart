@@ -1,0 +1,557 @@
+  ;; 3D rendering contexts (CSS Transforms 2 §4, §7 to §10):
+  ;; transform-style: preserve-3d, perspective, perspective-origin and
+  ;; backface-visibility.
+  ;;
+  ;; A box whose used transform-style is preserve-3d keeps the boxes of its
+  ;; DOM children in its own three dimensions: they extend its scene. The
+  ;; first such box is the root of the scene. A box of the scene whose
+  ;; transform is no 2D matrix has a plane of its own (SCENE_FLAG_DEPTH);
+  ;; every other box lies in the plane of its parent and paints there. The
+  ;; map of a plane goes to the space of the root's parent in one step: the
+  ;; product of the matrices up to the root, projected ($sceneNodeMap). The
+  ;; perspective of a DOM parent comes before the matrix of its child.
+  ;;
+  ;; A matrix here is 16 f64: the rows x, y, z and w of four columns.
+
+  ;; Whether a row has a scene flag, and the index of the parent of each
+  ;; row (-1 for none), as of the last $sceneBegin.
+  (global $sceneActive (mut i32) (i32.const 0))
+  (global $sceneParents (mut i32) (i32.const 0))
+  (global $sceneParentCapacity (mut i32) (i32.const 0))
+  (global $sceneScratch (mut i32) (i32.const 0))
+  (func $sceneFlags (param $nodePtr i32) (result i32)
+    (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SCENE_FLAGS))))
+  (func $sceneNodeIndex (param $nodePtr i32) (result i32)
+    (i32.div_u (i32.sub (local.get $nodePtr) (global.get $LAYOUT_BUFFER_BASE)) (global.get $NODE_SIZE)))
+
+  ;; Reads the rows of a layout or an emission, before the first box needs
+  ;; its place in a scene.
+  (func $sceneBegin (param $nodeCount i32)
+    (local $index i32) (local $node i32) (local $child i32) (local $end i32)
+    (global.set $sceneActive (i32.const 0))
+    (global.set $sceneRootNow (i32.const -1))
+    (global.set $scenePlaneNow (i32.const -1))
+    (global.set $sceneHiddenNow (i32.const -1))
+    (global.set $sceneQueueCount (i32.const 0))
+    (global.set $scenePlaneCount (i32.const 0))
+    (global.set $sceneLastCursor (i32.const 0))
+    (local.set $node (global.get $LAYOUT_BUFFER_BASE))
+    (local.set $end (i32.add (local.get $node) (i32.mul (local.get $nodeCount) (global.get $NODE_SIZE))))
+    (block $done (loop $rows
+      (br_if $done (i32.ge_u (local.get $node) (local.get $end)))
+      (if (call $sceneFlags (local.get $node)) (then (global.set $sceneActive (i32.const 1)) (br $done)))
+      (local.set $node (i32.add (local.get $node) (global.get $NODE_SIZE)))
+      (br $rows)))
+    (if (i32.eqz (global.get $sceneActive)) (then (return)))
+    (call $scenePrepare)
+    (if (i32.gt_u (local.get $nodeCount) (global.get $sceneParentCapacity))
+      (then
+        (if (global.get $sceneParents) (then (call $hb_free (global.get $sceneParents))))
+        (global.set $sceneParentCapacity (i32.add (local.get $nodeCount) (i32.shr_u (local.get $nodeCount) (i32.const 1))))
+        (global.set $sceneParents (call $sceneAllocate (i32.shl (global.get $sceneParentCapacity) (i32.const 2))))))
+    (memory.fill (global.get $sceneParents) (i32.const 255) (i32.shl (local.get $nodeCount) (i32.const 2)))
+    (block $done (loop $parents
+      (br_if $done (i32.ge_u (local.get $index) (local.get $nodeCount)))
+      (local.set $node (call $nodePtrOf (local.get $index)))
+      (local.set $end (i32.load16_u (i32.add (local.get $node) (global.get $NODE_CHILD_COUNT))))
+      (if (local.get $end)
+        (then
+          (local.set $child (call $nodeFirstChildIdx (local.get $node)))
+          (local.set $end (i32.add (local.get $child) (local.get $end)))
+          (if (i32.gt_u (local.get $end) (local.get $nodeCount)) (then (local.set $end (local.get $nodeCount))))
+          (block $childrenDone (loop $children
+            (br_if $childrenDone (i32.ge_u (local.get $child) (local.get $end)))
+            (i32.store (i32.add (global.get $sceneParents) (i32.shl (local.get $child) (i32.const 2))) (local.get $index))
+            (local.set $child (i32.add (local.get $child) (i32.const 1)))
+            (br $children)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $parents))))
+  (func $scenePrepare
+    (if (i32.eqz (global.get $sceneScratch))
+      (then (global.set $sceneScratch (call $sceneAllocate (i32.const 768))))))
+  (func $sceneAllocate (param $bytes i32) (result i32)
+    (local $block i32)
+    (local.set $block (call $hb_malloc (local.get $bytes)))
+    (if (i32.eqz (local.get $block)) (then (unreachable)))
+    (local.get $block))
+
+  ;; Whether the box of $nodePtr is a transformable element (CSS Transforms
+  ;; 1 §2): no inline box, table column or SVG content.
+  (func $sceneTransformable (param $nodePtr i32) (result i32)
+    (local $display i32)
+    (local.set $display (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))))
+    (i32.eqz (i32.or
+      (i32.or (i32.eq (local.get $display) (global.get $DISPLAY_INLINE)) (i32.eq (local.get $display) (global.get $DISPLAY_TEXT)))
+      (i32.or (i32.eq (local.get $display) (global.get $DISPLAY_SVG_SHAPE))
+        (i32.or (i32.eq (local.get $display) (global.get $DISPLAY_TABLE_COLUMN)) (i32.eq (local.get $display) (global.get $DISPLAY_TABLE_COLUMN_GROUP)))))))
+
+  ;; Whether the used transform-style of the box is preserve-3d: no
+  ;; grouping property flattens it (§7.1).
+  (func $scenePreserves (param $nodePtr i32) (result i32)
+    (if (i32.eqz (i32.and (call $sceneFlags (local.get $nodePtr)) (global.get $SCENE_FLAG_PRESERVES))) (then (return (i32.const 0))))
+    (if (i32.or
+          (i32.or
+            (i32.or
+              (f32.lt (f32.load (i32.add (local.get $nodePtr) (global.get $NODE_OPACITY))) (f32.const 1))
+              (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BLEND_MODE))) (global.get $BLEND_NORMAL)))
+            (i32.or
+              (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FILTER_COUNT))) (i32.const 0))
+              (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ISOLATION))) (i32.const 0))))
+          (i32.or
+            (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_MASK_LAYER_COUNT))) (i32.const 0))
+            (i32.ne (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CLIP_PATH_INDEX))) (i32.const 0))))
+      (then (return (i32.const 0))))
+    (call $sceneTransformable (local.get $nodePtr)))
+
+  ;; The row of the DOM parent of row $index, for a row with a parent flag:
+  ;; the first one above it that preserve-3d or a perspective makes a
+  ;; context; between them are only anonymous boxes.
+  (func $sceneDomParent (param $index i32) (result i32)
+    (block $done (loop $up
+      (local.set $index (i32.load (i32.add (global.get $sceneParents) (i32.shl (local.get $index) (i32.const 2)))))
+      (br_if $done (i32.lt_s (local.get $index) (i32.const 0)))
+      (br_if $up (i32.eqz (i32.and (call $sceneFlags (call $nodePtrOf (local.get $index))) (global.get $SCENE_FLAG_CONTEXT))))))
+    (local.get $index))
+  ;; Whether the box extends the scene of its DOM parent.
+  (func $sceneExtends (param $index i32) (param $nodePtr i32) (result i32)
+    (if (i32.eqz (global.get $sceneActive)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (call $sceneFlags (local.get $nodePtr)) (global.get $SCENE_FLAG_PARENT_PRESERVES))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $sceneTransformable (local.get $nodePtr))) (then (return (i32.const 0))))
+    (local.set $index (call $sceneDomParent (local.get $index)))
+    (if (i32.lt_s (local.get $index) (i32.const 0)) (then (return (i32.const 0))))
+    (call $scenePreserves (call $nodePtrOf (local.get $index))))
+  ;; Whether the box extends a scene with a plane of its own.
+  (func $sceneHasPlane (param $index i32) (param $nodePtr i32) (result i32)
+    (if (i32.eqz (call $sceneHasDepth (local.get $nodePtr))) (then (return (i32.const 0))))
+    (call $sceneExtends (local.get $index) (local.get $nodePtr)))
+  (func $sceneRootOf (param $index i32) (result i32)
+    (block $done (loop $up
+      (br_if $done (i32.eqz (call $sceneExtends (local.get $index) (call $nodePtrOf (local.get $index)))))
+      (local.set $index (call $sceneDomParent (local.get $index)))
+      (br $up)))
+    (local.get $index))
+  ;; Whether the box makes a stacking context for its scene (§7, §8, §10).
+  (func $sceneStacks (param $nodePtr i32) (result i32)
+    (local $flags i32)
+    (local.set $flags (call $sceneFlags (local.get $nodePtr)))
+    (if (i32.or (i32.and (local.get $flags) (global.get $SCENE_FLAG_CONTEXT)) (call $sceneHasDepth (local.get $nodePtr)))
+      (then (return (call $sceneTransformable (local.get $nodePtr)))))
+    (if (i32.eqz (i32.and (local.get $flags) (global.get $SCENE_FLAG_BACKFACE_HIDDEN))) (then (return (i32.const 0))))
+    (call $sceneExtends (call $sceneNodeIndex (local.get $nodePtr)) (local.get $nodePtr)))
+
+  ;; ---- Matrices ----
+  ;; The scratch matrices: 0 the product, 1 a box's own, 2 the product in
+  ;; progress.
+  (func $sceneSlot (param $slot i32) (result i32)
+    (i32.add (global.get $sceneScratch) (i32.shl (local.get $slot) (i32.const 7))))
+  (func $sceneSetRow (param $row i32) (param $x f64) (param $y f64) (param $z f64) (param $t f64)
+    (f64.store (local.get $row) (local.get $x)) (f64.store offset=8 (local.get $row) (local.get $y))
+    (f64.store offset=16 (local.get $row) (local.get $z)) (f64.store offset=24 (local.get $row) (local.get $t)))
+  ;; $target = $left · $right; the target is neither.
+  (func $sceneMultiply (param $left i32) (param $right i32) (param $target i32)
+    (local $row i32) (local $column i32)
+    (loop $rows
+      (local.set $column (i32.const 0))
+      (loop $columns
+        (f64.store (i32.add (local.get $target) (local.get $column))
+          (f64.add
+            (f64.add (f64.mul (f64.load (local.get $left)) (f64.load (i32.add (local.get $right) (local.get $column))))
+              (f64.mul (f64.load offset=8 (local.get $left)) (f64.load offset=32 (i32.add (local.get $right) (local.get $column)))))
+            (f64.add (f64.mul (f64.load offset=16 (local.get $left)) (f64.load offset=64 (i32.add (local.get $right) (local.get $column))))
+              (f64.mul (f64.load offset=24 (local.get $left)) (f64.load offset=96 (i32.add (local.get $right) (local.get $column)))))))
+        (local.set $column (i32.add (local.get $column) (i32.const 8)))
+        (br_if $columns (i32.lt_u (local.get $column) (i32.const 32))))
+      (local.set $left (i32.add (local.get $left) (i32.const 32)))
+      (local.set $target (i32.add (local.get $target) (i32.const 32)))
+      (local.set $row (i32.add (local.get $row) (i32.const 1)))
+      (br_if $rows (i32.lt_u (local.get $row) (i32.const 4)))))
+  ;; $matrix = the affine of the plane ($a .. $f) · $matrix.
+  (func $scenePremultiply (param $matrix i32) (param $a f64) (param $b f64) (param $c f64) (param $d f64) (param $e f64) (param $f f64)
+    (local $column i32) (local $entry i32) (local $x f64) (local $y f64) (local $w f64)
+    (loop $columns
+      (local.set $entry (i32.add (local.get $matrix) (local.get $column)))
+      (local.set $x (f64.load (local.get $entry))) (local.set $y (f64.load offset=32 (local.get $entry))) (local.set $w (f64.load offset=96 (local.get $entry)))
+      (f64.store (local.get $entry) (f64.add (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $c) (local.get $y))) (f64.mul (local.get $e) (local.get $w))))
+      (f64.store offset=32 (local.get $entry) (f64.add (f64.add (f64.mul (local.get $b) (local.get $x)) (f64.mul (local.get $d) (local.get $y))) (f64.mul (local.get $f) (local.get $w))))
+      (local.set $column (i32.add (local.get $column) (i32.const 8)))
+      (br_if $columns (i32.lt_u (local.get $column) (i32.const 32)))))
+  ;; $matrix = translate($x, $y) · $matrix · translate(-$x, -$y).
+  (func $sceneAbout (param $matrix i32) (param $x f64) (param $y f64)
+    (local $row i32) (local $entry i32)
+    (loop $rows
+      (local.set $entry (i32.add (local.get $matrix) (local.get $row)))
+      (f64.store offset=24 (local.get $entry) (f64.sub (f64.load offset=24 (local.get $entry))
+        (f64.add (f64.mul (f64.load (local.get $entry)) (local.get $x)) (f64.mul (f64.load offset=8 (local.get $entry)) (local.get $y)))))
+      (local.set $row (i32.add (local.get $row) (i32.const 32)))
+      (br_if $rows (i32.lt_u (local.get $row) (i32.const 128))))
+    (call $scenePremultiply (local.get $matrix) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (local.get $x) (local.get $y)))
+
+  (func $sceneField (param $nodePtr i32) (param $offset i32) (result f64)
+    (f64.promote_f32 (f32.load (i32.add (local.get $nodePtr) (local.get $offset)))))
+
+  ;; Whether the transform property of the row is no 2D matrix, and writes
+  ;; of its NODE_DEPTH: all zero without one.
+  (func $sceneListDepth (param $nodePtr i32) (result i32)
+    (i32.ne (i32.and (call $sceneFlags (local.get $nodePtr)) (global.get $SCENE_FLAG_DEPTH)) (i32.const 0)))
+  ;; Whether translate, rotate or scale of the row is no 2D matrix.
+  (func $sceneIndividualDepth (param $nodePtr i32) (result i32)
+    (local $rotate i32)
+    (if (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INDIVIDUAL_TRANSFORM)))) (then (return (i32.const 0))))
+    (local.set $rotate (i32.add (local.get $nodePtr) (global.get $NODE_INDIVIDUAL_ROTATE)))
+    (i32.or
+      (i32.or (f32.ne (f32.load offset=16 (i32.add (local.get $nodePtr) (global.get $NODE_INDIVIDUAL_TRANSLATE))) (f32.const 0))
+        (f32.ne (f32.load offset=8 (i32.add (local.get $nodePtr) (global.get $NODE_INDIVIDUAL_SCALE))) (f32.const 1)))
+      (i32.and (f32.ne (f32.load (local.get $rotate)) (f32.const 0))
+        (i32.or (f32.lt (f32.load offset=12 (local.get $rotate)) (f32.const 0))
+          (i32.or (f32.ne (f32.load offset=4 (local.get $rotate)) (f32.const 0)) (f32.ne (f32.load offset=8 (local.get $rotate)) (f32.const 0)))))))
+  ;; Whether the matrix of the row is no 2D matrix.
+  (func $sceneHasDepth (param $nodePtr i32) (result i32)
+    (if (call $sceneListDepth (local.get $nodePtr)) (then (return (i32.const 1))))
+    (call $sceneIndividualDepth (local.get $nodePtr)))
+  ;; $target = translate · rotate · scale of the row about its
+  ;; transform-origin, from the centre of its box of $w x $h pixels, ·
+  ;; $target.
+  (func $sceneIndividualApply (param $nodePtr i32) (param $w f64) (param $h f64) (param $target i32)
+    (local $translate i32) (local $scale i32) (local $own i32) (local $product i32) (local $row i32)
+    (local $x f64) (local $y f64) (local $z f64) (local $sx f64) (local $sy f64) (local $sz f64)
+    (local $a f64) (local $b f64) (local $c f64)
+    (local.set $own (call $sceneSlot (i32.const 3)))
+    (local.set $product (call $sceneSlot (i32.const 4)))
+    (local.set $translate (i32.add (local.get $nodePtr) (global.get $NODE_INDIVIDUAL_TRANSLATE)))
+    (local.set $scale (i32.add (local.get $nodePtr) (global.get $NODE_INDIVIDUAL_SCALE)))
+    (call $solidPrepare)
+    (call $solidRotationLoad (local.get $product) (i32.add (local.get $nodePtr) (global.get $NODE_INDIVIDUAL_ROTATE)))
+    (call $solidRotation (local.get $own) (f64.load (local.get $product)) (f64.load offset=8 (local.get $product)) (f64.load offset=16 (local.get $product))
+      (f64.load offset=24 (local.get $product)))
+    ;; That matrix is in columns; this one is in rows.
+    (local.set $sx (f64.promote_f32 (f32.load (local.get $scale))))
+    (local.set $sy (f64.promote_f32 (f32.load offset=4 (local.get $scale))))
+    (local.set $sz (f64.promote_f32 (f32.load offset=8 (local.get $scale))))
+    (local.set $x (f64.add (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_ORIGIN_X))
+      (f64.mul (f64.sub (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_ORIGIN_X_PERCENT)) (f64.const 0.5)) (local.get $w))))
+    (local.set $y (f64.add (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_ORIGIN_Y))
+      (f64.mul (f64.sub (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_ORIGIN_Y_PERCENT)) (f64.const 0.5)) (local.get $h))))
+    (local.set $z (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_ORIGIN_Z)))
+    (loop $rows
+      (local.set $a (f64.mul (f64.load (i32.add (local.get $own) (i32.shr_u (local.get $row) (i32.const 2)))) (local.get $sx)))
+      (local.set $b (f64.mul (f64.load offset=32 (i32.add (local.get $own) (i32.shr_u (local.get $row) (i32.const 2)))) (local.get $sy)))
+      (local.set $c (f64.mul (f64.load offset=64 (i32.add (local.get $own) (i32.shr_u (local.get $row) (i32.const 2)))) (local.get $sz)))
+      (call $sceneSetRow (i32.add (local.get $product) (local.get $row)) (local.get $a) (local.get $b) (local.get $c)
+        (f64.neg (f64.add (f64.add (f64.mul (local.get $a) (local.get $x)) (f64.mul (local.get $b) (local.get $y))) (f64.mul (local.get $c) (local.get $z)))))
+      (local.set $row (i32.add (local.get $row) (i32.const 32)))
+      (br_if $rows (i32.lt_u (local.get $row) (i32.const 96))))
+    (call $sceneSetRow (i32.add (local.get $product) (i32.const 96)) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 1))
+    (f64.store offset=24 (local.get $product) (f64.add (f64.load offset=24 (local.get $product)) (f64.add (local.get $x)
+      (f64.add (f64.promote_f32 (f32.load (local.get $translate))) (f64.mul (f64.promote_f32 (f32.load offset=4 (local.get $translate))) (local.get $w))))))
+    (f64.store offset=56 (local.get $product) (f64.add (f64.load offset=56 (local.get $product)) (f64.add (local.get $y)
+      (f64.add (f64.promote_f32 (f32.load offset=8 (local.get $translate))) (f64.mul (f64.promote_f32 (f32.load offset=12 (local.get $translate))) (local.get $h))))))
+    (f64.store offset=88 (local.get $product) (f64.add (f64.load offset=88 (local.get $product))
+      (f64.add (local.get $z) (f64.promote_f32 (f32.load offset=16 (local.get $translate))))))
+    (call $sceneMultiply (local.get $product) (local.get $target) (local.get $own))
+    (memory.copy (local.get $target) (local.get $own) (i32.const 128)))
+  (func $sceneStoreDepth (param $nodePtr i32) (param $depth i32) (param $on i32)
+    (local $flags i32)
+    (local.set $flags (i32.add (local.get $nodePtr) (global.get $NODE_SCENE_FLAGS)))
+    (if (local.get $on)
+      (then
+        (i32.store8 (local.get $flags) (i32.or (i32.load8_u (local.get $flags)) (global.get $SCENE_FLAG_DEPTH)))
+        (memory.copy (i32.add (local.get $nodePtr) (global.get $NODE_DEPTH)) (local.get $depth) (i32.const 36)))
+      (else
+        (i32.store8 (local.get $flags) (i32.and (i32.load8_u (local.get $flags)) (i32.xor (global.get $SCENE_FLAG_DEPTH) (i32.const -1))))
+        (memory.fill (i32.add (local.get $nodePtr) (global.get $NODE_DEPTH)) (i32.const 0) (i32.const 36)))))
+  (func $sceneDepthDiffers (param $nodePtr i32) (param $depth i32) (param $on i32) (result i32)
+    (local $index i32)
+    (if (i32.ne (call $sceneListDepth (local.get $nodePtr)) (local.get $on)) (then (return (i32.const 1))))
+    (if (i32.eqz (local.get $on)) (then (return (i32.const 0))))
+    (local.set $nodePtr (i32.add (local.get $nodePtr) (global.get $NODE_DEPTH)))
+    (loop $words
+      (if (i32.ne (i32.load (i32.add (local.get $nodePtr) (local.get $index))) (i32.load (i32.add (local.get $depth) (local.get $index))))
+        (then (return (i32.const 1))))
+      (local.set $index (i32.add (local.get $index) (i32.const 4)))
+      (br_if $words (i32.lt_u (local.get $index) (i32.const 36))))
+    (i32.const 0))
+  ;; The NODE_DEPTH of $matrix, whose translation is in pixels.
+  (func $sceneMatrixDepth (param $matrix i32) (param $depth i32)
+    (f32.store (local.get $depth) (f32.demote_f64 (f64.load offset=64 (local.get $matrix))))
+    (f32.store offset=4 (local.get $depth) (f32.demote_f64 (f64.load offset=72 (local.get $matrix))))
+    (f32.store offset=8 (local.get $depth) (f32.demote_f64 (f64.load offset=16 (local.get $matrix))))
+    (f32.store offset=12 (local.get $depth) (f32.demote_f64 (f64.load offset=48 (local.get $matrix))))
+    (f32.store offset=16 (local.get $depth) (f32.demote_f64 (f64.load offset=80 (local.get $matrix))))
+    (f32.store offset=20 (local.get $depth) (f32.demote_f64 (f64.load offset=88 (local.get $matrix))))
+    (f64.store offset=24 align=4 (local.get $depth) (f64.const 0))
+    (f32.store offset=32 (local.get $depth) (f32.demote_f64 (f64.load offset=112 (local.get $matrix)))))
+
+  ;; The matrix of the transform property of the row for a box of $w x $h
+  ;; pixels, about the centre of that box, at $target.
+  (func $sceneTransformMatrix (param $nodePtr i32) (param $w f64) (param $h f64) (param $target i32)
+    (local $kind i32) (local $flags i32) (local $product i32) (local $px f64) (local $py f64) (local $dx f64) (local $dy f64)
+    (local.set $flags (call $sceneFlags (local.get $nodePtr)))
+    (local.set $kind (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM_KIND))))
+    (if (i32.eq (local.get $kind) (global.get $TRANSFORM_KIND_FACTORS))
+      (then
+        (local.set $product (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_TRANSFORM_PERCENT))))
+        (local.set $product (call $projectionProduct (i32.add (local.get $product) (i32.const 16)) (i32.load offset=8 (local.get $product))
+          (local.get $w) (local.get $h)))
+        (memory.copy (local.get $target) (local.get $product) (i32.const 128)))
+      (else
+        (call $sceneSetRow (local.get $target)
+          (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM)) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM) (i32.const 8)))
+          (f64.const 0) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM) (i32.const 16))))
+        (call $sceneSetRow (i32.add (local.get $target) (i32.const 32))
+          (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM) (i32.const 4))) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM) (i32.const 12)))
+          (f64.const 0) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM) (i32.const 20))))
+        (call $sceneSetRow (i32.add (local.get $target) (i32.const 64)) (f64.const 0) (f64.const 0) (f64.const 1) (f64.const 0))
+        (call $sceneSetRow (i32.add (local.get $target) (i32.const 96)) (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 1))
+        (if (i32.and (local.get $flags) (global.get $SCENE_FLAG_DEPTH))
+          (then
+            (f64.store offset=16 (local.get $target) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_DEPTH) (i32.const 8))))
+            (f64.store offset=48 (local.get $target) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_DEPTH) (i32.const 12))))
+            (call $sceneSetRow (i32.add (local.get $target) (i32.const 64))
+              (call $sceneField (local.get $nodePtr) (global.get $NODE_DEPTH)) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_DEPTH) (i32.const 4)))
+              (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_DEPTH) (i32.const 16)))
+              (f64.add (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_DEPTH) (i32.const 20)))
+                (f64.add (f64.mul (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_DEPTH) (i32.const 24))) (local.get $w))
+                  (f64.mul (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_DEPTH) (i32.const 28))) (local.get $h)))))
+            (f64.store offset=112 (local.get $target) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_DEPTH) (i32.const 32))))))
+        (if (i32.eq (local.get $kind) (global.get $TRANSFORM_KIND_CSS))
+          (then
+            (f64.store offset=24 (local.get $target) (f64.add (f64.load offset=24 (local.get $target))
+              (f64.add (f64.mul (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_PERCENT)) (local.get $w))
+                (f64.mul (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM_PERCENT) (i32.const 4))) (local.get $h)))))
+            (f64.store offset=56 (local.get $target) (f64.add (f64.load offset=56 (local.get $target))
+              (f64.add (f64.mul (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM_PERCENT) (i32.const 8))) (local.get $w))
+                (f64.mul (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM_PERCENT) (i32.const 12))) (local.get $h)))))))
+        (if (i32.gt_u (local.get $kind) (global.get $TRANSFORM_KIND_CSS))
+          (then
+            (f64.store offset=96 (local.get $target) (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_PERCENT)))
+            (f64.store offset=104 (local.get $target) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM_PERCENT) (i32.const 4))))
+            (local.set $px (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM_PERCENT) (i32.const 8))))
+            (local.set $py (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_TRANSFORM_PERCENT) (i32.const 12))))
+            (if (i32.eq (local.get $kind) (global.get $TRANSFORM_KIND_FOLDED))
+              (then (f64.store offset=120 (local.get $target) (local.get $px)))
+              (else
+                (if (i32.eq (local.get $kind) (global.get $TRANSFORM_KIND_LEAD))
+                  (then (call $scenePremultiply (local.get $target) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1)
+                    (f64.mul (local.get $px) (local.get $w)) (f64.mul (local.get $py) (local.get $h))))
+                  (else
+                    (f64.store offset=24 (local.get $target) (f64.add (f64.load offset=24 (local.get $target)) (f64.mul (local.get $px) (local.get $w))))
+                    (f64.store offset=56 (local.get $target) (f64.add (f64.load offset=56 (local.get $target)) (f64.mul (local.get $py) (local.get $h))))))))))))
+    ;; About transform-origin, from the centre of the box; the forms 0 and
+    ;; 5 hold it.
+    (if (i32.and (i32.ne (local.get $kind) (global.get $TRANSFORM_KIND_RESOLVED)) (i32.ne (local.get $kind) (global.get $TRANSFORM_KIND_FOLDED)))
+      (then
+        (local.set $dx (f64.add (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_ORIGIN_X))
+          (f64.mul (f64.sub (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_ORIGIN_X_PERCENT)) (f64.const 0.5)) (local.get $w))))
+        (local.set $dy (f64.add (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_ORIGIN_Y))
+          (f64.mul (f64.sub (call $sceneField (local.get $nodePtr) (global.get $NODE_TRANSFORM_ORIGIN_Y_PERCENT)) (f64.const 0.5)) (local.get $h))))
+        (call $sceneAbout (local.get $target) (local.get $dx) (local.get $dy)))))
+
+  ;; The matrix of box $index with the perspective of its DOM parent, in
+  ;; the coordinates of the page, at $target.
+  (func $sceneOwnMatrix (param $index i32) (param $target i32)
+    (local $nodePtr i32) (local $box i32) (local $flags i32) (local $parent i32) (local $flat i32)
+    (local $w f64) (local $h f64) (local $px f64) (local $py f64) (local $depth f64) (local $column i32)
+    (local.set $nodePtr (call $nodePtrOf (local.get $index)))
+    (local.set $box (call $boxPtrOf (local.get $index)))
+    (local.set $flags (call $sceneFlags (local.get $nodePtr)))
+    (local.set $w (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_WIDTH))))))
+    (local.set $h (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_HEIGHT))))))
+    (call $sceneTransformMatrix (local.get $nodePtr) (local.get $w) (local.get $h) (local.get $target))
+    ;; The motion path, then the individual transforms.
+    (if (i32.or (i32.ne (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_MOTION_PATH))) (i32.const 0))
+          (i32.ne (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INDIVIDUAL_TRANSFORM))) (i32.const 0)))
+      (then
+        (global.set $resolvedXformA (f32.const 1)) (global.set $resolvedXformB (f32.const 0))
+        (global.set $resolvedXformC (f32.const 0)) (global.set $resolvedXformD (f32.const 1))
+        (global.set $resolvedXformE (f32.const 0)) (global.set $resolvedXformF (f32.const 0))
+        (if (i32.load (i32.add (local.get $nodePtr) (global.get $NODE_MOTION_PATH)))
+          (then (call $motionApply (local.get $nodePtr) (f32.demote_f64 (local.get $w)) (f32.demote_f64 (local.get $h)))))
+        (local.set $flat (i32.eqz (call $sceneIndividualDepth (local.get $nodePtr))))
+        (if (i32.and (local.get $flat) (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_INDIVIDUAL_TRANSFORM))))
+          (then (call $individualTransformApply (local.get $nodePtr) (f32.demote_f64 (local.get $w)) (f32.demote_f64 (local.get $h)))))
+        (call $scenePremultiply (local.get $target)
+          (f64.promote_f32 (global.get $resolvedXformA)) (f64.promote_f32 (global.get $resolvedXformB))
+          (f64.promote_f32 (global.get $resolvedXformC)) (f64.promote_f32 (global.get $resolvedXformD))
+          (f64.promote_f32 (global.get $resolvedXformE)) (f64.promote_f32 (global.get $resolvedXformF)))
+        (if (i32.eqz (local.get $flat)) (then (call $sceneIndividualApply (local.get $nodePtr) (local.get $w) (local.get $h) (local.get $target))))))
+    (call $sceneAbout (local.get $target)
+      (f64.add (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_X))))) (f64.mul (local.get $w) (f64.const 0.5)))
+      (f64.add (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_Y))))) (f64.mul (local.get $h) (f64.const 0.5))))
+    ;; The perspective of the DOM parent, about its origin in that box.
+    (if (i32.eqz (i32.and (local.get $flags) (global.get $SCENE_FLAG_PARENT_PERSPECTIVE))) (then (return)))
+    (local.set $parent (call $sceneDomParent (local.get $index)))
+    (if (i32.lt_s (local.get $parent) (i32.const 0)) (then (return)))
+    (local.set $nodePtr (call $nodePtrOf (local.get $parent)))
+    (local.set $depth (call $sceneField (local.get $nodePtr) (global.get $NODE_PERSPECTIVE)))
+    (if (i32.or (f64.lt (local.get $depth) (f64.const 0)) (i32.eqz (call $sceneTransformable (local.get $nodePtr)))) (then (return)))
+    ;; A length below 1px gives a depth of 1px (§8).
+    (local.set $depth (f64.max (f64.const 1) (local.get $depth)))
+    ;; A scroller moves its content under the origin: the bytes of a frame
+    ;; hold one place of the scroll only.
+    (if (i32.and (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS)))
+          (i32.or (global.get $FLAG_SCROLLABLE_OVERFLOW_X) (global.get $FLAG_SCROLLABLE_OVERFLOW_Y)))
+      (then (global.set $bytesScrollVariant (i32.const 1))))
+    (local.set $box (call $boxPtrOf (local.get $parent)))
+    (local.set $px (f64.add
+      (f64.add (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_X))))) (call $sceneField (local.get $nodePtr) (global.get $NODE_PERSPECTIVE_ORIGIN)))
+      (f64.mul (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_PERSPECTIVE_ORIGIN) (i32.const 8)))
+        (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_WIDTH))))))))
+    (local.set $py (f64.add
+      (f64.add (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_Y))))) (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_PERSPECTIVE_ORIGIN) (i32.const 4))))
+      (f64.mul (call $sceneField (local.get $nodePtr) (i32.add (global.get $NODE_PERSPECTIVE_ORIGIN) (i32.const 12)))
+        (f64.promote_f32 (call $luToPx (i32.load (i32.add (local.get $box) (global.get $BOX_HEIGHT))))))))
+    (call $scenePremultiply (local.get $target) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (f64.neg (local.get $px)) (f64.neg (local.get $py)))
+    (loop $columns
+      (local.set $box (i32.add (local.get $target) (local.get $column)))
+      (f64.store offset=96 (local.get $box) (f64.sub (f64.load offset=96 (local.get $box)) (f64.div (f64.load offset=64 (local.get $box)) (local.get $depth))))
+      (local.set $column (i32.add (local.get $column) (i32.const 8)))
+      (br_if $columns (i32.lt_u (local.get $column) (i32.const 32))))
+    (call $scenePremultiply (local.get $target) (f64.const 1) (f64.const 0) (f64.const 0) (f64.const 1) (local.get $px) (local.get $py)))
+
+  ;; The matrix of box $index to the space of the parent of its scene's
+  ;; root (§5, the accumulated 3D transformation matrix), valid until the
+  ;; next one. $sceneMatrixRoot is that root.
+  (global $sceneMatrixRoot (mut i32) (i32.const 0))
+  (func $sceneMatrix (param $index i32) (result i32)
+    (local $product i32) (local $next i32) (local $swap i32)
+    (local.set $product (call $sceneSlot (i32.const 0)))
+    (local.set $next (call $sceneSlot (i32.const 2)))
+    (call $sceneOwnMatrix (local.get $index) (local.get $product))
+    (block $done (loop $up
+      (br_if $done (i32.eqz (call $sceneExtends (local.get $index) (call $nodePtrOf (local.get $index)))))
+      (local.set $index (call $sceneDomParent (local.get $index)))
+      (call $sceneOwnMatrix (local.get $index) (call $sceneSlot (i32.const 1)))
+      (call $sceneMultiply (call $sceneSlot (i32.const 1)) (local.get $product) (local.get $next))
+      (local.set $swap (local.get $product)) (local.set $product (local.get $next)) (local.set $next (local.get $swap))
+      (br $up)))
+    (global.set $sceneMatrixRoot (local.get $index))
+    (local.get $product))
+
+  ;; The map of the plane of box $index to the space around it in
+  ;; $resolvedXform*, when a scene or a perspective gives it: 1, else 0.
+  ;; It is an affine when no point of the plane is nearer than another.
+  (func $sceneNodeMap (param $index i32) (param $nodePtr i32) (result i32)
+    (local $flags i32)
+    (local $individual i32)
+    (local.set $individual (call $sceneIndividualDepth (local.get $nodePtr)))
+    (if (i32.eqz (i32.or (global.get $sceneActive) (local.get $individual))) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.or (local.get $individual) (call $sceneListDepth (local.get $nodePtr)))) (then (return (i32.const 0))))
+    (call $scenePrepare)
+    (local.set $flags (call $sceneFlags (local.get $nodePtr)))
+    (if (i32.eqz (i32.or (local.get $individual)
+          (i32.or (i32.and (local.get $flags) (global.get $SCENE_FLAG_PARENT_PERSPECTIVE)) (call $sceneExtends (local.get $index) (local.get $nodePtr)))))
+      (then (return (i32.const 0))))
+    (call $sceneLoadMap (call $sceneMatrix (local.get $index)))
+    (i32.const 1))
+  (func $sceneLoadMap (param $matrix i32)
+    (local $scale f64) (local $g f64) (local $h f64) (local $i f64)
+    (local.set $g (f64.load offset=96 (local.get $matrix)))
+    (local.set $h (f64.load offset=104 (local.get $matrix)))
+    (local.set $i (f64.load offset=120 (local.get $matrix)))
+    (local.set $scale (f64.const 1))
+    (if (f64.gt (local.get $i) (f64.const 0))
+      (then
+        (local.set $scale (f64.div (f64.const 1) (local.get $i)))
+        (local.set $g (f64.mul (local.get $g) (local.get $scale)))
+        (local.set $h (f64.mul (local.get $h) (local.get $scale)))
+        (local.set $i (f64.const 1))
+        (if (i32.and (f64.lt (f64.abs (local.get $g)) (f64.const 1e-12)) (f64.lt (f64.abs (local.get $h)) (f64.const 1e-12)))
+          (then (local.set $g (f64.const 0)) (local.set $h (f64.const 0))))))
+    (global.set $resolvedXformA (f32.demote_f64 (f64.mul (local.get $scale) (f64.load (local.get $matrix)))))
+    (global.set $resolvedXformC (f32.demote_f64 (f64.mul (local.get $scale) (f64.load offset=8 (local.get $matrix)))))
+    (global.set $resolvedXformE (f32.demote_f64 (f64.mul (local.get $scale) (f64.load offset=24 (local.get $matrix)))))
+    (global.set $resolvedXformB (f32.demote_f64 (f64.mul (local.get $scale) (f64.load offset=32 (local.get $matrix)))))
+    (global.set $resolvedXformD (f32.demote_f64 (f64.mul (local.get $scale) (f64.load offset=40 (local.get $matrix)))))
+    (global.set $resolvedXformF (f32.demote_f64 (f64.mul (local.get $scale) (f64.load offset=56 (local.get $matrix)))))
+    (global.set $resolvedXformG (f32.demote_f64 (local.get $g)))
+    (global.set $resolvedXformH (f32.demote_f64 (local.get $h)))
+    (global.set $resolvedXformI (f32.demote_f64 (local.get $i))))
+
+  ;; The determinant of the columns $c0, $c1 and $c2 (byte offsets) of the
+  ;; rows $r0, $r1 and $r2 of $matrix.
+  (func $sceneMinor (param $matrix i32) (param $r0 i32) (param $r1 i32) (param $r2 i32) (param $c0 i32) (param $c1 i32) (param $c2 i32) (result f64)
+    (local.set $r0 (i32.add (local.get $matrix) (i32.shl (local.get $r0) (i32.const 5))))
+    (local.set $r1 (i32.add (local.get $matrix) (i32.shl (local.get $r1) (i32.const 5))))
+    (local.set $r2 (i32.add (local.get $matrix) (i32.shl (local.get $r2) (i32.const 5))))
+    (f64.add
+      (f64.sub
+        (f64.mul (f64.load (i32.add (local.get $r0) (local.get $c0))) (f64.sub
+          (f64.mul (f64.load (i32.add (local.get $r1) (local.get $c1))) (f64.load (i32.add (local.get $r2) (local.get $c2))))
+          (f64.mul (f64.load (i32.add (local.get $r1) (local.get $c2))) (f64.load (i32.add (local.get $r2) (local.get $c1))))))
+        (f64.mul (f64.load (i32.add (local.get $r0) (local.get $c1))) (f64.sub
+          (f64.mul (f64.load (i32.add (local.get $r1) (local.get $c0))) (f64.load (i32.add (local.get $r2) (local.get $c2))))
+          (f64.mul (f64.load (i32.add (local.get $r1) (local.get $c2))) (f64.load (i32.add (local.get $r2) (local.get $c0)))))))
+      (f64.mul (f64.load (i32.add (local.get $r0) (local.get $c2))) (f64.sub
+        (f64.mul (f64.load (i32.add (local.get $r1) (local.get $c0))) (f64.load (i32.add (local.get $r2) (local.get $c1))))
+        (f64.mul (f64.load (i32.add (local.get $r1) (local.get $c1))) (f64.load (i32.add (local.get $r2) (local.get $c0))))))))
+  (func $sceneDeterminant (param $matrix i32) (result f64)
+    (f64.sub
+      (f64.add
+        (f64.mul (f64.load (local.get $matrix)) (call $sceneMinor (local.get $matrix) (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 8) (i32.const 16) (i32.const 24)))
+        (f64.mul (f64.load offset=16 (local.get $matrix)) (call $sceneMinor (local.get $matrix) (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 0) (i32.const 8) (i32.const 24))))
+      (f64.add
+        (f64.mul (f64.load offset=8 (local.get $matrix)) (call $sceneMinor (local.get $matrix) (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 24)))
+        (f64.mul (f64.load offset=24 (local.get $matrix)) (call $sceneMinor (local.get $matrix) (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 0) (i32.const 8) (i32.const 16))))))
+  ;; Whether the matrix shows the back of the plane (§10): the entry 3, 3 of
+  ;; its inverse is negative. The entry of the matrix itself is not enough
+  ;; under a perspective (csswg-drafts#917).
+  (func $sceneMatrixShowsBack (param $matrix i32) (result i32)
+    (f64.lt
+      (f64.mul (call $sceneMinor (local.get $matrix) (i32.const 0) (i32.const 1) (i32.const 3) (i32.const 0) (i32.const 8) (i32.const 24))
+        (call $sceneDeterminant (local.get $matrix)))
+      (f64.const 0)))
+  ;; Whether backface-visibility: hidden hides box $index.
+  (func $sceneBackHidden (param $index i32) (param $nodePtr i32) (result i32)
+    (if (i32.eqz (global.get $sceneActive)) (then (return (i32.const 0))))
+    (if (i32.eqz (i32.and (call $sceneFlags (local.get $nodePtr)) (global.get $SCENE_FLAG_BACKFACE_HIDDEN))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $sceneTransformable (local.get $nodePtr))) (then (return (i32.const 0))))
+    (call $sceneMatrixShowsBack (call $sceneMatrix (local.get $index))))
+
+  ;; ---- Damage and overflow ----
+  ;; The transform around a box with a plane of its own is the one around
+  ;; the root of its scene: its damage entry takes that chain
+  ;; ($damageHandDown).
+  (func $sceneDamageChain (param $index i32) (param $nodePtr i32) (param $entry i32)
+    (local $root i32)
+    (if (i32.eqz (call $sceneHasPlane (local.get $index) (local.get $nodePtr))) (then (return)))
+    (local.set $root (call $damageNode (call $sceneRootOf (local.get $index))))
+    (i32.store offset=16 (local.get $entry) (i32.or (i32.and (i32.load offset=16 (local.get $entry)) (i32.const -5))
+      (i32.and (i32.load offset=16 (local.get $root)) (i32.const 4))))
+    (memory.copy (i32.add (local.get $entry) (i32.const 20)) (i32.add (local.get $root) (i32.const 20)) (i32.const 24))
+    (memory.copy (i32.add (local.get $entry) (i32.const 136)) (i32.add (local.get $root) (i32.const 136)) (i32.const 12)))
+
+  ;; The scrollable overflow of the planes of the scene in progress, in the
+  ;; space of the parent of its root (LayoutUnits; empty while the first is
+  ;; more than the third).
+  (global $sceneExtentMinX (mut i32) (i32.const 0x7FFFFFFF))
+  (global $sceneExtentMinY (mut i32) (i32.const 0x7FFFFFFF))
+  (global $sceneExtentMaxX (mut i32) (i32.const 0x80000000))
+  (global $sceneExtentMaxY (mut i32) (i32.const 0x80000000))
+  (func $sceneExtentClear
+    (global.set $sceneExtentMinX (i32.const 0x7FFFFFFF)) (global.set $sceneExtentMinY (i32.const 0x7FFFFFFF))
+    (global.set $sceneExtentMaxX (i32.const 0x80000000)) (global.set $sceneExtentMaxY (i32.const 0x80000000)))
+  ;; Clips the extents to the bounds of the overflow clip of box $index in
+  ;; the same space. A clip of one axis has no bounds there.
+  (func $sceneExtentClip (param $index i32) (param $nodePtr i32)
+    (local $flags i32) (local $radius f32) (local $x f32) (local $y f32) (local $w f32) (local $h f32)
+    (local $minX i32) (local $minY i32) (local $maxX i32) (local $maxY i32)
+    (local.set $flags (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_FLAGS))))
+    (if (i32.or (i32.eqz (i32.and (local.get $flags) (global.get $FLAG_CLIPS_OVERFLOW_X))) (i32.eqz (i32.and (local.get $flags) (global.get $FLAG_CLIPS_OVERFLOW_Y))))
+      (then (return)))
+    (call $computeOwnClipRect (local.get $index) (local.get $nodePtr))
+    (local.set $radius) (local.set $radius) (local.set $radius) (local.set $radius) (local.set $radius) (local.set $radius) (local.set $radius) (local.set $radius)
+    (local.set $h) (local.set $w) (local.set $y) (local.set $x)
+    (call $sceneLoadMap (call $sceneMatrix (local.get $index)))
+    (call $mappedExtentLu (call $pxToLu (local.get $x)) (call $pxToLu (local.get $y)) (call $pxToLu (f32.add (local.get $x) (local.get $w))) (call $pxToLu (f32.add (local.get $y) (local.get $h))))
+    (local.set $maxY) (local.set $maxX) (local.set $minY) (local.set $minX)
+    (global.set $sceneExtentMinX (call $maxI32 (global.get $sceneExtentMinX) (local.get $minX)))
+    (global.set $sceneExtentMinY (call $maxI32 (global.get $sceneExtentMinY) (local.get $minY)))
+    (global.set $sceneExtentMaxX (call $minI32 (global.get $sceneExtentMaxX) (local.get $maxX)))
+    (global.set $sceneExtentMaxY (call $minI32 (global.get $sceneExtentMaxY) (local.get $maxY)))
+    (if (i32.gt_s (global.get $sceneExtentMinY) (global.get $sceneExtentMaxY)) (then (call $sceneExtentClear))))
+  (func $sceneExtentAdd (param $minX i32) (param $minY i32) (param $maxX i32) (param $maxY i32)
+    (if (i32.gt_s (local.get $minX) (local.get $maxX)) (then (return)))
+    (if (i32.lt_s (local.get $minX) (global.get $sceneExtentMinX)) (then (global.set $sceneExtentMinX (local.get $minX))))
+    (if (i32.lt_s (local.get $minY) (global.get $sceneExtentMinY)) (then (global.set $sceneExtentMinY (local.get $minY))))
+    (if (i32.gt_s (local.get $maxX) (global.get $sceneExtentMaxX)) (then (global.set $sceneExtentMaxX (local.get $maxX))))
+    (if (i32.gt_s (local.get $maxY) (global.get $sceneExtentMaxY)) (then (global.set $sceneExtentMaxY (local.get $maxY)))))

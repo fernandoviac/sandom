@@ -21,7 +21,6 @@ import { createInlineStyleClass } from "./dom-bindings.generated.js";
 import { layoutConstant } from "../wasm/layout-table.js";
 import { withCustomElementReactions } from "./custom-elements.js";
 
-const CALLBACK_RECORD_ATTRIBUTES = layoutConstant("CALLBACK_RECORD_ATTRIBUTES");
 const STYLE_SET_PROPERTY = layoutConstant("STYLE_SET_PROPERTY");
 const STYLE_RESULT_NOTHING_REMOVED = layoutConstant("STYLE_RESULT_NOTHING_REMOVED");
 
@@ -279,6 +278,7 @@ class SDStyleRuntime {
       this._deliverMutation();
     }, this._element._domCore);
   }
+  // The style attribute names a font family, which the host discovers.
   _parseAttribute(source) {
     this._element._domCore.styleReplace(
       this._element._coreHandle,
@@ -288,19 +288,11 @@ class SDStyleRuntime {
       this._element.ownerDocument ?? null,
     );
     this._element._domCore.callbackRecords();
-    this._element._notifyMutation("style");
   }
-  // A CSSOM change of the declarations: the core synced the style
-  // attribute, and its record gives the attribute's old value.
+  // A CSSOM change of the declarations: the core synced the style attribute.
   _deliverMutation(property) {
-    const record = this._element._domCore.callbackRecords().find((entry) => entry.kind === CALLBACK_RECORD_ATTRIBUTES);
-    this._element._notifyMutation("style", property, {
-      type: "attributes",
-      target: this._element,
-      attributeName: "style",
-      attributeNamespace: null,
-      oldValue: record?.oldValue ?? null,
-    });
+    this._element._domCore.callbackRecords();
+    this._element._notifyMutation("style", property);
   }
   _set(name, value, priority, mode) {
     withCustomElementReactions(() => this._setDeclaration(name, value, priority, mode), this._element._domCore);
@@ -434,7 +426,10 @@ export function createStyle(element) {
       if (typeof prop === "string" && /^(0|[1-9]\d*)$/.test(prop)) {
         return Number(prop) < target.length;
       }
-      return prop in target;
+      // Every supported property is an IDL attribute in its camel-case,
+      // webkit-cased and dashed forms (CSSOM §6.7.1).
+      return prop in target ||
+        (typeof prop === "string" && !prop.startsWith("--") && supportsStyleProperty(prop));
     },
     ownKeys(target) {
       return [

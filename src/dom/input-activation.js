@@ -195,12 +195,12 @@ export function effectText(core, notification) {
 
 // Follows the hyperlink of a host effect notification (HTML "follow the
 // hyperlink"): the core gives the link and its URL, parsed against the
-// document base URL; the document runs a javascript: URL. Returns the
-// link and the URL.
+// document base URL; the document runs a javascript: URL, or navigates
+// through its host's handler. Returns the link and the URL.
 function followRunHyperlink(core, notification) {
   const link = core.wrapperFor(notification.target);
   const url = effectText(core, notification);
-  nodeMember(link, "ownerDocument")._scriptProcessing?.followURL(url);
+  nodeMember(link, "ownerDocument")._scriptProcessing?.followURL(link, url);
   return { link, url };
 }
 
@@ -235,7 +235,7 @@ export function executeNotification(core, notification, host) {
       controlValueEdited(target, Boolean(notification.a), Boolean(notification.b));
       host.valueEdited?.(notification);
     } else if (code === STATE.SELECTION_SET) {
-      controlSelectionSet(target, notification.a !== 0);
+      controlSelectionSet(target, notification.a !== 0, notification.b !== 0);
     } else if (code === STATE.DOCUMENT_SELECTION) {
       core.wrapperFor(notification.related).getSelection()._onChange(target);
     } else if (code === STATE.SCROLLED) {

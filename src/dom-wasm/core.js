@@ -143,8 +143,6 @@ const CALLBACK_FIELD_PREVIOUS = layoutConstant("CALLBACK_FIELD_PREVIOUS");
 const CALLBACK_FIELD_NEXT = layoutConstant("CALLBACK_FIELD_NEXT");
 const CALLBACK_FIELD_NAME_POINTER = layoutConstant("CALLBACK_FIELD_NAME_POINTER");
 const CALLBACK_FIELD_NAME_LENGTH = layoutConstant("CALLBACK_FIELD_NAME_LENGTH");
-const CALLBACK_FIELD_OLD_VALUE_POINTER = layoutConstant("CALLBACK_FIELD_OLD_VALUE_POINTER");
-const CALLBACK_FIELD_OLD_VALUE_LENGTH = layoutConstant("CALLBACK_FIELD_OLD_VALUE_LENGTH");
 const CALLBACK_FLAG_OLD_VALUE_ABSENT = layoutConstant("CALLBACK_FLAG_OLD_VALUE_ABSENT");
 const CALLBACK_FLAG_MOVED = layoutConstant("CALLBACK_FLAG_MOVED");
 const CALLBACK_NOTIFY_NONE = layoutConstant("CALLBACK_NOTIFY_NONE");
@@ -388,6 +386,14 @@ export class CoreOutput {
   get byteLength() {
     this.#check();
     return this.#length;
+  }
+
+  // The memory, for a loop that reads many fields and runs no core
+  // operation: checked here and not at each read. The offsets are from
+  // `pointer`.
+  view() {
+    this.#check();
+    return this.#operations.dataView();
   }
 
   getUint8(offset) {
@@ -676,6 +682,7 @@ export class DomCore {
     // HTML "processing the backup element queue" flag.
     this.backupReactionsQueued = false;
     this.selectionDocumentEpochRegister = instance.exports.selection_document_epoch_value;
+    this.windowNamesEpochRegister = instance.exports.window_names_epoch_value;
     this.callbackRecordSize = instance.exports.callback_record_size();
     // The DOMString transport (dom-string-transport.js): lossless for lone
     // surrogates, equal to UTF-8 for well-formed text.
@@ -1018,6 +1025,44 @@ export class DomCore {
     }
   }
 
+  // The documents whose window names a realm shows, each with the function
+  // that takes a name and whether an element has it
+  // (core/dom/window-names.watpart), and the epoch that they have.
+  windowNames = new Map();
+  windowNamesEpoch = 0;
+
+  trackWindowNames(document, change) {
+    this.status("window_names_track", document);
+    this.windowNames.set(document, change);
+    this.syncWindowNames();
+  }
+
+  releaseWindowNames(document) {
+    if (!this.windowNames.delete(document)) return;
+    this.status("window_names_release", document);
+  }
+
+  // Gives each tracked document the names that began or ended. Every
+  // operation that delivers its callback records calls this
+  // (callbackRecords), and every run of the parser, which has none, so a
+  // script finds the names of the tree it reads.
+  syncWindowNames() {
+    const epoch = this.windowNamesEpochRegister.value;
+    if (epoch === this.windowNamesEpoch) return;
+    this.windowNamesEpoch = epoch;
+    for (const [document, change] of this.windowNames) {
+      const count = this.status("window_names_changes", document);
+      if (count === 0) continue;
+      const bytes = this.outputBytes("window_names_changes");
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let index = 0, at = 0; index < count; index += 1) {
+        const length = view.getUint32(at + 4, true);
+        change(this.decoder.decode(bytes.subarray(at + 8, at + 8 + length)), view.getUint32(at, true) !== 0);
+        at += 8 + length;
+      }
+    }
+  }
+
   forgetSelectionRecord(handle) {
     this.selectionRecords.delete(handle);
   }
@@ -1116,11 +1161,17 @@ export class DomCore {
   }
 
   htmlParserEnd(parser) {
-    return this.status("html_parser_end", parser);
+    const result = this.status("html_parser_end", parser);
+    this.syncWindowNames();
+    return result;
   }
 
   htmlParserRun(parser, toInsertionPoint) {
-    return this.status("html_parser_run", parser, toInsertionPoint ? 1 : 0);
+    const result = this.status("html_parser_run", parser, toInsertionPoint ? 1 : 0);
+    this.syncWindowNames();
+    // The insertions of the parser can be records of an observer.
+    mutationObserverScheduler?.(this);
+    return result;
   }
 
   htmlParserScript(parser) {
@@ -1647,6 +1698,8 @@ export class DomCore {
     const entries = this.finalizerRegistrations.get(handle);
     if (!entries?.delete(entry)) return;
     if (this.wrapperByHandle.get(handle) === entry.reference) this.wrapperByHandle.delete(handle);
+    const cache = this.wrapperCaches.get(this.handle("node_owner_document", handle));
+    if (cache?.get(handle) === entry.reference) cache.delete(handle);
     if (entries.size === 0) {
       this.finalizerRegistrations.delete(handle);
       this.nodeTypes.delete(handle);
@@ -2255,7 +2308,7 @@ export class DomCore {
     // The environment is core state that only this operation sets: an
     // unchanged environment is not set again.
     const values = [
-      environment.viewportWidth, environment.viewportHeight, String(environment.mediaType),
+      environment.viewportWidth, environment.viewportHeight, environment.resolution ?? 1, String(environment.mediaType),
       String(environment.colorScheme), environment.reducedMotion ? 1 : 0, String(environment.colorGamut),
       String(environment.dynamicRange), String(environment.hoverCapability), String(environment.pointerAccuracy),
       String(environment.scrollbarStyle), String(environment.forcedColors ?? "none"),
@@ -2267,6 +2320,7 @@ export class DomCore {
       "media_environment_set",
       environment.viewportWidth,
       environment.viewportHeight,
+      environment.resolution ?? 1,
       ...this.input(String(environment.mediaType)),
       ...this.input(String(environment.colorScheme)),
       environment.reducedMotion ? 1 : 0,
@@ -3252,11 +3306,11 @@ export class DomCore {
     const changedSubtrees = new Set();
     if (count !== 0) {
       const recordSize = this.callbackRecordSize;
-      const view = this.output("callback_records_export");
+      const output = this.output("callback_records_export");
+      const view = output.view();
+      const base = output.pointer;
       for (let index = 0; index < count; index += 1) {
-        const offset = index * recordSize;
-        const text = (pointerField, lengthField) =>
-          view.memoryText(this.decoder, view.getUint32(offset + pointerField, true), view.getUint32(offset + lengthField, true));
+        const offset = base + index * recordSize;
         const flags = view.getUint32(offset + CALLBACK_FIELD_FLAGS, true);
         const kind = view.getUint32(offset + CALLBACK_FIELD_KIND, true);
         const relatedA = view.getBigUint64(offset + CALLBACK_FIELD_RELATED_A, true);
@@ -3265,6 +3319,7 @@ export class DomCore {
           if (relatedA !== 0n) changedSubtrees.add(relatedA);
           if (relatedB !== 0n) changedSubtrees.add(relatedB);
         }
+        const name = view.getUint32(offset + CALLBACK_FIELD_NAME_POINTER, true);
         records.push({
           kind,
           effects: view.getUint32(offset + CALLBACK_FIELD_EFFECTS, true),
@@ -3274,10 +3329,8 @@ export class DomCore {
           relatedB,
           previous: view.getBigUint64(offset + CALLBACK_FIELD_PREVIOUS, true),
           next: view.getBigUint64(offset + CALLBACK_FIELD_NEXT, true),
-          name: text(CALLBACK_FIELD_NAME_POINTER, CALLBACK_FIELD_NAME_LENGTH),
-          oldValue: (flags & CALLBACK_FLAG_OLD_VALUE_ABSENT) !== 0
-            ? null
-            : text(CALLBACK_FIELD_OLD_VALUE_POINTER, CALLBACK_FIELD_OLD_VALUE_LENGTH),
+          name: this.decoder.decode(new Uint8Array(view.buffer, name, view.getUint32(offset + CALLBACK_FIELD_NAME_LENGTH, true))),
+          hadValue: (flags & CALLBACK_FLAG_OLD_VALUE_ABSENT) === 0,
         });
       }
     }
@@ -3335,6 +3388,7 @@ export class DomCore {
     }
     // An adoption can carry a Range's boundary into another document.
     this.syncSelectionDocuments();
+    this.syncWindowNames();
     return records;
   }
 

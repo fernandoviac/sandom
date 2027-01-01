@@ -375,12 +375,42 @@
   (func $cssParseNumber (param $p i32) (param $length i32) (result f64)
     (call $cssParseNumberShifted (local.get $p) (local.get $length) (i32.const 0)))
 
+  ;; The same for a number without an exponent, of at most 15 significant
+  ;; digits and at most 22 decimal places after the shift: the digits and the
+  ;; power of ten are exact, so one operation rounds once. Any other number
+  ;; gives NaN.
+  (func $cssShortNumber (param $p i32) (param $length i32) (param $shift i32) (result f64)
+    (local $end i32) (local $byte i32) (local $negative i32) (local $fraction i32) (local $digits i32) (local $mantissa i64) (local $v f64)
+    (local.set $end (i32.add (local.get $p) (local.get $length)))
+    (local.set $byte (i32.load8_u (local.get $p)))
+    (if (i32.or (i32.eq (local.get $byte) (i32.const 43)) (i32.eq (local.get $byte) (i32.const 45)))
+      (then (local.set $negative (i32.eq (local.get $byte) (i32.const 45))) (local.set $p (i32.add (local.get $p) (i32.const 1)))))
+    (block $read (loop $bytes
+      (br_if $read (i32.ge_u (local.get $p) (local.get $end)))
+      (local.set $byte (i32.load8_u (local.get $p)))
+      (if (i32.eq (local.get $byte) (i32.const 46))
+        (then (local.set $fraction (i32.const 1)))
+        (else
+          (local.set $byte (i32.sub (local.get $byte) (i32.const 48)))
+          (if (i32.gt_u (local.get $byte) (i32.const 9)) (then (return (f64.const nan))))
+          (local.set $shift (i32.sub (local.get $shift) (local.get $fraction)))
+          (local.set $mantissa (i64.add (i64.mul (local.get $mantissa) (i64.const 10)) (i64.extend_i32_u (local.get $byte))))
+          (local.set $digits (i32.add (local.get $digits) (i64.ne (local.get $mantissa) (i64.const 0))))
+          (if (i32.gt_u (local.get $digits) (i32.const 15)) (then (return (f64.const nan))))))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br $bytes)))
+    (if (i32.gt_u (i32.add (local.get $shift) (i32.const 22)) (i32.const 44)) (then (return (f64.const nan))))
+    (local.set $v (call $cssScaleByPowerOfTen (f64.convert_i64_u (local.get $mantissa)) (local.get $shift)))
+    (if (result f64) (local.get $negative) (then (f64.neg (local.get $v))) (else (local.get $v))))
+
   ;; The number times ten to the power $shift, rounded once: a percentage
   ;; as its fraction ($shift -2) is the decimal it writes, 33.3% 0.333.
   (func $cssParseNumberShifted (param $p i32) (param $length i32) (param $shift i32) (result f64)
     (local $end i32) (local $a i32) (local $b i32) (local $negative i32)
     (local $byte i32) (local $fraction i32) (local $scale i32) (local $digits i32)
     (local $started i32) (local $sticky i32) (local $exponent i32) (local $expNegative i32) (local $v f64)
+    (local.set $v (call $cssShortNumber (local.get $p) (local.get $length) (local.get $shift)))
+    (if (f64.eq (local.get $v) (local.get $v)) (then (return (local.get $v))))
     (call $cssNumberInit)
     (local.set $a (global.get $cssNumberScratch))
     (local.set $b (i32.add (local.get $a) (i32.const 1032)))

@@ -161,22 +161,26 @@ export async function textPositionTruthDiff({ displayList, resolveFontBytes }) {
     // fragment's glyphs take their context (contextual alternates, kerning
     // into the next line) from it. Shape the whole text and keep the
     // fragment's clusters.
+    // The marker of a truncated line is a run of its own: its clusters name
+    // no source, and it has no added spacing.
+    const marker = command.clusters.every((cluster) => cluster.end === 0);
+    const sourceText = marker ? ELLIPSIS : command.sourceText;
     const clusterStart = Math.min(...command.clusters.map((cluster) => cluster.start));
-    const clusterEnd = Math.max(...command.clusters.map((cluster) => cluster.end));
+    const clusterEnd = marker ? Infinity : Math.max(...command.clusters.map((cluster) => cluster.end));
     const shape = async (features) => {
-      const shaped = await shapeFontText(fontBytes, command.sourceText, command.fontSize, { variations, features, unitScale: FONT_UNIT_SUBDIVISION });
+      const shaped = await shapeFontText(fontBytes, sourceText, command.fontSize, { variations, features, unitScale: FONT_UNIT_SUBDIVISION });
       return { ...shaped, glyphs: shaped.glyphs.filter((glyph) => glyph.cl >= clusterStart && glyph.cl < clusterEnd) };
     };
     const kerned = await shape(command.features);
     const unkerned = await shape([...command.features, ["kern", 0], ["curs", 0]]);
     const shapedIds = kerned.glyphs.map((glyph) => glyph.g);
-    // A run truncated by text-overflow: ellipsis holds a prefix of its
+    // A text leaf truncated by text-overflow: ellipsis holds a prefix of its
     // shaped glyphs and then the marker, which is shaped alone and starts
     // at the prefix's width ceiled to a LayoutUnit (Blink's LineTruncator).
     const markerId = command.text.endsWith(ELLIPSIS)
       ? (await shapeFontText(fontBytes, ELLIPSIS, command.fontSize, { variations, unitScale: FONT_UNIT_SUBDIVISION })).glyphs[0].g
       : -1;
-    const sourceBytes = new TextEncoder().encode(command.sourceText);
+    const sourceBytes = new TextEncoder().encode(sourceText);
     const records = new Float64Array(command.glyphIds.length * RUN.FIELDS);
     for (let index = 0; index < command.glyphIds.length; index++) {
       const record = index * RUN.FIELDS;
@@ -197,7 +201,7 @@ export async function textPositionTruthDiff({ displayList, resolveFontBytes }) {
     throwCheck(check, match < 0 ? -match : 0, "", label, JSON.stringify(shapedIds), JSON.stringify(command.glyphIds));
     reference.instance(fontBytes, coordinates, label);
     reference.run(fontBytes, label, records);
-    const failed = reference.exports.run_check(command.fontSize, command.letterSpacing ?? 0, match);
+    const failed = reference.exports.run_check(command.fontSize, marker ? 0 : command.letterSpacing ?? 0, match);
     if (failed === RUN.UNMAPPED_GLYPH) throw unmappedGlyphError(reference.exports.failed_glyph(), label);
     const upem = reference.exports.units_per_em();
     throwCheck(check, check.units_per_em_check(command.unitsPerEm, upem), "", label, command.unitsPerEm, upem);

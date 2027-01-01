@@ -76,6 +76,8 @@ export class SandomViewport {
     this._effectiveLeft = 0;
     this._effectiveTop = 0;
     this._surface = null;
+    // Hears each new size and scale while no surface draws the viewport.
+    this._resizedWithoutSurface = null;
   }
 
   get density() { return this._density ?? this.deviceScale; }
@@ -112,7 +114,8 @@ export class SandomViewport {
     this.height = Number(height);
     this.deviceScale = Number(deviceScale);
     this._density = density === null ? null : Number(density);
-    this._surface?._recordViewportResize(previous);
+    if (this._surface) this._surface._recordViewportResize(previous);
+    else this._resizedWithoutSurface?.();
   }
 
   addEventListener(type, callback, options) { addSandomEventListener(this, type, callback, options); }

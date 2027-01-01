@@ -1,9 +1,17 @@
+import { releaseHeldLayout } from "./live-geometry.js";
+
 // The release of what a document holds, for each owner of a document: the
 // prepared document of a session (prepared-document.js) and the DOM of
 // createSandomDOM (sandom-dom.js). Each step runs although an earlier step
 // failed; the failures leave together.
 export async function releaseDocument(document) {
   const errors = [];
+  // The layout that the document holds for its getters.
+  try {
+    releaseHeldLayout(document);
+  } catch (error) {
+    errors.push(error);
+  }
   // The document's scripts stop, and its window bindings leave the
   // realm that holds them.
   try {

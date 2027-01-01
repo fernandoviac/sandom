@@ -121,6 +121,7 @@
   (global $LB_STYLE_KEEP_ALL i32 (i32.const 0x80))
   (global $LB_STYLE_LOOSE i32 (i32.const 0x100))
   (global $LB_STYLE_ANYWHERE i32 (i32.const 0x200))
+  (global $LB_STYLE_NO_HYPHENS i32 (i32.const 0x400))
   ;; The style of an atomic inline's position.
   (global $LB_STYLE_ATOMIC i32 (i32.const 0xFFFF))
 
@@ -813,9 +814,9 @@
       (then (return (global.get $LB_PROHIBITED))))
     (if (i32.or (i32.eq (local.get $last) (i32.const 0x09)) (i32.eq (local.get $last) (i32.const 0x0A)))
       (then (return (global.get $LB_ALLOWED))))
-    ;; Sandom draws no hyphen at a soft hyphen, so it breaks there as Blink
-    ;; does with hyphens: none: never.
-    (if (i32.eq (local.get $last) (i32.const 0xAD)) (then (return (global.get $LB_PROHIBITED))))
+    ;; hyphens: none allows no break after a soft hyphen.
+    (if (i32.and (i32.eq (local.get $last) (i32.const 0xAD)) (i32.ne (i32.const 0) (i32.and (local.get $style) (global.get $LB_STYLE_NO_HYPHENS))))
+      (then (return (global.get $LB_PROHIBITED))))
     ;; line-break: anywhere: between any two units (LB9).
     (if (i32.and (local.get $style) (global.get $LB_STYLE_ANYWHERE))
       (then
@@ -919,6 +920,8 @@
       (then (local.set $style (i32.or (local.get $style) (global.get $LB_STYLE_BREAK_ALL)))))
     (if (i32.and (local.get $value) (global.get $WORD_BREAK_KEEP_ALL))
       (then (local.set $style (i32.or (local.get $style) (global.get $LB_STYLE_KEEP_ALL)))))
+    (if (i32.and (call $softHyphenStyle (local.get $nodePtr)) (global.get $HYPHENATION_NONE))
+      (then (local.set $style (i32.or (local.get $style) (global.get $LB_STYLE_NO_HYPHENS)))))
     (local.get $style))
 
   (func $lineBreakEmit (param $pointer i32) (param $style i32)
@@ -1125,7 +1128,7 @@
   (func $lineBreakApplyFlags (param $nodePtr i32) (param $runPtr i32) (param $glyphOffset i32) (param $glyphCount i32)
     (local $textOffset i32) (local $textLength i32) (local $contentLength i32) (local $standalone i32)
     (local $poolPtr i32) (local $i i32) (local $cluster i32) (local $nextCluster i32) (local $offset i32)
-    (local $flags i32) (local $behavior i32) (local $srcByte i32) (local $isSpace i32) (local $source i32)
+    (local $flags i32) (local $behavior i32) (local $srcByte i32) (local $isSpace i32) (local $source i32) (local $softHyphens i32)
     (local.set $textOffset (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_OFFSET))))
     (local.set $textLength (i32.load (i32.add (local.get $runPtr) (global.get $TEXT_RUN_OFFSET_TEXT_LENGTH))))
     (local.set $contentLength (call $bidiTextLength (local.get $runPtr)))
@@ -1170,6 +1173,12 @@
               (then (if (i32.ne (call $lineBreakOpportunityAt (local.get $offset) (local.get $contentLength)) (global.get $LB_PROHIBITED))
                 (then (local.set $flags (global.get $SHAPED_GLYPH_FLAG_BREAK_AFTER))))))
             (br $sloop)))))
+      ;; A soft hyphen, whose last byte ends its cluster, starts hidden.
+      (if (i32.eq (local.get $srcByte) (i32.const 0xAD))
+        (then (if (call $softHyphenGlyph (local.get $runPtr) (local.get $poolPtr))
+          (then
+            (local.set $softHyphens (i32.const 1))
+            (call $softHyphenHide (local.get $nodePtr) (local.get $poolPtr))))))
       ;; A space breaks after it even at the end of the content, and a
       ;; collapsible one hangs at a line end.
       (if (local.get $isSpace)
@@ -1218,6 +1227,7 @@
       (local.set $poolPtr (i32.add (local.get $poolPtr) (global.get $SHAPED_GLYPH_ENTRY_SIZE)))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $floop)))
+    (call $softHyphenRunMark (local.get $runPtr) (local.get $softHyphens))
     (if (i32.and (local.get $standalone) (i32.ne (global.get $lineBreakContent) (i32.const 0)))
       (then
         (call $hb_free (global.get $lineBreakContent))

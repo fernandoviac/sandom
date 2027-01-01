@@ -287,6 +287,7 @@ const CLIP_ENTRY_PATH = Object.freeze(Object.fromEntries(["INDEX", "SCALE", "X_M
 const PAGE_FRAGMENT_NODE = layoutConstant("PAGE_FRAGMENT_NODE");
 const PAGE_FRAGMENT_PAGE = layoutConstant("PAGE_FRAGMENT_PAGE");
 const PAGE_FRAGMENT_BOX = layoutConstant("PAGE_FRAGMENT_BOX");
+const PAGE_FRAGMENT_PART = layoutConstant("PAGE_FRAGMENT_PART");
 const FONT_REQUEST_CSS_FAMILY = layoutConstant("FONT_REQUEST_CSS_FAMILY");
 const F32 = Float32Array.BYTES_PER_ELEMENT;
 
@@ -1292,10 +1293,14 @@ export async function createSceneRendererRuntime({
   // width and height: the pixels; naturalWidth and naturalHeight: the size
   // that layout reads, which differs for an SVG image rastered above one
   // device pixel per CSS pixel or with a zero natural dimension.
+  // file: the bytes of the raster image file that decodes to the
+  // descriptor, for a frame recorder that carries the file instead of its
+  // pixels, or null for pixels that no file holds.
   function registeredImageEntry(
     descriptor,
     naturalWidth = descriptor.width,
     naturalHeight = descriptor.height,
+    file = null,
   ) {
     const resolved = prepareImageProfile(descriptor);
     return {
@@ -1304,6 +1309,7 @@ export async function createSceneRendererRuntime({
       naturalWidth,
       naturalHeight,
       descriptor: resolved,
+      file,
       // Degraded-backend flattening, derived once on first request; the
       // WebGPU path never touches it. An ICC-resolved descriptor (linear
       // XYZ D65 float32, built above) flattens here directly - the same
@@ -1358,7 +1364,9 @@ export async function createSceneRendererRuntime({
       }
       return undecodableImage(locator, error.cause ?? error, resource.mediaType ?? null);
     }
-    if (decoded.kind === "raster") return registeredImageEntry(decoded.descriptor);
+    if (decoded.kind === "raster") {
+      return registeredImageEntry(decoded.descriptor, decoded.naturalWidth, decoded.naturalHeight, resource.bytes);
+    }
     return svgImageEntry(decoded, locator);
   }
 
@@ -1513,7 +1521,8 @@ export async function createSceneRendererRuntime({
   //
   // A frame with a recorder (onRasterPlan) also gives each such index the
   // drawing of its variant (svgImageDrawing), and returns the drawings by
-  // image index. Without `drawsPixels` (a plan-only render context), the
+  // image index, with the recorded content of each iframe
+  // (dom/frame-content.js). Without `drawsPixels` (a plan-only render context), the
   // entry of each index is the drawing's entry without pixels
   // (svgImageDrawingEntry), and no raster is made.
   async function selectSvgImageRasters(drawnImages, density, svgImageTimings, recorder = null, drawsPixels = true) {
@@ -1521,6 +1530,10 @@ export async function createSceneRendererRuntime({
     const drawn = [];
     for (const { imageIndex, baseIndex, concrete } of drawnImages) {
       const base = imagePixelsByIndex.get(baseIndex);
+      // The content of an iframe has no natural dimensions, and draws its
+      // one bitmap at each size.
+      if (base?.kind === "canvas" && imageIndex !== baseIndex) imagePixelsByIndex.set(imageIndex, base);
+      if (recorder !== null && base?.recorded) drawn.push({ imageIndex, drawing: { drawing: base.recorded } });
       if (base?.svg === undefined) continue;
       const current = imagePixelsByIndex.get(imageIndex);
       const viewport = svgImageViewport(base.svg.decoded, base.defaultSized ? concrete : null);
@@ -2399,7 +2412,9 @@ export async function createSceneRendererRuntime({
   // page shown (the requested one, or the last page when the document is
   // shorter) and the scene indices of the nodes on other pages. A count
   // also records each scene node's fragments (pagedLayoutRecord.nodeFragments:
-  // per node, null or [{ page, rect, content }] in page order).
+  // per node, null or [{ page, rect, content, parts }] in page order; `parts`
+  // is null, or the rect of each part of a box that is on two or more lines
+  // or in two or more columns of the page).
   function emitPageCommands(scene, nodes, page, writeOwner) {
     const rowGeneration = engine.exports.layout_rows_generation(nodes.length) >>> 0;
     const pageKey = [
@@ -2430,10 +2445,11 @@ export async function createSceneRendererRuntime({
         if (engineIndex >= 0) sceneIndexOfEngineNode[engineIndex] = sceneIndex;
       }
       const unit = (offset) => view.getInt32(offset, true) / LAYOUT_UNIT;
-      pageCount = 0;
+      // The fragment records of each page: page_revisit has a page laid out
+      // again, whose later records replace its first ones.
+      const fragmentRanges = [];
       engine.exports.page_begin(page.height);
-      do {
-        const index = pages.length;
+      const describePage = (index) => {
         const nameId = engine.exports.page_name();
         // The page groups the page is in (CSS Generated Content for Paged
         // Media 3, 3.2), outermost first: each group's name and the page's
@@ -2459,39 +2475,48 @@ export async function createSceneRendererRuntime({
           margin: { top: 0, right: 0, bottom: 0, left: 0 },
           area: { x: 0, y: 0, width: scene.width, height: page.height },
         };
-        pages.push({ ...description, box });
+        return { ...description, box };
+      };
+      do {
+        const index = engine.exports.page_index();
+        const { box } = pages[index] ??= describePage(index);
         engine.exports.page_set_block_size(box.area.height);
         engine.exports.page_set_box(box.width, box.height, box.margin.top, box.margin.right, box.margin.bottom, box.margin.left);
         engine.exports.layout(nodes.length, box.area.width, box.area.height);
+        const firstFragment = engine.exports.page_fragment_count();
         engine.exports.page_write_fragments(nodes.length);
-        pageCount++;
-      } while (engine.exports.page_advance());
+        fragmentRanges[index] = [firstFragment, engine.exports.page_fragment_count()];
+      } while (engine.exports.page_advance() || engine.exports.page_revisit());
+      pageCount = pages.length;
       const fragmentSize = engine.exports.page_fragment_size();
       const fragmentBase = engine.exports.page_fragment_base();
-      const fragmentCount = engine.exports.page_fragment_count();
-      for (let fragment = 0; fragment < fragmentCount; fragment++) {
+      for (const [first, end] of fragmentRanges) for (let fragment = first; fragment < end; fragment++) {
         const record = fragmentBase + fragment * fragmentSize;
         const sceneIndex = sceneIndexOfEngineNode[view.getUint32(record + PAGE_FRAGMENT_NODE, true)];
         if (sceneIndex < 0) continue;
         const boxBase = record + PAGE_FRAGMENT_BOX;
-        (nodeFragments[sceneIndex] ??= []).push(Object.freeze({
+        const rect = Object.freeze({
+          x: unit(boxBase + BOX_OFFSET_X),
+          y: unit(boxBase + BOX_OFFSET_Y),
+          width: unit(boxBase + BOX_OFFSET_WIDTH),
+          height: unit(boxBase + BOX_OFFSET_HEIGHT),
+        });
+        if (view.getUint32(record + PAGE_FRAGMENT_PART, true) !== 0) {
+          // The records of a box's parts follow the record of the box.
+          (nodeFragments[sceneIndex].at(-1).parts ??= []).push(rect);
+          continue;
+        }
+        (nodeFragments[sceneIndex] ??= []).push({
           page: view.getUint32(record + PAGE_FRAGMENT_PAGE, true),
-          rect: Object.freeze({
-            x: unit(boxBase + BOX_OFFSET_X),
-            y: unit(boxBase + BOX_OFFSET_Y),
-            width: unit(boxBase + BOX_OFFSET_WIDTH),
-            height: unit(boxBase + BOX_OFFSET_HEIGHT),
-          }),
+          rect,
+          parts: null,
           content: Object.freeze({
             x: unit(boxBase + BOX_OFFSET_CONTENT_X),
             y: unit(boxBase + BOX_OFFSET_CONTENT_Y),
             width: unit(boxBase + BOX_OFFSET_CONTENT_W),
             height: unit(boxBase + BOX_OFFSET_CONTENT_H),
           }),
-        }));
-      }
-      for (const fragments of nodeFragments) {
-        if (fragments !== null) Object.freeze(fragments);
+        });
       }
       pagedLayoutRecord = { key: pageKey, count: pageCount, pages, nodeFragments, serial: engine.exports.page_record_serial() };
     }

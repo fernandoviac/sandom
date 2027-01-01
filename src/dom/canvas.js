@@ -4,6 +4,7 @@ import { blankCommandList, canvasFrameSource } from "./canvas-gpu-binding.js";
 // WebGPU's constants come from the facade: a server runtime without WebGPU
 // lacks them as globals.
 import { GPUBufferUsage, GPUMapMode, GPUTextureUsage, isGpuThreadDevice } from "./webgpu-facade.js";
+import { leaveComponentCode } from "./component-code.js";
 import { getDefaultGpu } from "../gpu-thread.js";
 import { isWebgl2Device } from "../webgl2-device.js";
 import { layoutConstant } from "../wasm/layout-table.js";
@@ -620,7 +621,7 @@ export class SandomGPUCanvasContext {
         const commandBuffer = encoder.finish();
         submitted = true;
         frame.device.queue.submit([commandBuffer]);
-        await availableSlot.buffer.mapAsync(GPUMapMode.READ);
+        await leaveComponentCode(() => availableSlot.buffer.mapAsync(GPUMapMode.READ));
         completed = true;
         const mapped = new Uint8Array(availableSlot.buffer.getMappedRange());
         const tightBytes = new Uint8Array(

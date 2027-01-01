@@ -154,10 +154,10 @@
     (local $link i32) (local $next i32)
     (if (i32.eqz (global.get $imageVariantNextOf)) (then
       (if (i32.eqz (local.get $allocate)) (then (return (i32.const -1))))
-      (global.set $imageVariantBaseOf (call $allocate (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 4))))
-      (global.set $imageVariantNextOf (call $allocate (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 4))))
-      (memory.fill (global.get $imageVariantBaseOf) (i32.const 0) (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 4)))
-      (memory.fill (global.get $imageVariantNextOf) (i32.const 0) (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 4)))))
+      (global.set $imageVariantBaseOf (call $imageArrayGrown (i32.const 0) (i32.const 0)
+        (i32.shl (global.get $renderer_engine_IMAGE_TABLE_CAPACITY) (i32.const 2))))
+      (global.set $imageVariantNextOf (call $imageArrayGrown (i32.const 0) (i32.const 0)
+        (i32.shl (global.get $renderer_engine_IMAGE_TABLE_CAPACITY) (i32.const 2))))))
     (local.set $link (i32.add (global.get $imageVariantNextOf) (i32.shl (local.get $index) (i32.const 2))))
     (local.set $next (i32.load (local.get $link)))
     (if (local.get $next) (then (return (i32.sub (local.get $next) (i32.const 1)))))
@@ -168,6 +168,31 @@
     (i32.store (i32.add (global.get $imageVariantBaseOf) (i32.shl (local.get $next) (i32.const 2)))
       (i32.add (local.get $base) (i32.const 1)))
     (local.get $next))
+
+  ;; A zeroed array of $bytes with the $oldBytes of $old, which it replaces.
+  (func $imageArrayGrown (param $old i32) (param $oldBytes i32) (param $bytes i32) (result i32)
+    (local $grown i32)
+    (local.set $grown (call $allocate (local.get $bytes)))
+    (if (local.get $old) (then
+      (memory.copy (local.get $grown) (local.get $old) (local.get $oldBytes))
+      (call $free (local.get $old))))
+    (memory.fill (i32.add (local.get $grown) (local.get $oldBytes)) (i32.const 0) (i32.sub (local.get $bytes) (local.get $oldBytes)))
+    (local.get $grown))
+  ;; Makes $count image indices available: the engine's image table and the
+  ;; arrays of one entry per index grow together. 0 past the table's
+  ;; maximum.
+  (func $imageIndicesReserve (param $count i32) (result i32)
+    (local $old i32) (local $new i32)
+    (local.set $old (i32.shl (global.get $renderer_engine_IMAGE_TABLE_CAPACITY) (i32.const 2)))
+    (if (i32.eqz (call $renderer_engine_imageTableEnsure (local.get $count))) (then (return (i32.const 0))))
+    (local.set $new (i32.shl (global.get $renderer_engine_IMAGE_TABLE_CAPACITY) (i32.const 2)))
+    (if (i32.eq (local.get $old) (local.get $new)) (then (return (i32.const 1))))
+    (if (global.get $imageVariantNextOf) (then
+      (global.set $imageVariantBaseOf (call $imageArrayGrown (global.get $imageVariantBaseOf) (local.get $old) (local.get $new)))
+      (global.set $imageVariantNextOf (call $imageArrayGrown (global.get $imageVariantNextOf) (local.get $old) (local.get $new)))))
+    (if (global.get $imageIndexFree) (then
+      (global.set $imageIndexFree (call $imageArrayGrown (global.get $imageIndexFree) (local.get $old) (local.get $new)))))
+    (i32.const 1))
 
   ;; Sets the IMAGE_TABLE overflow error for a need of $needed indices.
   (func $imageTableOverflow (param $needed i32)
@@ -185,7 +210,8 @@
       (i32.store (local.get $link) (i32.const 0))
       (if (local.get $next) (then (call $imageIndexRelease (i32.sub (local.get $next) (i32.const 1)))))))
     (if (i32.eqz (global.get $imageIndexFree)) (then
-      (global.set $imageIndexFree (call $allocate (i32.mul (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES) (i32.const 4))))))
+      (global.set $imageIndexFree (call $imageArrayGrown (i32.const 0) (i32.const 0)
+        (i32.shl (global.get $renderer_engine_IMAGE_TABLE_CAPACITY) (i32.const 2))))))
     (i32.store (i32.add (global.get $imageIndexFree) (i32.shl (global.get $imageIndexFreeCount) (i32.const 2))) (local.get $index))
     (global.set $imageIndexFreeCount (i32.add (global.get $imageIndexFreeCount) (i32.const 1)))
     (if (i32.eq (global.get $imageReleasedCount) (global.get $imageReleasedCapacity)) (then
@@ -240,12 +266,12 @@
     (local $index i32)
     (call $imageAssetReclaim (i32.const 0))
     (if (i32.and (i32.eqz (global.get $imageIndexFreeCount))
-      (i32.ge_u (global.get $imageIndexNext) (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES)))
+      (i32.ge_u (global.get $imageIndexNext) (global.get $renderer_engine_IMAGE_TABLE_CAPACITY)))
       (then (call $imageAssetReclaim (i32.const 1))))
     (if (global.get $imageIndexFreeCount) (then
       (global.set $imageIndexFreeCount (i32.sub (global.get $imageIndexFreeCount) (i32.const 1)))
       (return (i32.load (i32.add (global.get $imageIndexFree) (i32.shl (global.get $imageIndexFreeCount) (i32.const 2)))))))
-    (if (i32.ge_u (global.get $imageIndexNext) (global.get $renderer_engine_IMAGE_TABLE_MAX_ENTRIES)) (then
+    (if (i32.eqz (call $imageIndicesReserve (i32.add (global.get $imageIndexNext) (i32.const 1)))) (then
       (call $imageTableOverflow (global.get $imageIndexNext)) (return (i32.const -1))))
     (local.set $index (global.get $imageIndexNext))
     (global.set $imageIndexNext (i32.add (local.get $index) (i32.const 1))) (local.get $index))

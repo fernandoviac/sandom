@@ -184,7 +184,7 @@
   ;; spanner? An in-flow block-level box with column-span: all.
   (func $multicolumnIsSpanner (param $childPtr i32) (result i32)
     (local $display i32)
-    (if (i32.eqz (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_COLUMN_SPAN))))
+    (if (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_COLUMN_SPAN))) (i32.const 1)))
       (then (return (i32.const 0))))
     (if (i32.or
           (i32.ge_u (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_POSITION))) (global.get $POS_ABSOLUTE))
@@ -209,7 +209,7 @@
       (i32.and
         (i32.and
           (i32.eq (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_DISPLAY))) (global.get $DISPLAY_BLOCK))
-          (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_COLUMN_SPAN)))))
+          (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_COLUMN_SPAN))) (i32.const 1))))
         (i32.and
           (i32.lt_u (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_POSITION))) (global.get $POS_ABSOLUTE))
           (i32.eqz (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_FLOAT))))))
@@ -379,7 +379,7 @@
               (i32.or (global.get $FLAG_IS_INLINE_CTX)
                 (i32.or (global.get $FLAG_CLIPS_OVERFLOW_X) (global.get $FLAG_CLIPS_OVERFLOW_Y)))))
             (i32.and
-              (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BREAK_INSIDE))) (i32.const 1)))
+              (i32.eqz (call $columnAvoidsInside (local.get $nodePtr)))
               (i32.eqz (call $isMulticolumnContainer (local.get $nodePtr) (local.get $display)))))))
       (then (return (i32.const 0))))
     (if (i32.ne (local.get $display) (global.get $DISPLAY_BLOCK)) (then (return (i32.const 1))))
@@ -437,7 +437,9 @@
           (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_SIZE_CONTAINMENT)))
             (global.get $SIZE_CONTAINMENT_BLOCK)))
           (i32.and
-            (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BREAK_INSIDE))) (i32.const 1)))
+            (i32.eqz (if (result i32) (global.get $pageActive)
+              (then (call $pageAvoidsInside (local.get $nodeIndex)))
+              (else (call $columnAvoidsInside (local.get $nodePtr)))))
             (i32.eqz (call $isMulticolumnContainer (local.get $nodePtr) (local.get $display))))))))
 
   (func $multicolumnMinI32 (param $a i32) (param $b i32) (result i32)
@@ -460,8 +462,7 @@
   (func $multicolumnAvoidsBreakInRow (param $nodeIndex i32) (result i32)
     (i32.and
       (i32.eq (global.get $multicolumnRowState) (global.get $MULTICOLUMN_ROW_WITHIN))
-      (i32.ne (i32.and (i32.load8_u (i32.add (call $nodePtrOf (local.get $nodeIndex)) (global.get $NODE_BREAK_INSIDE)))
-        (i32.const 1)) (i32.const 0))))
+      (call $columnAvoidsInside (call $nodePtrOf (local.get $nodeIndex)))))
 
   ;; ==========================================================================
   ;; Columns as fragmentainers (design/fragmentation.md, section 6,
@@ -518,6 +519,10 @@
   (global $multicolumnColumnsContainer (mut i32) (i32.const -1))
   (global $multicolumnColumnsStop (mut i32) (i32.const -1))
   (global $multicolumnColumnsStopped (mut i32) (i32.const 0))
+  ;; Did the last $multicolumnColumnsRun meet a forced page break, and a
+  ;; forced column break?
+  (global $multicolumnPageForced (mut i32) (i32.const 0))
+  (global $multicolumnColumnForced (mut i32) (i32.const 0))
   ;; Did a row end at the fragmentainer around the container, with content
   ;; left for the next one?
   (global $multicolumnPageBroke (mut i32) (i32.const 0))
@@ -622,7 +627,11 @@
     (i32.store offset=8 (local.get $piece) (i32.const 0))
     (memory.copy (i32.add (local.get $piece) (i32.const 12)) (call $boxPtrOf (local.get $nodeIndex)) (global.get $BOX_SIZE))
     (i32.store offset=56 (local.get $piece) (global.get $multicolumnColumnsEnd))
-    (if (call $multicolumnInlineContainer (local.get $nodeIndex))
+    ;; A box that has only its static position has no line set yet.
+    (memory.fill (i32.add (local.get $piece) (i32.const 44)) (i32.const 0) (i32.const 12))
+    (i32.store offset=60 (local.get $piece) (i32.const 0))
+    (if (i32.and (call $multicolumnInlineContainer (local.get $nodeIndex))
+          (i32.ne (i32.load offset=20 (local.get $piece)) (i32.const 0x80000000)))
       (then
         (local.set $run (call $textRunPtrOf (local.get $nodeIndex)))
         (i32.store offset=44 (local.get $piece)
@@ -652,6 +661,7 @@
   ;; formatting context that holds inline box $nodeIndex).
   (func $multicolumnCollect (param $nodeIndex i32) (param $origin i32) (param $column i32) (param $rowTop i32) (param $direct i32)
     (local $nodePtr i32) (local $child i32) (local $end i32) (local $box i32) (local $piece i32)
+    (local $relativeTop i32)
     (local.set $nodePtr (call $nodePtrOf (local.get $nodeIndex)))
     (local.set $child (call $nodeFirstChildIdx (local.get $nodePtr)))
     (local.set $end (i32.add (local.get $child)
@@ -671,6 +681,11 @@
       (if (i32.eqz (i32.or (call $pageNodeOff (local.get $child))
             (i32.or (call $inlineFragmentBox (local.get $child)) (call $pageNodeCarried (local.get $child)))))
         (then
+          ;; A box breaks before its relative offset moves it (CSS
+          ;; Fragmentation 3, 5.5): the column's end moves with the box and
+          ;; the boxes inside it.
+          (local.set $relativeTop (call $relativeTopOf (local.get $child)))
+          (global.set $multicolumnColumnsEnd (i32.add (global.get $multicolumnColumnsEnd) (local.get $relativeTop)))
           (local.set $piece (call $multicolumnAddPiece (local.get $child) (local.get $column)))
           ;; An out-of-flow box whose containing block lies outside the
           ;; container keeps its static position for that block's layout:
@@ -685,21 +700,27 @@
                 (i32.load (i32.add (call $boxPtrOf (local.get $origin)) (global.get $BOX_CONTENT_Y)))))))
           (local.set $box (call $boxPtrOf (local.get $child)))
           ;; The column's content: the bottoms of the container's in-flow
-          ;; children, a child that continues in the next column only to
-          ;; the column's end.
+          ;; children, a child that continues in the next column, or that
+          ;; holds a float that does, only to the column's end.
           (if (i32.and (local.get $direct)
                 (i32.lt_u (i32.load8_u (i32.add (call $nodePtrOf (local.get $child)) (global.get $NODE_POSITION)))
                   (global.get $POS_ABSOLUTE)))
             (then (global.set $multicolumnColumnsTallest (call $multicolumnMax (global.get $multicolumnColumnsTallest)
               (i32.sub
-                (if (result i32) (call $pageOutContinues (local.get $nodeIndex) (local.get $child))
+                (if (result i32) (i32.or (call $pageOutContinues (local.get $nodeIndex) (local.get $child))
+                      (call $pageHoldsParallel (local.get $child)))
                   (then (call $multicolumnMinI32 (global.get $multicolumnColumnsEnd)
                     (i32.add (i32.load (i32.add (local.get $box) (global.get $BOX_Y)))
                       (i32.load (i32.add (local.get $box) (global.get $BOX_HEIGHT))))))
                   (else (i32.add (i32.load (i32.add (local.get $box) (global.get $BOX_Y)))
                     (i32.load (i32.add (local.get $box) (global.get $BOX_HEIGHT))))))
-                (local.get $rowTop))))))
-          (call $multicolumnCollect (local.get $child) (local.get $child) (local.get $column) (local.get $rowTop) (i32.const 0))))
+                (i32.add (local.get $rowTop) (local.get $relativeTop)))))))
+          ;; The boxes inside a box that has only its static position are
+          ;; not laid out here: their boxes and line sets are the ones that
+          ;; an earlier layout left at their indices.
+          (if (i32.ne (i32.load offset=20 (local.get $piece)) (i32.const 0x80000000))
+            (then (call $multicolumnCollect (local.get $child) (local.get $child) (local.get $column) (local.get $rowTop) (i32.const 0))))
+          (global.set $multicolumnColumnsEnd (i32.sub (global.get $multicolumnColumnsEnd) (local.get $relativeTop)))))
       (local.set $child (i32.add (local.get $child) (i32.const 1)))
       (br $children))))
 
@@ -713,7 +734,10 @@
   ;; row tokens become the start of the row after the spanner. With
   ;; $pageStop the collecting run also ends after $columnCount columns: a
   ;; row that the fragmentainer around the container ends; its row tokens
-  ;; then hold the content left ($multicolumnPageBroke). Each column is a
+  ;; then hold the content left ($multicolumnPageBroke). A forced page break
+  ;; in a column ends the row there as the fragmentainer does
+  ;; ($multicolumnPageForced), so it counts as content that does not fit the
+  ;; columns. Each column is a
   ;; fragmentainer at least 1px tall (CSS Fragmentation 3, section 4: "To
   ;; guarantee progress, fragmentainers are assumed to have a minimum block
   ;; size of 1px"): content at the start of a column of height 0 stays in
@@ -724,7 +748,7 @@
     (param $cbX f32) (param $cbY f32) (param $cbWidth f32) (param $cbHeightDef i32) (param $cbHeight f32)
     (param $absCbX f32) (param $absCbY f32) (param $absCbW f32) (param $absCbH f32)
     (result i32)
-    (local $column i32) (local $more i32) (local $bottom i32)
+    (local $column i32) (local $more i32) (local $bottom i32) (local $kind i32) (local $atSpanner i32)
     (local $linesBefore i32) (local $fragmentsBefore i32) (local $serialBefore i32)
     ;; A run that does not collect only measures: release its line records
     ;; at its end, so the balance tries any number of heights within the
@@ -744,6 +768,9 @@
     (global.set $pageInMainCount (global.get $multicolumnRowTokenMain))
     (global.set $pageFlowOffset (global.get $multicolumnRowFlowOffset))
     (global.set $multicolumnColumnsStopped (i32.const 0))
+    (local.set $atSpanner (call $multicolumnSpannerToken))
+    (global.set $multicolumnPageForced (i32.const 0))
+    (global.set $multicolumnColumnForced (i32.const 0))
     (block $done (loop $columns
       (global.set $multicolumnColumnPassNode (local.get $nodeIndex))
       (global.set $multicolumnColumnPassX
@@ -776,10 +803,32 @@
                 (i32.sub (local.get $bottom) (call $pxToLu (local.get $rowTop)))))))))
       (local.set $more (call $fragmentainerAdvance (local.get $nodeIndex) (local.get $height)))
       (if (i32.and (local.get $collect) (global.get $multicolumnColumnsStopped))
-        (then (call $multicolumnSaveRowTokens)))
+        (then
+          (if (i32.eqz (local.get $atSpanner))
+            (then (local.set $kind (call $multicolumnSpannerForced (global.get $multicolumnColumnsStop) (i32.const 0)))))
+          (if (local.get $kind)
+            (then
+              ;; A forced page break before the spanner: it starts the next
+              ;; page.
+              (call $multicolumnKeepRowTokens)
+              (i32.store offset=8 (call $multicolumnSpannerToken) (local.get $kind))
+              (global.set $multicolumnPageBroke (i32.const 1)))
+            (else (call $multicolumnSaveRowTokens)))))
       (br_if $done (i32.or (i32.eqz (local.get $more)) (global.get $multicolumnColumnsStopped)))
+      (local.set $kind (call $pageStartKind))
+      (if (i32.eq (local.get $kind) (global.get $PAGE_BREAK_COLUMN))
+        (then (global.set $multicolumnColumnForced (i32.const 1))))
+      (if (i32.and (i32.ge_u (local.get $kind) (global.get $PAGE_BREAK_FORCED))
+            (i32.le_u (local.get $kind) (global.get $PAGE_BREAK_RIGHT)))
+        (then
+          (global.set $multicolumnPageForced (i32.const 1))
+          (if (i32.eqz (local.get $collect))
+            (then
+              (local.set $column (local.get $columnCount))
+              (br $done)))))
       (if (i32.and (i32.and (local.get $collect) (local.get $pageStop))
-            (i32.ge_u (i32.add (local.get $column) (i32.const 1)) (local.get $columnCount)))
+            (i32.or (global.get $multicolumnPageForced)
+              (i32.ge_u (i32.add (local.get $column) (i32.const 1)) (local.get $columnCount))))
         (then
           (call $multicolumnKeepRowTokens)
           (global.set $multicolumnPageBroke (i32.const 1))
@@ -791,7 +840,7 @@
     (if (i32.eqz (local.get $collect))
       (then
         (global.set $textLineCursor (local.get $linesBefore))
-        (call $layoutRecordsReleased (local.get $serialBefore))
+        (call $layoutRecordsReleased (local.get $nodeIndex) (local.get $serialBefore))
         (global.set $lineFragmentCursor (local.get $fragmentsBefore))))
     ;; The columns' off-page marks belong to the frame just left.
     (call $pageMarkSubtree (local.get $nodeIndex) (i32.const 0))
@@ -815,27 +864,69 @@
     (global.set $multicolumnRowTokenMain (global.get $pageInMainCount))
     (global.set $multicolumnRowFlowOffset (global.get $pageFlowOffset)))
 
+  ;; The row token of the break before the row's spanner, or 0.
+  (func $multicolumnSpannerToken (result i32)
+    (local $slot i32) (local $token i32)
+    (if (i32.lt_s (global.get $multicolumnColumnsStop) (i32.const 0)) (then (return (i32.const 0))))
+    (block $done (loop $tokens
+      (br_if $done (i32.ge_u (local.get $slot) (global.get $multicolumnRowTokenMain)))
+      (local.set $token (i32.add (global.get $multicolumnRowTokens) (i32.mul (local.get $slot) (global.get $PAGE_TOKEN_SIZE))))
+      (if (i32.and (call $multicolumnTokenBefore (i32.load offset=8 (local.get $token)))
+            (i32.eq (global.get $multicolumnColumnsStop)
+              (i32.add (call $nodeFirstChildIdx (call $nodePtrOf (i32.load (local.get $token))))
+                (i32.load offset=4 (local.get $token)))))
+        (then (return (local.get $token))))
+      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
+      (br $tokens)))
+    (i32.const 0))
+
+  ;; Is $kind a break before the child at the slot?
+  (func $multicolumnTokenBefore (param $kind i32) (result i32)
+    (i32.or (i32.eq (local.get $kind) (global.get $PAGE_BREAK_BEFORE))
+      (i32.and (i32.ge_u (local.get $kind) (global.get $PAGE_BREAK_FORCED))
+        (i32.le_u (local.get $kind) (global.get $PAGE_BREAK_COLUMN)))))
+
+  ;; The kind of the forced page break before ($after 0) or after (1)
+  ;; spanner $spanner, or 0. The break points beside a spanner are between
+  ;; rows of columns (CSS Fragmentation 3, 4.1), so a column value there
+  ;; acts in no column of the container.
+  (func $multicolumnSpannerForced (param $spanner i32) (param $after i32) (result i32)
+    (local $parentPtr i32) (local $sibling i32) (local $end i32) (local $step i32) (local $mask i32)
+    (local.set $mask (call $breakMaskOf (call $pageBreakCode (local.get $spanner) (select (i32.const 4) (i32.const 1) (local.get $after)))))
+    (local.set $parentPtr (call $nodePtrOf (i32.load (i32.add (global.get $pageParentBlock) (i32.shl (local.get $spanner) (i32.const 2))))))
+    (local.set $step (select (i32.const 1) (i32.const -1) (local.get $after)))
+    (local.set $end (select
+      (i32.add (call $nodeFirstChildIdx (local.get $parentPtr)) (i32.load16_u (i32.add (local.get $parentPtr) (global.get $NODE_CHILD_COUNT))))
+      (i32.sub (call $nodeFirstChildIdx (local.get $parentPtr)) (i32.const 1)) (local.get $after)))
+    (local.set $sibling (i32.add (local.get $spanner) (local.get $step)))
+    (block $done (loop $siblings
+      (br_if $done (i32.eq (local.get $sibling) (local.get $end)))
+      (if (call $breakInFlowBox (local.get $sibling))
+        (then
+          (local.set $mask (if (result i32) (local.get $after)
+            (then (call $breakMaskJoin (local.get $mask) (call $breakEdgeMask (local.get $sibling) (i32.const 0))))
+            (else (call $breakMaskJoin (call $breakEdgeMask (local.get $sibling) (i32.const 1)) (local.get $mask)))))
+          (br $done)))
+      (local.set $sibling (i32.add (local.get $sibling) (local.get $step)))
+      (br $siblings)))
+    (call $breakForcedKind (i32.and (local.get $mask) (i32.and (call $breakContexts (global.get $pageLimit)) (global.get $BREAK_MASK_IN_PAGES)))))
+
   ;; After the column that stopped before the row's spanner advanced: its
   ;; incoming tokens start the next row, with the break before the
   ;; spanner moved to the sibling after it as a forced break.
   (func $multicolumnSaveRowTokens
-    (local $slot i32) (local $token i32)
+    (local $token i32)
     (call $multicolumnKeepRowTokens)
-    (block $found (loop $tokens
-      (br_if $found (i32.ge_u (local.get $slot) (global.get $multicolumnRowTokenMain)))
-      (local.set $token (i32.add (global.get $multicolumnRowTokens) (i32.mul (local.get $slot) (global.get $PAGE_TOKEN_SIZE))))
-      (if (i32.and (i32.eq (i32.load offset=8 (local.get $token)) (global.get $PAGE_BREAK_BEFORE))
-            (i32.eq (global.get $multicolumnColumnsStop)
-              (i32.add (call $nodeFirstChildIdx (call $nodePtrOf (i32.load (local.get $token))))
-                (i32.load offset=4 (local.get $token)))))
-        (then
-          ;; The row breaks there as at a forced break: the content after
-          ;; the spanner keeps its top margin.
-          (i32.store offset=4 (local.get $token) (i32.add (i32.load offset=4 (local.get $token)) (i32.const 1)))
-          (i32.store offset=8 (local.get $token) (global.get $PAGE_BREAK_FORCED))
-          (return)))
-      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
-      (br $tokens)))
+    (local.set $token (call $multicolumnSpannerToken))
+    (if (local.get $token)
+      (then
+        ;; The row breaks there as at a forced break: the content after
+        ;; the spanner keeps its top margin.
+        (i32.store offset=4 (local.get $token) (i32.add (i32.load offset=4 (local.get $token)) (i32.const 1)))
+        (i32.store offset=8 (local.get $token)
+          (select (call $multicolumnSpannerForced (global.get $multicolumnColumnsStop) (i32.const 1)) (global.get $PAGE_BREAK_COLUMN)
+            (call $multicolumnSpannerForced (global.get $multicolumnColumnsStop) (i32.const 1))))
+        (return)))
     ;; The stop pushed that break: a missing one is an engine defect, a
     ;; named trap (site 33).
     (global.set $trapSite (i32.const 33))
@@ -1196,7 +1287,8 @@
     (i32.const 0))
 
   ;; Mark off this fragmentainer every box below $nodeIndex without a
-  ;; piece on it; an inline box follows its lines. The caller puts back
+  ;; piece on it; an inline box follows its lines. A box without a piece can
+  ;; hold a float or an absolute box that has one. The caller puts back
   ;; the spanners placed here.
   (func $multicolumnMarkOffPage (param $nodeIndex i32)
     (local $nodePtr i32) (local $child i32) (local $end i32)
@@ -1206,21 +1298,25 @@
       (i32.load16_u (i32.add (local.get $nodePtr) (global.get $NODE_CHILD_COUNT)))))
     (block $done (loop $children
       (br_if $done (i32.ge_u (local.get $child) (local.get $end)))
-      (if (i32.and (i32.eqz (i32.load offset=8 (call $multicolumnNodeRecord (local.get $child))))
-            (i32.eqz (call $inlineFragmentBox (local.get $child))))
-        (then (call $pageMarkOff (local.get $child))))
-      (if (i32.eqz (call $pageNodeOff (local.get $child)))
-        (then (call $multicolumnMarkOffPage (local.get $child))))
+      (if (i32.eqz (call $inlineFragmentBox (local.get $child)))
+        (then
+          (if (i32.load offset=8 (call $multicolumnNodeRecord (local.get $child)))
+            (then (if (call $pageNodeOff (local.get $child)) (then (call $pageMarkSubtree (local.get $child) (i32.const 0)))))
+            (else (call $pageMarkOff (local.get $child))))))
+      (call $multicolumnMarkOffPage (local.get $child))
       (local.set $child (i32.add (local.get $child) (i32.const 1)))
       (br $children))))
 
   ;; The row tokens, where the fragmentainer ended a row, become outgoing
   ;; tokens of the fragmentainer around the container: the container
-  ;; breaks inside, and the next one continues the row from them.
+  ;; breaks inside, and the next one continues the row from them. The row
+  ;; tokens are in incoming order and outgoing tokens in the reverse of it.
   (func $multicolumnPassOnTokens
     (local $slot i32) (local $token i32)
+    (local.set $slot (global.get $multicolumnRowTokenCount))
     (block $done (loop $tokens
-      (br_if $done (i32.ge_u (local.get $slot) (global.get $multicolumnRowTokenCount)))
+      (br_if $done (i32.eqz (local.get $slot)))
+      (local.set $slot (i32.sub (local.get $slot) (i32.const 1)))
       (if (i32.ge_u (global.get $pageOutCount) (global.get $pageTokenCapacity))
         (then (call $pageTokensGrow)))
       (local.set $token (call $pageOutToken (global.get $pageOutCount)))
@@ -1230,7 +1326,6 @@
       (if (i32.eqz (i32.load offset=16 (local.get $token)))
         (then (i32.store offset=16 (local.get $token) (global.get $pageFlow))))
       (global.set $pageOutCount (i32.add (global.get $pageOutCount) (i32.const 1)))
-      (local.set $slot (i32.add (local.get $slot) (i32.const 1)))
       (br $tokens))))
 
   ;; Lay container $nodeIndex out in columns ($multicolumnColumnsLayout,
@@ -1359,6 +1454,9 @@
     (local $paged i32) (local $resumedRow i32) (local $avail i32) (local $pageStop i32)
     (local $columnHeight f32) (local $wrapMode i32) (local $wrapExtent i32) (local $wrapLimit i32)
     (local $wrapPitch i32) (local $wrapTop i32) (local $wrapAvail i32) (local $wrapStop i32)
+    ;; Whether that row of columns ends above the fragmentainer's end; and
+    ;; the columns that the balance fills.
+    (local $wrapInside i32) (local $target i32) (local $forced i32) (local $atSpanner i32)
     (local $wrapBroke i32) (local $resuming i32)
     (call $multicolumnSetGeometry (call $nodePtrOf (local.get $nodeIndex))
       (local.get $contentWidth) (local.get $columnWidth) (local.get $gap))
@@ -1411,6 +1509,8 @@
       (local.set $plan (call $multicolumnRowPlan (local.get $row)))
       (local.set $spannerIndex (i32.load offset=0 (local.get $plan)))
       (global.set $multicolumnColumnsStop (local.get $spannerIndex))
+      ;; A row that resumes at its spanner holds nothing above it.
+      (local.set $atSpanner (i32.ne (call $multicolumnSpannerToken) (i32.const 0)))
       ;; The last row: the height limit left below the rows above it.
       (local.set $limit (i32.const -1))
       (local.set $sequential (i32.const 0))
@@ -1456,12 +1556,23 @@
             (then
               (global.set $multicolumnPageBroke (i32.const 1))
               (br $rowsDone)))
-          (if (i32.gt_u (call $multicolumnColumnsRun (local.get $nodeIndex) (local.get $contentX) (call $luToPx (local.get $rowTop))
-                (local.get $columnWidth) (call $luToPx (local.get $avail)) (local.get $columnCount) (i32.const 0) (i32.const 0)
+          ;; Columns that end above the fragmentainer's end break there
+          ;; only at a forced page break. Under column-wrap: nowrap their
+          ;; content makes overflow columns.
+          (local.set $wrapInside (i32.and (i32.ne (local.get $wrapMode) (i32.const 0))
+            (i32.le_s (local.get $wrapAvail) (local.get $avail))))
+          (if (local.get $wrapInside) (then (local.set $avail (local.get $wrapAvail))))
+          (local.set $pageStop (i32.gt_u (call $multicolumnColumnsRun (local.get $nodeIndex) (local.get $contentX) (call $luToPx (local.get $rowTop))
+                (local.get $columnWidth) (call $luToPx (local.get $avail))
+                (select (i32.const 0x7fffffff) (local.get $columnCount)
+                  (i32.and (local.get $wrapInside) (i32.eq (local.get $wrapMode) (i32.const 1))))
+                (i32.const 0) (i32.const 0)
                 (local.get $cbX) (local.get $cbY) (local.get $cbWidth) (local.get $cbHeightDef) (local.get $cbHeight)
                 (local.get $absCbX) (local.get $absCbY) (local.get $absCbW) (local.get $absCbH))
-                (local.get $columnCount))
-            (then (local.set $pageStop (i32.const 1)))
+                (local.get $columnCount)))
+          (if (local.get $wrapInside) (then (local.set $pageStop (global.get $multicolumnPageForced))))
+          (if (local.get $pageStop)
+            (then)
             (else
               (if (i32.or (i32.lt_s (local.get $limit) (i32.const 0)) (i32.gt_s (local.get $limit) (local.get $avail)))
                 (then (local.set $limit (local.get $avail))))))))
@@ -1481,10 +1592,20 @@
           (if (local.get $sequential)
             (then
               ;; Columns fill one after another up to the bound; without a
-              ;; bound the first column holds the whole row. Once content
-              ;; spills past the first column the row is as tall as the
-              ;; bound, else as tall as its content.
-              (local.set $low (select (local.get $limit) (local.get $high) (i32.ge_s (local.get $limit) (i32.const 0)))))
+              ;; bound the first column holds the whole row, or its part up
+              ;; to a forced break: the row is then as tall as the tallest
+              ;; part. Once content spills past the first column the row is
+              ;; as tall as the bound, else as tall as its content.
+              (local.set $low (local.get $limit))
+              (if (i32.lt_s (local.get $limit) (i32.const 0)) (then (local.set $low (local.get $high))))
+              (if (i32.and (i32.lt_s (local.get $limit) (i32.const 0)) (call $breakForcedAny))
+                (then
+                  (local.set $target (call $multicolumnColumnsRun (local.get $nodeIndex) (local.get $contentX) (call $luToPx (local.get $rowTop))
+                    (local.get $columnWidth) (call $luToPx (local.get $high)) (i32.const 0x7fffffff) (i32.const 0) (i32.const 0)
+                    (local.get $cbX) (local.get $cbY) (local.get $cbWidth) (local.get $cbHeightDef) (local.get $cbHeight)
+                    (local.get $absCbX) (local.get $absCbY) (local.get $absCbW) (local.get $absCbH)))
+                  (if (global.get $multicolumnColumnForced)
+                    (then (local.set $low (call $multicolumnMinI32 (local.get $high) (i32.load offset=12 (local.get $plan)))))))))
             (else
               ;; The balance's bounds, from the strip: Blink's initial
               ;; column block size, and the whole segment, within the
@@ -1503,23 +1624,33 @@
               (local.set $low (call $multicolumnMax (local.get $low) (i32.load offset=12 (local.get $plan))))
               (if (i32.gt_s (local.get $low) (local.get $high)) (then (local.set $low (local.get $high))))
               ;; Content that does not fit at the whole segment takes it; a
-              ;; search whose bounds meet needs no probe.
+              ;; search whose bounds meet needs no probe. When forced breaks
+              ;; make more columns than the count at any height, the search
+              ;; is for the least height with as many as they make.
+              (local.set $target (local.get $columnCount))
               (if (i32.lt_s (local.get $low) (local.get $high))
                 (then
-                  (if (i32.gt_u (call $multicolumnColumnsRun (local.get $nodeIndex) (local.get $contentX) (call $luToPx (local.get $rowTop))
-                        (local.get $columnWidth) (call $luToPx (local.get $high)) (local.get $columnCount) (i32.const 0) (i32.const 0)
-                        (local.get $cbX) (local.get $cbY) (local.get $cbWidth) (local.get $cbHeightDef) (local.get $cbHeight)
-                        (local.get $absCbX) (local.get $absCbY) (local.get $absCbW) (local.get $absCbH))
-                        (local.get $columnCount))
-                    (then (local.set $low (local.get $high))))))
+                  (local.set $target (call $multicolumnColumnsRun (local.get $nodeIndex) (local.get $contentX) (call $luToPx (local.get $rowTop))
+                    (local.get $columnWidth) (call $luToPx (local.get $high))
+                    (select (i32.const 0x7fffffff) (local.get $columnCount) (call $breakForcedAny)) (i32.const 0) (i32.const 0)
+                    (local.get $cbX) (local.get $cbY) (local.get $cbWidth) (local.get $cbHeightDef) (local.get $cbHeight)
+                    (local.get $absCbX) (local.get $absCbY) (local.get $absCbW) (local.get $absCbH)))
+                  (if (i32.le_u (local.get $target) (local.get $columnCount))
+                    (then (local.set $target (local.get $columnCount)))
+                    (else
+                      (if (i32.or (i32.eqz (global.get $multicolumnColumnForced)) (i32.eq (local.get $high) (local.get $limit)))
+                        (then (local.set $low (local.get $high)))
+                        (else (local.set $low (call $multicolumnMinI32 (local.get $low) (i32.load offset=12 (local.get $plan))))))))))))
+          (if (i32.or (i32.eqz (local.get $sequential)) (i32.lt_s (local.get $limit) (i32.const 0)))
+            (then
               (block $found (loop $search
                 (br_if $found (i32.ge_s (local.get $low) (local.get $high)))
                 (local.set $middle (i32.shr_s (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
                 (if (i32.le_u (call $multicolumnColumnsRun (local.get $nodeIndex) (local.get $contentX) (call $luToPx (local.get $rowTop))
-                      (local.get $columnWidth) (call $luToPx (local.get $middle)) (local.get $columnCount) (i32.const 0) (i32.const 0)
+                      (local.get $columnWidth) (call $luToPx (local.get $middle)) (local.get $target) (i32.const 0) (i32.const 0)
                       (local.get $cbX) (local.get $cbY) (local.get $cbWidth) (local.get $cbHeightDef) (local.get $cbHeight)
                       (local.get $absCbX) (local.get $absCbY) (local.get $absCbW) (local.get $absCbH))
-                      (local.get $columnCount))
+                      (local.get $target))
                   (then (local.set $high (local.get $middle)))
                   (else (local.set $low (i32.add (local.get $middle) (i32.const 1)))))
                 (br $search)))))))
@@ -1534,6 +1665,8 @@
         (local.get $cbX) (local.get $cbY) (local.get $cbWidth) (local.get $cbHeightDef) (local.get $cbHeight)
         (local.get $absCbX) (local.get $absCbY) (local.get $absCbW) (local.get $absCbH)))
       (local.set $used
+        (if (result i32) (i32.and (local.get $atSpanner) (i32.eqz (local.get $pageStop)))
+          (then (i32.const 0)) (else
         (if (result i32) (local.get $pageStop)
           (then (local.get $low))
           (else
@@ -1543,7 +1676,7 @@
                   (then (local.get $low))
                   (else (call $multicolumnMinI32 (local.get $low)
                     (call $multicolumnMax (global.get $multicolumnColumnsTallest) (local.get $high))))))
-              (else (call $multicolumnMax (global.get $multicolumnColumnsTallest) (local.get $low)))))))
+              (else (call $multicolumnMax (global.get $multicolumnColumnsTallest) (local.get $low)))))))))
       (global.set $multicolumnFragmentainerRows (i32.add (global.get $multicolumnFragmentainerRows) (i32.const 1)))
       (local.set $rowEntry (call $multicolumnAllocateEntry))
       (i32.store (i32.add (local.get $rowEntry) (global.get $MULTICOLUMN_ENTRY_ROW_TOP))
@@ -1592,7 +1725,17 @@
                   (local.set $rowTop (local.get $wrapTop))))))
           (i32.store offset=32 (local.get $plan) (i32.add (local.get $rowTop) (i32.load offset=16 (local.get $plan))))
           (local.set $rowTop (i32.add (i32.load offset=32 (local.get $plan))
-            (i32.add (i32.load offset=28 (local.get $plan)) (i32.load offset=20 (local.get $plan)))))))
+            (i32.add (i32.load offset=28 (local.get $plan)) (i32.load offset=20 (local.get $plan)))))
+          ;; A forced page break after the spanner.
+          (if (global.get $multicolumnRowTokenMain)
+            (then
+              (local.set $forced (call $pageTokenKind (i32.add (global.get $multicolumnRowTokens)
+                (i32.mul (i32.sub (global.get $multicolumnRowTokenMain) (i32.const 1)) (global.get $PAGE_TOKEN_SIZE)))))
+              (if (i32.and (i32.ge_u (local.get $forced) (global.get $PAGE_BREAK_FORCED))
+                    (i32.le_u (local.get $forced) (global.get $PAGE_BREAK_RIGHT)))
+                (then
+                  (global.set $multicolumnPageBroke (i32.const 1))
+                  (br $rowsDone)))))))
       (local.set $row (i32.add (local.get $row) (i32.const 1)))
       (local.set $resuming (i32.const 0))
       (br $rowLoop)))
@@ -1638,9 +1781,22 @@
           (if (i32.and (i32.ge_s (i32.load offset=0 (local.get $plan)) (i32.const 0))
                 (i32.ne (i32.load offset=32 (local.get $plan)) (i32.const 0x80000000)))
             (then (call $pageMarkSubtree (i32.load offset=0 (local.get $plan)) (i32.const 0))))
+          ;; A spanner of another page has no box in this page's snapshot,
+          ;; so the layout cache must not restore its strip layout.
+          (if (i32.and (i32.ge_s (i32.load offset=0 (local.get $plan)) (i32.const 0))
+                (i32.eq (i32.load offset=32 (local.get $plan)) (i32.const 0x80000000)))
+            (then (call $layoutRecordsReleased (i32.load offset=0 (local.get $plan)) (i32.const 0))))
           (local.set $row (i32.add (local.get $row) (i32.const 1)))
           (br $placed)))
-        (if (global.get $multicolumnPageBroke) (then (call $multicolumnPassOnTokens)))))
+        (if (global.get $multicolumnPageBroke)
+          (then
+            (call $multicolumnPassOnTokens)
+            ;; The first row had no space: it has no tokens, and its content
+            ;; starts on the next page, at its first line or child.
+            (if (i32.and (i32.eqz (global.get $multicolumnRowTokenCount)) (f32.gt (local.get $stripHeight) (f32.const 0)))
+              (then (call $pagePushBreak (local.get $nodeIndex) (i32.const 0)
+                (select (global.get $PAGE_BREAK_LINE) (global.get $PAGE_BREAK_BEFORE)
+                  (call $multicolumnInlineContainer (local.get $nodeIndex))))))))))
     (i32.store (i32.add (call $tableGridBoxPtr (local.get $nodeIndex)) (global.get $MULTICOLUMN_RECORD_FIRST_ROW))
       (local.get $firstRowEntry))
     (call $luToPx (i32.sub (local.get $rowTop) (local.get $contentTop))))
@@ -1996,7 +2152,7 @@
         (i32.eqz (i32.and (local.get $flags)
           (i32.or (global.get $FLAG_CLIPS_OVERFLOW_X) (global.get $FLAG_CLIPS_OVERFLOW_Y))))
         (i32.and
-          (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_BREAK_INSIDE))) (i32.const 1)))
+          (i32.eqz (call $columnAvoidsInside (local.get $nodePtr)))
           (i32.eqz (call $isMulticolumnContainer (local.get $nodePtr) (local.get $display)))))))
 
   ;; A multi-column container whose content is inline: its own line boxes
@@ -2052,13 +2208,53 @@
   (func $multicolumnOrphans (param $nodePtr i32) (result i32)
     (i32.load8_u (i32.add (local.get $nodePtr) (global.get $NODE_ORPHANS))))
 
-  ;; Height of the first `orphans` lines of a line-breakable box together
-  ;; with its block-start edge: no column is shorter.
-  (func $multicolumnOrphansHeight (param $nodeIndex i32) (result i32)
-    (local $contentTop i32) (local $boxTop i32) (local $endEdge i32) (local $lines i32)
+  ;; Does line $lineIndex of inline formatting context $nodeIndex hold a
+  ;; block-level box that breaks where the line is ($inlinePlaceBlock)?
+  (func $multicolumnLineOfBlock (param $nodeIndex i32) (param $lineIndex i32) (result i32)
+    (local $line i32) (local $fragment i32) (local $end i32) (local $item i32) (local $box i32)
+    (local.set $line (call $multicolumnLineRecord (local.get $nodeIndex) (local.get $lineIndex)))
+    (local.set $fragment (i32.load (i32.add (local.get $line) (global.get $TEXT_LINE_OFFSET_FIRST_GLYPH))))
+    (local.set $end (i32.add (local.get $fragment)
+      (i32.load (i32.add (local.get $line) (global.get $TEXT_LINE_OFFSET_GLYPH_COUNT)))))
+    (block $done (loop $fragments
+      (br_if $done (i32.ge_u (local.get $fragment) (local.get $end)))
+      (local.set $item (i32.add (global.get $INLINE_ITEM_POOL_BASE)
+        (i32.mul
+          (i32.load (i32.add
+            (i32.add (global.get $LINE_FRAGMENT_POOL_BASE) (i32.mul (local.get $fragment) (global.get $LINE_FRAGMENT_ENTRY_SIZE)))
+            (global.get $LINE_FRAGMENT_OFFSET_ITEM_INDEX)))
+          (global.get $INLINE_ITEM_ENTRY_SIZE))))
+      (if (i32.eq (i32.load8_u (i32.add (local.get $item) (global.get $INLINE_ITEM_OFFSET_KIND))) (global.get $INLINE_ITEM_KIND_ATOMIC))
+        (then
+          (local.set $box (i32.load (i32.add (local.get $item) (global.get $INLINE_ITEM_OFFSET_NODE_INDEX))))
+          (if (call $inlineBlockLevelNode (call $nodePtrOf (local.get $box)))
+            (then (return (i32.eqz (i32.or (call $pageMonolithic (local.get $box)) (call $pageAvoidsInside (local.get $box)))))))))
+      (local.set $fragment (i32.add (local.get $fragment) (i32.const 1)))
+      (br $fragments)))
+    (i32.const 0))
+
+  ;; The first lines of inline formatting context or text leaf $nodeIndex
+  ;; that no column separates: `orphans` lines, but none from the first
+  ;; line on whose block-level box breaks.
+  (func $multicolumnFirstLines (param $nodeIndex i32) (result i32)
+    (local $lines i32) (local $line i32)
     (local.set $lines (call $multicolumnLineCount (local.get $nodeIndex)))
     (if (i32.gt_u (local.get $lines) (call $multicolumnOrphans (call $nodePtrOf (local.get $nodeIndex))))
       (then (local.set $lines (call $multicolumnOrphans (call $nodePtrOf (local.get $nodeIndex))))))
+    (if (i32.eqz (call $multicolumnInlineContainer (local.get $nodeIndex))) (then (return (local.get $lines))))
+    (block $done (loop $scan
+      (br_if $done (i32.ge_u (local.get $line) (local.get $lines)))
+      (if (call $multicolumnLineOfBlock (local.get $nodeIndex) (local.get $line)) (then (return (local.get $line))))
+      (local.set $line (i32.add (local.get $line) (i32.const 1)))
+      (br $scan)))
+    (local.get $lines))
+
+  ;; Height of the first lines of a line-breakable box that stay together
+  ;; ($multicolumnFirstLines) with its block-start edge: no column is
+  ;; shorter.
+  (func $multicolumnOrphansHeight (param $nodeIndex i32) (result i32)
+    (local $contentTop i32) (local $boxTop i32) (local $endEdge i32) (local $lines i32)
+    (local.set $lines (call $multicolumnFirstLines (local.get $nodeIndex)))
     (if (i32.eqz (local.get $lines)) (then (return (i32.const 0))))
     (call $multicolumnLineFrame (local.get $nodeIndex))
     (local.set $endEdge) (local.set $boxTop) (local.set $contentTop)
@@ -2075,7 +2271,9 @@
   ;; columns break it ($multicolumnEscapes). A container whose
   ;; content is inline holds its lines itself: the height of its first
   ;; `orphans` lines, from its content top. (Its children are inline
-  ;; content; their text run records hold no lines of this layout.)
+  ;; content; their text run records hold no lines of this layout.) A
+  ;; block-level box in inline content breaks as a child of block flow
+  ;; does, and its pieces count too ($multicolumnInlineBlocksHeight).
   (func $multicolumnUnbreakableHeight (param $parentIndex i32) (param $container i32) (result i32)
     (local $parentPtr i32) (local $childCount i32) (local $firstChild i32) (local $ci i32)
     (local $childIndex i32) (local $childPtr i32) (local $height i32) (local $rowPosition i32)
@@ -2083,12 +2281,12 @@
     (local.set $parentPtr (call $nodePtrOf (local.get $parentIndex)))
     (if (call $multicolumnInlineContainer (local.get $parentIndex))
       (then
-        (local.set $lines (call $multicolumnLineCount (local.get $parentIndex)))
-        (if (i32.gt_u (local.get $lines) (call $multicolumnOrphans (local.get $parentPtr)))
-          (then (local.set $lines (call $multicolumnOrphans (local.get $parentPtr)))))
-        (if (i32.eqz (local.get $lines)) (then (return (i32.const 0))))
-        (return (call $multicolumnLineBottom (local.get $parentIndex) (i32.const 0) (i32.const 0)
-          (i32.sub (local.get $lines) (i32.const 1))))))
+        (local.set $height (call $multicolumnInlineBlocksHeight (local.get $parentIndex) (local.get $container)))
+        (local.set $lines (call $multicolumnFirstLines (local.get $parentIndex)))
+        (if (i32.eqz (local.get $lines)) (then (return (local.get $height))))
+        (return (call $multicolumnMax (local.get $height)
+          (call $multicolumnLineBottom (local.get $parentIndex) (i32.const 0) (i32.const 0)
+            (i32.sub (local.get $lines) (i32.const 1)))))))
     (local.set $childCount (i32.load16_u (i32.add (local.get $parentPtr) (global.get $NODE_CHILD_COUNT))))
     (if (i32.eqz (local.get $childCount)) (then (return (i32.const 0))))
     (local.set $firstChild (call $nodeFirstChildIdx (local.get $parentPtr)))
@@ -2119,17 +2317,49 @@
         (then
           (br_if $children (i32.eq (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_POSITION))) (global.get $POS_FIXED)))
           (br_if $children (call $multicolumnEscapes (local.get $childIndex) (local.get $container)))))
-      (if (call $multicolumnBreakable (local.get $childIndex))
+      (local.set $height (call $multicolumnMax (local.get $height)
+        (call $multicolumnBoxPieceHeight (local.get $childIndex) (local.get $container))))
+      (br $children)))
+    (local.get $height))
+
+  ;; The tallest unbreakable piece of in-flow block-level box $box.
+  (func $multicolumnBoxPieceHeight (param $box i32) (param $container i32) (result i32)
+    (local $height i32)
+    (if (call $multicolumnBreakable (local.get $box))
+      (then (local.set $height (call $multicolumnUnbreakableHeight (local.get $box) (local.get $container)))))
+    (if (call $multicolumnLineBreakable (local.get $box))
+      (then
+        (local.set $height (call $multicolumnMax (local.get $height) (call $multicolumnOrphansHeight (local.get $box))))
+        (if (call $multicolumnInlineContainer (local.get $box))
+          (then (local.set $height (call $multicolumnMax (local.get $height)
+            (call $multicolumnInlineBlocksHeight (local.get $box) (local.get $container))))))))
+    ;; A multi-column container lays out whole in these columns: one piece.
+    (if (call $isMulticolumnContainer (call $nodePtrOf (local.get $box))
+          (i32.load8_u (i32.add (call $nodePtrOf (local.get $box)) (global.get $NODE_DISPLAY))))
+      (then (local.set $height (call $multicolumnMax (local.get $height)
+        (i32.load (i32.add (call $boxPtrOf (local.get $box)) (global.get $BOX_HEIGHT)))))))
+    (local.get $height))
+
+  ;; The tallest unbreakable piece of the block-level boxes in the inline
+  ;; content below $nodeIndex, an inline formatting context or an inline box
+  ;; of it.
+  (func $multicolumnInlineBlocksHeight (param $nodeIndex i32) (param $container i32) (result i32)
+    (local $child i32) (local $end i32) (local $childPtr i32) (local $height i32)
+    (local.set $child (call $nodeFirstChildIdx (call $nodePtrOf (local.get $nodeIndex))))
+    (local.set $end (i32.add (local.get $child)
+      (i32.load16_u (i32.add (call $nodePtrOf (local.get $nodeIndex)) (global.get $NODE_CHILD_COUNT)))))
+    (block $done (loop $children
+      (br_if $done (i32.ge_u (local.get $child) (local.get $end)))
+      (local.set $childPtr (call $nodePtrOf (local.get $child)))
+      (if (call $inlineBlockLevelNode (local.get $childPtr))
         (then (local.set $height (call $multicolumnMax (local.get $height)
-          (call $multicolumnUnbreakableHeight (local.get $childIndex) (local.get $container))))))
-      (if (call $multicolumnLineBreakable (local.get $childIndex))
-        (then (local.set $height (call $multicolumnMax (local.get $height)
-          (call $multicolumnOrphansHeight (local.get $childIndex))))))
-      ;; A multi-column container lays out whole in these columns: one piece.
-      (if (call $isMulticolumnContainer (local.get $childPtr)
-            (i32.load8_u (i32.add (local.get $childPtr) (global.get $NODE_DISPLAY))))
-        (then (local.set $height (call $multicolumnMax (local.get $height)
-          (i32.load (i32.add (call $boxPtrOf (local.get $childIndex)) (global.get $BOX_HEIGHT)))))))
+          (call $multicolumnBoxPieceHeight (local.get $child) (local.get $container)))))
+        (else
+          (if (i32.and (call $inlineFragmentBox (local.get $child))
+                (i32.eqz (call $inlineOutOfLineNode (local.get $childPtr))))
+            (then (local.set $height (call $multicolumnMax (local.get $height)
+              (call $multicolumnInlineBlocksHeight (local.get $child) (local.get $container))))))))
+      (local.set $child (i32.add (local.get $child) (i32.const 1)))
       (br $children)))
     (local.get $height))
 

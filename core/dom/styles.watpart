@@ -6,77 +6,218 @@
   ;; Attribute writes and CSSOM writes share the same canonical declaration
   ;; parser. Synchronizing the attribute never reparses the list it serializes.
   (global $styleSyncing (mut i32) (i32.const 0))
+  ;; What $styleListFromText and $styleListClear leave for the record of the
+  ;; style attribute's change, which clears it (records.watpart
+  ;; $callbackRecordEffects): the surfaces have the properties that changed
+  ;; ($styleBlockCommit), so the attribute itself changes no surface; and the
+  ;; host replays the text (style_replace), because a value names a font
+  ;; family, which the host discovers. A new text with the same declarations,
+  ;; or one that generated content reads (attr()), is a change of the
+  ;; attribute.
+  (global $STYLE_ATTRIBUTE_ACCOUNTED i32 (i32.const 1))
+  (global $STYLE_ATTRIBUTE_REPLAY i32 (i32.const 2))
+  (global $styleAttributeState (mut i32) (i32.const 0))
   (func $styleListFromText (param $handle i64) (param $node i32) (param $pointer i32) (param $length i32)
     (local $declaration i32)
     (local $next i32)
-    (local $idl i32)
     (local $value i32)
-    (local $idlLength i32)
     (if (global.get $styleSyncing) (then (return)))
     ;; The declarations parse in the element's document's mode.
     (global.set $cssQuirks (call $cssNodeQuirks (local.get $node)))
-    (call $styleDiagnosticsClear (local.get $node))
-    (global.set $styleQuiet (i32.const 1))
-    (block $cleared
-      (loop $existing
-        (local.set $declaration (i32.load offset=120 (local.get $node)))
-        (br_if $cleared (i32.eqz (local.get $declaration)))
-        (drop (call $removeStyleInternal (local.get $handle) (local.get $node) (local.get $declaration)))
-        (br $existing)))
     (global.set $cssInvalidDeclarationCount (i32.const 0))
     (call $cssParseDeclarations (local.get $pointer) (i32.const 0) (local.get $length) (i32.const 1))
     (drop)
     (local.set $declaration)
-    (if (global.get $cssInvalidDeclarationCount)
-      (then (call $styleDiagnostic (local.get $node) (i32.const 0)
-        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))))
+    (drop (call $styleBlockApply (local.get $handle) (local.get $node) (local.get $declaration) (i32.const 0)))
+    (call $styleAttributeStateSet (local.get $node))
+    (if (global.get $styleBlockFamilies)
+      (then (global.set $styleAttributeState (i32.or (global.get $styleAttributeState) (global.get $STYLE_ATTRIBUTE_REPLAY)))))
     (block $done
       (loop $declarations
         (br_if $done (i32.eqz (local.get $declaration)))
         (local.set $next (i32.load (local.get $declaration)))
-        (local.set $idl
-          (call $cascadeIdlName
-            (call $cssPropertyNameLower (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration)))
-            (i32.const 0) (i32.load offset=8 (local.get $declaration))))
-        (local.set $idlLength (global.get $cascadeIdlLength))
-        (if (call $specifiedValue (local.get $idl) (local.get $idlLength)
-            (i32.load offset=12 (local.get $declaration))
-            (i32.load offset=16 (local.get $declaration)) (i32.const 2))
-          (then
-            (drop
-              (call $styleDeclare
-                (local.get $handle) (local.get $node)
-                (local.get $idl) (local.get $idlLength)
-                (global.get $specifiedPointer) (global.get $specifiedLength)
-                (i32.load offset=24 (local.get $declaration)) (i32.const 0) (i32.const 1))))
-          (else
-            (global.set $errorKind (i32.const 0))
-            (call $styleDiagnostic (local.get $node) (i32.const 1)
-              (i32.load offset=4 (local.get $declaration))
-              (i32.load offset=8 (local.get $declaration))
-              (i32.load offset=12 (local.get $declaration))
-              (i32.load offset=16 (local.get $declaration)))))
         (local.set $value (i32.load offset=12 (local.get $declaration)))
         (if (i32.or (i32.lt_u (local.get $value) (local.get $pointer))
             (i32.ge_u (local.get $value) (i32.add (local.get $pointer) (local.get $length))))
           (then (call $free (local.get $value))))
         (call $free (local.get $declaration))
         (local.set $declaration (local.get $next))
-        (br $declarations)))
-    (global.set $styleQuiet (i32.const 0)))
+        (br $declarations))))
 
-  (func $styleListClear (param $handle i64) (param $node i32)
+  (func $styleAttributeStateSet (param $node i32)
+    (global.set $styleAttributeState (select (global.get $STYLE_ATTRIBUTE_ACCOUNTED) (i32.const 0)
+      (i32.and (global.get $styleBlockChanged) (i32.eqz (call $sceneContentReads (local.get $node) (i32.const 0x03607730) (i32.const 5)))))))
+
+  ;; Removes the declarations of $node.
+  (func $styleListEmpty (param $handle i64) (param $node i32)
     (local $declaration i32)
-    (if (global.get $styleSyncing) (then (return)))
-    (call $styleDiagnosticsClear (local.get $node))
-    (global.set $styleQuiet (i32.const 1))
     (block $cleared
       (loop $existing
         (local.set $declaration (i32.load offset=120 (local.get $node)))
         (br_if $cleared (i32.eqz (local.get $declaration)))
         (drop (call $removeStyleInternal (local.get $handle) (local.get $node) (local.get $declaration)))
-        (br $existing)))
-    (global.set $styleQuiet (i32.const 0)))
+        (br $existing))))
+
+  ;; Replaces the declarations of $node with the parsed declarations from
+  ;; $declaration (the style attribute and cssText), in one pass: the items
+  ;; of the block collect first, then the block changes, and each surface
+  ;; gets the properties whose declaration changed. The diagnostics are
+  ;; those of the new text: $cssInvalidDeclarationCount, then each value that
+  ;; the grammar rejects. $styleBlockFamilies tells whether a value names a
+  ;; font family. With $stopAtFamily such a value returns 0 and leaves the
+  ;; block as it was: the caller takes the declarations one by one, with an
+  ;; answer of the host for each family.
+  (global $styleBlockFamilies (mut i32) (i32.const 0))
+  (func $styleBlockApply (param $handle i64) (param $node i32) (param $declaration i32) (param $stopAtFamily i32) (result i32)
+    (local $outputPointer i32) (local $outputLength i32) (local $result i32)
+    (local.set $outputPointer (global.get $outputPointer))
+    (local.set $outputLength (global.get $outputLength))
+    (call $styleDiagnosticsClear (local.get $node))
+    (if (global.get $cssInvalidDeclarationCount)
+      (then (call $styleDiagnostic (local.get $node) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))))
+    (local.set $result (call $styleBlockItems (local.get $node) (local.get $declaration) (local.get $stopAtFamily)))
+    (if (local.get $result) (then (call $styleBlockCommit (local.get $handle) (local.get $node))))
+    (call $setStringOutput (local.get $outputPointer) (local.get $outputLength))
+    (local.get $result))
+
+  ;; The items ($shorthandItems) of the parsed declarations from
+  ;; $declaration, with strings that live until the operation ends. Returns
+  ;; 0 as $styleBlockApply does.
+  (func $styleBlockItems (param $node i32) (param $declaration i32) (param $stopAtFamily i32) (result i32)
+    (local $name i32) (local $nameLength i32) (local $value i32) (local $valueLength i32)
+    (local $index i32) (local $item i32) (local $families i32)
+    (global.set $styleBlockFamilies (i32.const 0))
+    (global.set $shorthandItemCount (i32.const 0))
+    (call $shorthandRequireBuffers)
+    (block $done (loop $declarations
+      (br_if $done (i32.eqz (local.get $declaration)))
+      (block $next
+        (local.set $name (call $cascadeIdlName
+          (call $cssPropertyNameLower (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration)))
+          (i32.const 0) (i32.load offset=8 (local.get $declaration))))
+        (local.set $nameLength (global.get $cascadeIdlLength))
+        (local.set $name (call $styleTransientCopy (local.get $name) (local.get $nameLength)))
+        (if (i32.eqz (call $specifiedValue (local.get $name) (local.get $nameLength)
+            (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration)) (i32.const 2)))
+          (then
+            (local.set $value (call $specifiedRejection (local.get $name) (local.get $nameLength)
+              (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration))))
+            (local.set $value (call $styleTransientCopy (local.get $value) (global.get $specifiedRejectionLength)))
+            (local.set $valueLength (global.get $specifiedRejectionLength))
+            (call $styleDiagnostic (local.get $node) (i32.const 1)
+              (call $cssPropertyNameLower (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration)))
+              (i32.load offset=8 (local.get $declaration))
+              (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration)))
+            (if (call $cascadePropertySupported (local.get $name) (local.get $nameLength))
+              (then (call $styleDiagnosticFailure (local.get $node) (local.get $value) (local.get $valueLength))))
+            (br $next)))
+        (local.set $valueLength (global.get $specifiedLength))
+        (local.set $value (call $styleTransientCopy (global.get $specifiedPointer) (local.get $valueLength)))
+        (global.set $specifiedFamilyHead (i32.const 0)) (global.set $specifiedFamilyTail (i32.const 0))
+        (call $specifiedFamilyCollect (local.get $name) (local.get $nameLength) (local.get $value) (local.get $valueLength))
+        (local.set $families (global.get $specifiedFamilyHead))
+        (global.set $specifiedFamilyHead (i32.const 0)) (global.set $specifiedFamilyTail (i32.const 0))
+        (if (local.get $families)
+          (then
+            (call $specifiedFamiliesFree (local.get $families))
+            (global.set $styleBlockFamilies (i32.const 1))
+            (if (local.get $stopAtFamily) (then (return (i32.const 0))))))
+        (drop (call $styleItemsApply (local.get $name) (local.get $nameLength) (local.get $value) (local.get $valueLength)
+          (i32.load offset=24 (local.get $declaration)) (i32.const 0) (i32.const 1)))
+        ;; A set item goes to the end ($move). An expanded value is in a
+        ;; buffer that the next value uses, so each new item takes a copy,
+        ;; and bit 0x100 of its flags marks it.
+        (local.set $index (global.get $shorthandItemCount))
+        (loop $items
+          (br_if $next (i32.eqz (local.get $index)))
+          (local.set $index (i32.sub (local.get $index) (i32.const 1)))
+          (local.set $item (call $shorthandItemAt (local.get $index)))
+          (br_if $next (i32.and (i32.load offset=16 (local.get $item)) (i32.const 0x100)))
+          (i32.store offset=16 (local.get $item) (i32.or (i32.load offset=16 (local.get $item)) (i32.const 0x100)))
+          (if (i32.ne (i32.load offset=8 (local.get $item)) (local.get $value))
+            (then (i32.store offset=8 (local.get $item)
+              (call $styleTransientCopy (i32.load offset=8 (local.get $item)) (i32.load offset=12 (local.get $item))))))
+          (br $items)))
+      (local.set $declaration (i32.load (local.get $declaration)))
+      (br $declarations)))
+    (i32.const 1))
+  (func $styleTransientCopy (param $pointer i32) (param $length i32) (result i32)
+    (local $copy i32)
+    (local.set $copy (call $allocateTransient (i32.add (local.get $length) (i32.const 1))))
+    (memory.copy (local.get $copy) (local.get $pointer) (local.get $length))
+    (local.get $copy))
+
+  ;; Whether item $item holds the declaration record $declaration.
+  (func $styleItemMatches (param $item i32) (param $declaration i32) (result i32)
+    (if (i32.ne (i32.and (i32.load offset=16 (local.get $item)) (i32.const 1)) (i32.load offset=20 (local.get $declaration)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $stringsEqual (i32.load offset=8 (local.get $item)) (i32.load offset=12 (local.get $item))
+        (i32.load offset=12 (local.get $declaration)) (i32.load offset=16 (local.get $declaration))))
+      (then (return (i32.const 0))))
+    (call $stringsEqual (i32.load (local.get $item)) (i32.load offset=4 (local.get $item))
+      (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration))))
+
+  ;; Makes the items the declarations of $node. The surfaces get a change of
+  ;; each property whose declaration is new, different or gone; the caller
+  ;; invalidates the computed style with the attribute. $styleBlockChanged
+  ;; tells whether a declaration changed.
+  (global $styleBlockChanged (mut i32) (i32.const 0))
+  (func $styleBlockCommit (param $handle i64) (param $node i32)
+    (local $declaration i32) (local $index i32) (local $item i32) (local $found i32) (local $quiet i32)
+    (global.set $styleBlockChanged (i32.const 0))
+    (local.set $declaration (i32.load offset=120 (local.get $node)))
+    (block $changed
+      (loop $compare
+        (if (i32.eqz (local.get $declaration))
+          (then
+            (if (i32.eq (local.get $index) (global.get $shorthandItemCount)) (then (return)))
+            (br $changed)))
+        (br_if $changed (i32.ge_u (local.get $index) (global.get $shorthandItemCount)))
+        (br_if $changed (i32.eqz (call $styleItemMatches (call $shorthandItemAt (local.get $index)) (local.get $declaration))))
+        (local.set $declaration (i32.load (local.get $declaration)))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $compare)))
+    (global.set $styleBlockChanged (i32.const 1))
+    (local.set $declaration (i32.load offset=120 (local.get $node)))
+    (block $done (loop $old
+      (br_if $done (i32.eqz (local.get $declaration)))
+      (local.set $found (call $shorthandItemFind (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration))))
+      (if (if (result i32) (i32.lt_s (local.get $found) (i32.const 0))
+            (then (i32.const 1))
+            (else (i32.eqz (call $styleItemMatches (call $shorthandItemAt (local.get $found)) (local.get $declaration)))))
+        (then (call $frameRecordMutation (i32.const 5) (local.get $handle)
+          (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration)))))
+      (local.set $declaration (i32.load (local.get $declaration)))
+      (br $old)))
+    (local.set $index (i32.const 0))
+    (block $done (loop $new
+      (br_if $done (i32.ge_u (local.get $index) (global.get $shorthandItemCount)))
+      (local.set $item (call $shorthandItemAt (local.get $index)))
+      (if (i32.eqz (call $findStyle (local.get $node) (i32.load (local.get $item)) (i32.load offset=4 (local.get $item))))
+        (then (call $frameRecordMutation (i32.const 5) (local.get $handle) (i32.load (local.get $item)) (i32.load offset=4 (local.get $item)))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $new)))
+    (local.set $quiet (global.get $styleQuiet))
+    (global.set $styleQuiet (i32.const 1))
+    (call $styleListEmpty (local.get $handle) (local.get $node))
+    (local.set $index (i32.const 0))
+    (block $done (loop $added
+      (br_if $done (i32.ge_u (local.get $index) (global.get $shorthandItemCount)))
+      (local.set $item (call $shorthandItemAt (local.get $index)))
+      (drop (call $setStyleInternal (local.get $handle) (local.get $node)
+        (i32.load (local.get $item)) (i32.load offset=4 (local.get $item))
+        (i32.load offset=8 (local.get $item)) (i32.load offset=12 (local.get $item))
+        (i32.load offset=16 (local.get $item))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $added)))
+    (global.set $styleQuiet (local.get $quiet)))
+
+  (func $styleListClear (param $handle i64) (param $node i32)
+    (if (global.get $styleSyncing) (then (return)))
+    (call $styleDiagnosticsClear (local.get $node))
+    (global.set $shorthandItemCount (i32.const 0))
+    (call $styleBlockCommit (local.get $handle) (local.get $node))
+    (call $styleAttributeStateSet (local.get $node)))
 
   (func $requireStyleElement (param $handle i64) (result i32)
     (local $node i32)
@@ -267,6 +408,27 @@
       (local.get $value) (local.get $valueLength) (local.get $important) (local.get $remove) (local.get $move)))
     (call $setStringOutput (local.get $outputPointer) (local.get $outputLength))
     (local.get $result))
+  ;; $shorthandItemMoves on the records of a block: whether a record after
+  ;; that of longhand $name names the same edge or size in the other
+  ;; mapping.
+  (func $styleRecordMoves (param $declaration i32) (param $name i32) (param $nameLength i32) (result i32)
+    (local $group i32)
+    (block $found (loop $records
+      (if (i32.eqz (local.get $declaration)) (then (return (i32.const 0))))
+      (br_if $found (call $stringsEqual (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration))
+        (local.get $name) (local.get $nameLength)))
+      (local.set $declaration (i32.load (local.get $declaration)))
+      (br $records)))
+    (local.set $declaration (i32.load (local.get $declaration)))
+    (if (i32.eqz (local.get $declaration)) (then (return (i32.const 0))))
+    (local.set $group (i32.xor (i32.const 1) (call $logicalPropertyGroup (local.get $name) (local.get $nameLength))))
+    (if (i32.eq (local.get $group) (i32.const 1)) (then (return (i32.const 0))))
+    (loop $records
+      (if (i32.eq (local.get $group) (call $logicalPropertyGroup (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration))))
+        (then (return (i32.const 1))))
+      (local.set $declaration (i32.load (local.get $declaration)))
+      (br_if $records (local.get $declaration)))
+    (i32.const 0))
   (func $styleDeclareSteps
     (param $handle i64) (param $node i32) (param $name i32) (param $nameLength i32)
     (param $value i32) (param $valueLength i32) (param $important i32) (param $remove i32) (param $move i32) (result i32)
@@ -274,6 +436,15 @@
     (local $record i32) (local $quiet i32) (local $oldPointer i32) (local $oldLength i32)
     (local $copy i32)
     (local $existingDeclaration i32)
+    ;; A longhand that a setter sets changes its own record alone, unless it
+    ;; moves ($styleRecordMoves).
+    (if (i32.eqz (i32.or (i32.or (i32.or (local.get $remove) (local.get $move))
+            (call $styleRecordMoves (i32.load offset=120 (local.get $node)) (local.get $name) (local.get $nameLength)))
+          (i32.or (i32.or (i32.ne (call $shorthandFind (local.get $name) (local.get $nameLength)) (i32.const 0))
+              (call $allNamed (local.get $name) (local.get $nameLength)))
+            (call $specifiedShorthand (local.get $name) (local.get $nameLength)))))
+      (then (return (call $styleLonghandSet (local.get $handle) (local.get $node) (local.get $name) (local.get $nameLength)
+        (local.get $value) (local.get $valueLength) (local.get $important)))))
     ;; The value and the name outlive the expansion, which reuses the
     ;; specified-value buffer.
     (local.set $copy (call $allocateTransient (i32.add (local.get $valueLength) (i32.const 1))))
@@ -355,6 +526,38 @@
         (call $appendStyleInvalidation (local.get $handle))))
     (select (i32.ne (local.get $oldLength) (i32.const 0)) (i32.const 1) (local.get $remove)))
 
+  ;; Sets the longhand $name in place, or after the other declarations.
+  ;; Returns 0 when its declaration is the same.
+  (func $styleLonghandSet
+    (param $handle i64) (param $node i32) (param $name i32) (param $nameLength i32)
+    (param $value i32) (param $valueLength i32) (param $important i32) (result i32)
+    (local $declaration i32) (local $quiet i32) (local $oldPointer i32) (local $oldLength i32)
+    (local.set $declaration (call $findStyle (local.get $node) (local.get $name) (local.get $nameLength)))
+    (if (local.get $declaration)
+      (then
+        (local.set $oldPointer (i32.load offset=12 (local.get $declaration)))
+        (local.set $oldLength (i32.load offset=16 (local.get $declaration)))
+        (if (i32.and (i32.eq (i32.load offset=20 (local.get $declaration)) (i32.and (local.get $important) (i32.const 1)))
+              (call $stringsEqual (local.get $oldPointer) (local.get $oldLength) (local.get $value) (local.get $valueLength)))
+          (then (return (i32.const 0))))))
+    (local.set $quiet (global.get $styleQuiet))
+    (global.set $styleQuiet (i32.const 1))
+    (drop (call $setStyleInternal (local.get $handle) (local.get $node) (local.get $name) (local.get $nameLength)
+      (local.get $value) (local.get $valueLength) (local.get $important)))
+    (global.set $styleQuiet (local.get $quiet))
+    (if (i32.eqz (local.get $quiet))
+      (then
+        ;; The record names strings that live until the record batch ends:
+        ;; those of the declaration, and the released old value.
+        (local.set $declaration (call $findStyle (local.get $node) (local.get $name) (local.get $nameLength)))
+        (call $appendCallbackRecord
+          (i32.const 5) (local.get $handle)
+          (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)
+          (i32.load offset=4 (local.get $declaration)) (i32.load offset=8 (local.get $declaration))
+          (local.get $oldPointer) (local.get $oldLength))
+        (call $appendStyleInvalidation (local.get $handle))))
+    (i32.const 1))
+
   ;; The items ($shorthandItems) of the declaration block whose first record
   ;; is $declarations after the CSSOM steps of $styleDeclare set ($remove 0)
   ;; or remove ($remove 1) property $name (an IDL name). The name and the
@@ -364,9 +567,17 @@
   (func $styleItemsDeclare
     (param $declarations i32) (param $name i32) (param $nameLength i32)
     (param $value i32) (param $valueLength i32) (param $important i32) (param $remove i32) (param $move i32) (result i32)
-    (local $entry i32) (local $index i32) (local $member i32) (local $flags i32) (local $count i32) (local $found i32)
     (call $shorthandItemsFromList (local.get $declarations))
+    (call $styleItemsApply (local.get $name) (local.get $nameLength) (local.get $value) (local.get $valueLength)
+      (local.get $important) (local.get $remove) (local.get $move)))
+  ;; The same steps on the items as they are.
+  (func $styleItemsApply
+    (param $name i32) (param $nameLength i32)
+    (param $value i32) (param $valueLength i32) (param $important i32) (param $remove i32) (param $move i32) (result i32)
+    (local $entry i32) (local $index i32) (local $member i32) (local $flags i32) (local $count i32) (local $found i32)
     (local.set $flags (i32.and (local.get $important) (i32.const 1)))
+    (if (call $allNamed (local.get $name) (local.get $nameLength))
+      (then (return (call $allItemsApply (local.get $value) (local.get $valueLength) (local.get $flags) (local.get $remove) (local.get $move)))))
     (local.set $entry (call $shorthandFind (local.get $name) (local.get $nameLength)))
     (if (local.get $remove)
       (then

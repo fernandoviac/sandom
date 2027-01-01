@@ -40,7 +40,8 @@
   ;; The host effects a record requests (CALLBACK_FIELD_EFFECTS bits): an
   ;; adopted node keeps its new document and moves its wrapper; an adopted
   ;; HTML canvas moves its context between the documents; an adopted
-  ;; element updates its image data; a style attribute reparses; a canvas
+  ;; element updates its image data; a style attribute names a font family,
+  ;; so its text goes through style_replace; a canvas
   ;; bitmap attribute resizes the context; a Range clone copies host
   ;; state; a removed node leaves the render surface and an inserted one
   ;; joins it (not for a moveBefore); a removal takes the Selection change;
@@ -69,7 +70,7 @@
   (global $CALLBACK_EFFECT_POPOVER_ATTRIBUTE i32 (i32.const 0x20000)) (; host ;)
   ;; The mutation notification of a record (CALLBACK_FIELD_NOTIFY): none,
   ;; a child list, an attribute, the class attribute, text, a control's
-  ;; value (property), or a control's state.
+  ;; value (property), a control's state, or the style attribute.
   (global $CALLBACK_NOTIFY_NONE i32 (i32.const 0)) (; host ;)
   (global $CALLBACK_NOTIFY_STRUCTURE i32 (i32.const 1)) (; host ;)
   (global $CALLBACK_NOTIFY_ATTRIBUTE i32 (i32.const 2)) (; host ;)
@@ -77,6 +78,7 @@
   (global $CALLBACK_NOTIFY_TEXT i32 (i32.const 4)) (; host ;)
   (global $CALLBACK_NOTIFY_PROPERTY i32 (i32.const 5)) (; host ;)
   (global $CALLBACK_NOTIFY_STATE i32 (i32.const 6)) (; host ;)
+  (global $CALLBACK_NOTIFY_STYLE i32 (i32.const 7)) (; host ;)
   ;; Set by an appender whose next record has no old value; the append
   ;; clears it.
   (global $callbackOldValueAbsent (mut i32) (i32.const 0))
@@ -105,6 +107,7 @@
     (call $freeRecordOwned)
     (global.set $recordsSheetMoved (i32.const 0))
     (global.set $callbackRecordCount (i32.const 0))
+    (global.set $styleAttributeState (i32.const 0))
     (global.set $observerMatchCount (i32.const 0))
     (global.set $slotRecordsScanned (i32.const 0)))
 
@@ -211,8 +214,14 @@
                 (if (i32.and (i32.ge_u (local.get $nameLength) (i32.const 2))
                     (i32.eq (i32.load16_u (local.get $name)) (i32.const 0x6e6f)))
                   (then (local.set $effects (i32.or (local.get $effects) (global.get $CALLBACK_EFFECT_EVENT_HANDLER)))))))))
+        ;; The style attribute changes the declarations of its element alone,
+        ;; as a change through CSSOM does.
         (if (i32.and (local.get $plain) (call $stringsEqual (local.get $name) (local.get $nameLength) (i32.const 0x03600610) (i32.const 5)))
-          (then (local.set $effects (i32.or (local.get $effects) (global.get $CALLBACK_EFFECT_STYLE_ATTRIBUTE)))))
+          (then
+            (local.set $notify (global.get $CALLBACK_NOTIFY_STYLE))
+            (local.set $effects (select (global.get $CALLBACK_EFFECT_STYLE_ATTRIBUTE) (i32.const 0)
+              (i32.and (global.get $styleAttributeState) (global.get $STYLE_ATTRIBUTE_REPLAY))))
+            (global.set $styleAttributeState (i32.const 0))))
         (if (i32.and (local.get $plain)
             (i32.and
               (call $detailsHtmlElementIs (call $selectionNode (i32.wrap_i64 (local.get $target))) (i32.const 0x036e44a0) (i32.const 6))
@@ -257,20 +266,29 @@
 
   ;; An inline-style mutation (styles.watpart, and the style attribute sync
   ;; it runs under $styleSyncing) invalidates the mutated element's own
-  ;; record unless some selector names the style attribute. It moves no
+  ;; record, and is an attribute change ($appendAttributeInvalidation) when
+  ;; the record of another element read this style attribute. It moves no
   ;; active sheet list.
   (func $appendStyleInvalidation (param $target i64)
     (local $node i32)
     (local.set $node (call $requireNode (local.get $target)))
-    (global.set $computedOwnOnly (if (result i32) (i32.ne (local.get $node) (i32.const 0))
-      (then (i32.eqz (call $computedSelects (local.get $node) (i32.const 8)))) (else (i32.const 0))))
     (global.set $computedSheetsKept (i32.const 1))
     (global.set $computedStyleOnlyBump (i32.const 1))
-    (call $appendInvalidationRecordRaw (local.get $target) (i32.const 2))
+    (if (i32.and (i32.ne (local.get $node) (i32.const 0))
+          (call $selectorRead (i32.wrap_i64 (local.get $target)) (global.get $SELECTOR_READ_STYLE)))
+      (then
+        (global.set $recordsAttributePointer (i32.const 0x036e7340))
+        (global.set $recordsAttributeLength (i32.const 5))
+        (call $appendAttributeInvalidation (local.get $target))
+        (global.set $recordsAttributePointer (i32.const 0))
+        (global.set $recordsAttributeLength (i32.const 0)))
+      (else
+        (global.set $computedOwnOnly (i32.ne (local.get $node) (i32.const 0)))
+        (call $appendInvalidationRecordRaw (local.get $target) (i32.const 2))
+        (if (global.get $computedOwnOnly) (then (call $computedMarkStale (local.get $target))))
+        (global.set $computedOwnOnly (i32.const 0))))
     (global.set $computedStyleOnlyBump (i32.const 0))
-    (global.set $computedSheetsKept (i32.const 0))
-    (if (global.get $computedOwnOnly) (then (call $computedMarkStale (local.get $target))))
-    (global.set $computedOwnOnly (i32.const 0)))
+    (global.set $computedSheetsKept (i32.const 0)))
   ;; A style or link element: its attributes (media, type, disabled,
   ;; href) and text are the document's active sheet set, which the core
   ;; evaluates per style generation (cascade-scope.watpart $scopeActive);
@@ -329,9 +347,10 @@
     (i32.const 0))
   ;; An attribute change (kind 2) reaches the element, its subtree and,
   ;; when some selector has a sibling combinator, its following siblings;
-  ;; with a child-only :has( its parent's subtree; with any other :has(
-  ;; selector of its tree it reaches ancestors: every element of a shadow
-  ;; tree ($recordsHasTree), or the whole cascade in the document's tree.
+  ;; when a :has() argument read the element, the anchors of the :has()
+  ;; ($recordsHasChanged); with a column selector of its tree every element
+  ;; of a shadow tree ($recordsShapeWhole), or the whole cascade in the
+  ;; document's tree.
   ;; The subtree leaves out the shadow trees whose rules do not read the
   ;; changed attribute ($recordsAttributePointer, set by attributes.watpart;
   ;; computed.watpart $computedInvalidateAttributeSubtree). The style
@@ -343,19 +362,16 @@
     (local $node i32)
     (local.set $node (call $requireNode (local.get $target)))
     (call $nodeMemoInvalidate)
-    (if (i32.or (call $recordsHasTree (local.get $node) (i32.const 2))
+    (if (i32.or
+          (i32.or (call $recordsShapeWhole (local.get $node) (i32.const 2))
+            (call $recordsHasChanged (local.get $node) (global.get $SELECTOR_READ_HAS_READ)
+              (call $recordsFormAttribute (global.get $recordsAttributePointer) (global.get $recordsAttributeLength))))
           (if (result i32) (call $recordsSheetOwner (local.get $node)) (then (call $recordsSheetWhole (local.get $node))) (else (i32.const 0))))
       (then (call $appendInvalidationRecordRaw (local.get $target) (i32.const 2)) (return)))
     (call $computedInvalidateAttributeSubtree (local.get $node)
       (global.get $recordsAttributePointer) (global.get $recordsAttributeLength))
     (if (call $computedSelects (local.get $node) (i32.const 1))
       (then (call $recordsInvalidateFollowingSiblingsAttribute (local.get $node))))
-    ;; A child-only :has( (shape flag 64) of the parent can match through
-    ;; this element's attributes.
-    (if (i32.and (call $computedSelects (local.get $node) (i32.const 64))
-          (i32.ne (i32.load offset=16 (local.get $node)) (i32.const 0)))
-      (then (call $computedInvalidateAttributeSubtree (call $scopeNode (i32.load offset=16 (local.get $node)))
-        (global.get $recordsAttributePointer) (global.get $recordsAttributeLength))))
     (global.set $computedOwnOnly (i32.const 1))
     (call $appendInvalidationRecordRaw (local.get $target) (i32.const 2))
     (global.set $computedOwnOnly (i32.const 0)))
@@ -365,7 +381,7 @@
   ;; ($computedInvalidateAttributeSubtree).
   (func $recordsInvalidateFollowingSiblingsAttribute (param $node i32)
     (local $sibling i32)
-    (local.set $sibling (i32.load offset=32 (local.get $node)))
+    (local.set $sibling (call $computedFirstSiblingReader (local.get $node)))
     (block $done (loop $siblings
       (br_if $done (i32.eqz (local.get $sibling)))
       (call $computedInvalidateAttributeSubtree (call $scopeNode (local.get $sibling))
@@ -375,15 +391,23 @@
   ;; The invalidation of a change of attribute $attribute other than style
   ;; (an attribute record: offset 4 its local name, 8 its length) of
   ;; element $handle (attributes.watpart $appendAttributeChangeInvalidation).
-  (data (i32.const 0x03680400) "classiddata-aria-")
+  (data (i32.const 0x036b6300) "classiddata-aria-")
   (func $recordsStyleOnlyAttribute (param $name i32) (param $length i32) (result i32)
-    (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x03680400) (i32.const 5)) (then (return (i32.const 1))))
-    (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x03680405) (i32.const 2)) (then (return (i32.const 1))))
+    (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036b6300) (i32.const 5)) (then (return (i32.const 1))))
+    (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036b6305) (i32.const 2)) (then (return (i32.const 1))))
     (if (i32.ge_u (local.get $length) (i32.const 5))
-      (then (if (call $stringsEqual (local.get $name) (i32.const 5) (i32.const 0x03680407) (i32.const 5)) (then (return (i32.const 1))))))
+      (then (if (call $stringsEqual (local.get $name) (i32.const 5) (i32.const 0x036b6307) (i32.const 5)) (then (return (i32.const 1))))))
     (if (i32.ge_u (local.get $length) (i32.const 5))
-      (then (if (call $stringsEqual (local.get $name) (i32.const 5) (i32.const 0x0368040c) (i32.const 5)) (then (return (i32.const 1))))))
+      (then (if (call $stringsEqual (local.get $name) (i32.const 5) (i32.const 0x036b630c) (i32.const 5)) (then (return (i32.const 1))))))
     (i32.const 0))
+  ;; Whether attribute [$name, +$length) can decide a form state of another
+  ;; element (:checked, :disabled, :default, :indeterminate, the validity
+  ;; pseudo-classes): any name but style, class, data-* and aria-*; an id
+  ;; can own a control by its form attribute.
+  (func $recordsFormAttribute (param $name i32) (param $length i32) (result i32)
+    (if (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036e7340) (i32.const 5)) (then (return (i32.const 0))))
+    (i32.or (i32.eqz (call $recordsStyleOnlyAttribute (local.get $name) (local.get $length)))
+      (call $stringsEqual (local.get $name) (local.get $length) (i32.const 0x036b6305) (i32.const 2))))
   (func $appendNamedAttributeInvalidation (param $handle i64) (param $attribute i32)
     (global.set $recordsAttributePointer (i32.load offset=4 (local.get $attribute)))
     (global.set $recordsAttributeLength (i32.load offset=8 (local.get $attribute)))
@@ -409,8 +433,10 @@
   ;; A child-list change (kind 1, the parent or host): the parent's whole
   ;; subtree, which holds the inserted or vacated position, every sibling
   ;; whose structural pseudo-class or sibling combinator can flip, and the
-  ;; parent's :empty; with a :has( of its tree every element of a shadow
-  ;; tree ($recordsHasTree), or the whole cascade in the document's tree.
+  ;; parent's :empty, which its siblings can read ($recordsEmptyChanged); when a :has() read the parent or its children, the
+  ;; anchors of the :has() ($recordsHasChanged); with a column selector of
+  ;; its tree every element of a shadow tree ($recordsShapeWhole), or the
+  ;; whole cascade in the document's tree.
   ;; Without a structural selector in the plan no stored record depends on
   ;; sibling position, so only the style generation moves (a new node holds
   ;; no record; a moved one resolves again with its subtree, nodes.watpart
@@ -438,7 +464,12 @@
     (local.set $whole (i32.or
       (if (result i32) (local.get $sheet)
         (then (call $recordsSheetWhole (local.get $node))) (else (i32.const 0)))
-      (call $recordsHasTree (local.get $node) (i32.const 2))))
+      (i32.or (call $recordsShapeWhole (local.get $node) (i32.const 2))
+        (call $recordsHasChanged (local.get $node)
+          (i32.or (i32.or (global.get $SELECTOR_READ_HAS_READ) (global.get $SELECTOR_READ_HAS_SIBLINGS))
+            (i32.or (global.get $SELECTOR_READ_HAS_OWN)
+              (i32.or (global.get $SELECTOR_READ_HAS_INSIDE) (global.get $SELECTOR_READ_HAS_OTHER))))
+          (i32.const 1)))))
     (global.set $recordsSheetMoved (i32.const 0))
     (if (local.get $whole)
       (then (call $appendInvalidationRecordRaw (local.get $target) (i32.const 1)) (return)))
@@ -446,6 +477,8 @@
     (local.set $type (i32.load (local.get $node)))
     (if (i32.eq (local.get $type) (i32.const 1))
       (then
+        (call $recordsEmptyChanged (local.get $node))
+        (call $recordsTextareaChanged (local.get $node))
         (if (i32.load offset=36 (local.get $node))
           (then (call $recordsHostChildList (local.get $node)))
           (else
@@ -465,12 +498,11 @@
     (global.set $computedOwnOnly (i32.const 0)))
   ;; A child-list change of shadow host $node. Its slots' assignment moved:
   ;; each slot of its shadow tree resolves again with its subtree (the
-  ;; slot's :has-slotted state; its fallback content) and, with a :has() of
-  ;; that tree, every element of it ($recordsHasTree). With a structural
+  ;; slot's :has-slotted state; its fallback content) and the anchors whose
+  ;; :has() read that state ($recordsHasChanged). With a structural
   ;; selector the host's own record (:empty) and its children's subtrees
   ;; (their sibling positions) too. With at most one child left the host's
-  ;; :empty can have changed: its following siblings resolve again under a
-  ;; sibling selector ("a:empty + b"), and the elements of its shadow tree
+  ;; :empty can have changed: the elements of its shadow tree resolve again
   ;; when that tree's own rules hold a structural selector
   ;; (":host(:empty) .a"). An assigned child that moved resolves again
   ;; under its new slot by its parent serial.
@@ -484,21 +516,23 @@
         (local.set $first (i32.load offset=20 (local.get $node)))
         (if (if (result i32) (i32.eqz (local.get $first)) (then (i32.const 1)) (else (i32.eqz (i32.load offset=32 (call $scopeNode (local.get $first))))))
           (then
-            (if (call $computedSelects (local.get $node) (i32.const 1))
-              (then (call $computedInvalidateFollowingSiblings (local.get $node))))
             (if (call $computedTreeHostSelects (local.get $shadow) (i32.const 4))
               (then (call $computedInvalidateTreeElements (local.get $shadow))))))))
     (call $recordsInvalidateSlots (local.get $shadow))
-    (drop (call $recordsHasTree (local.get $shadow) (i32.const 2))))
+    (drop (call $recordsShapeWhole (local.get $shadow) (i32.const 2))))
   ;; Each slot of the tree under $node, not of nested shadow trees, as a
   ;; state change of the slot (computed.watpart $elementStateInvalidate):
-  ;; its subtree, and its following siblings when a selector reads their
+  ;; its own record and its fallback content, and its following siblings when a selector reads their
   ;; state (shape flag 128).
   (func $recordsInvalidateSlots (param $node i32)
     (local $child i32)
     (if (call $slotIsSlotElement (local.get $node))
       (then
-        (call $computedInvalidateSubtree (local.get $node))
+        ;; Not the nodes that stay assigned: :has-slotted changes with the
+        ;; first or the last assigned node alone.
+        (call $computedInvalidateOwn (local.get $node))
+        (call $computedInvalidateChildren (local.get $node))
+        (drop (call $recordsHasChanged (local.get $node) (global.get $SELECTOR_READ_HAS_STATE) (i32.const 0)))
         (if (call $computedSelects (local.get $node) (i32.const 128))
           (then (call $computedInvalidateFollowingSiblings (local.get $node))))))
     (local.set $child (i32.load offset=20 (local.get $node)))
@@ -507,11 +541,26 @@
       (call $recordsInvalidateSlots (call $scopeNode (local.get $child)))
       (local.set $child (i32.load offset=32 (call $scopeNode (local.get $child))))
       (br $children))))
-  ;; A character-data change (kind 3): the parent element and its subtree;
-  ;; with sibling selectors the parent's following siblings (their :empty
-  ;; cannot change, but an :nth-child(of :empty) can); with a :has( of its
-  ;; tree every element of a shadow tree ($recordsHasTree), or the whole
-  ;; cascade in the document's tree. Without a structural selector only the
+  ;; The :empty state of element $node can have changed: the siblings whose
+  ;; match read it (selectors.watpart EMPTY mark) resolve again.
+  (func $recordsEmptyChanged (param $node i32)
+    (if (call $selectorRead (call $nodeIndexFromPointer (local.get $node)) (global.get $SELECTOR_READ_EMPTY))
+      (then (call $computedInvalidateFollowingSiblings (local.get $node)))))
+  ;; The text of textarea $node changed (HTML §4.10.11, "children changed
+  ;; steps"): its default value, and with it its value, decide
+  ;; :placeholder-shown and its validity.
+  (func $recordsTextareaChanged (param $node i32)
+    (local $index i32)
+    (local.set $index (call $nodeIndexFromPointer (local.get $node)))
+    (if (call $inputControlTag (local.get $index) (i32.const 0x036e5814) (i32.const 8))
+      (then (call $validityInvalidate (local.get $index)))))
+  ;; A character-data change (kind 3): the parent element's own record, when
+  ;; a match read its children (:empty), and the siblings that read its
+  ;; :empty ($recordsEmptyChanged); when a pseudo-class
+  ;; of a :has() argument read the parent, the anchors of the :has()
+  ;; ($recordsHasChanged); with a column selector of its tree every element
+  ;; of a shadow tree ($recordsShapeWhole), or the whole cascade in the
+  ;; document's tree. Without a structural selector only the
   ;; element whose auto directionality reads the text restyles
   ;; (directionality.watpart); no other stored record reads text.
   (func $appendTextInvalidation (param $target i64)
@@ -521,24 +570,32 @@
       (then (local.set $parent (call $scopeNode (i32.load offset=16 (local.get $node))))))
     ;; An option's text in a datalist moves a slider's tick (input-number.watpart).
     (if (local.get $node) (then (call $rangeListTextChanged (i32.wrap_i64 (local.get $target)))))
-    (if (i32.or (call $recordsHasTree (local.get $node) (i32.const 2))
+    (if (i32.or
+          (i32.or (call $recordsShapeWhole (local.get $node) (i32.const 2))
+            (if (result i32) (local.get $parent)
+              (then (call $recordsHasChanged (local.get $parent) (global.get $SELECTOR_READ_HAS_STATE)
+                (call $recordsFormText (local.get $parent))))
+              (else (i32.const 0))))
           (if (result i32) (call $recordsSheetOwner (local.get $parent)) (then (call $recordsSheetWhole (local.get $parent))) (else (i32.const 0))))
       (then (call $appendInvalidationRecordRaw (local.get $target) (i32.const 3)) (return)))
     (call $directionalityTextChanged (local.get $node))
-    (if (call $computedSelects (local.get $node) (i32.const 4)) (then
-      (call $computedInvalidateTextParent (local.get $node))
-      (if (i32.and (call $computedSelects (local.get $node) (i32.const 1)) (i32.ne (i32.load offset=16 (local.get $node)) (i32.const 0)))
-        (then (call $computedInvalidateFollowingSiblings (call $scopeNode (i32.load offset=16 (local.get $node))))))))
+    (if (local.get $parent) (then
+      (if (call $selectorRead (i32.load offset=16 (local.get $node)) (global.get $SELECTOR_READ_CHILD_LIST))
+        (then (call $computedInvalidateOwn (local.get $parent))))
+      (call $recordsEmptyChanged (local.get $parent))
+      (call $recordsTextareaChanged (local.get $parent))
+      (if (i32.load offset=36 (local.get $parent)) (then
+        (if (call $computedTreeHostSelects (call $scopeNode (i32.load offset=36 (local.get $parent))) (i32.const 4))
+          (then (call $computedInvalidateTreeElements (call $scopeNode (i32.load offset=36 (local.get $parent))))))))))
     (global.set $computedOwnOnly (i32.const 1))
     (call $appendInvalidationRecordRaw (local.get $target) (i32.const 3))
     (global.set $computedOwnOnly (i32.const 0)))
-  ;; A change of $node that a :has( rule of its tree can read (shape flag
-  ;; $flag: 2, or 32 for a pointer state; computed.watpart
-  ;; $computedTreeSelects). A selector's :has( argument matches in its
-  ;; subject's tree, so in a shadow tree every element of that tree
-  ;; resolves again and the change goes on to its scoped path (0); in the
-  ;; document's tree the change takes the whole cascade (1).
-  (func $recordsHasTree (param $node i32) (param $flag i32) (result i32)
+  ;; A change of $node under selector shape flag $flag of its tree
+  ;; (computed.watpart $computedTreeSelects; cascade-plan.watpart), which
+  ;; can move the match of any element of that tree: in a shadow tree every
+  ;; element of it resolves again and the change goes on to its scoped path
+  ;; (0); in the document's tree the change takes the whole cascade (1).
+  (func $recordsShapeWhole (param $node i32) (param $flag i32) (result i32)
     (local $index i32) (local $root i32)
     (if (i32.eqz (call $computedTreeSelects (local.get $node) (local.get $flag))) (then (return (i32.const 0))))
     (local.set $index (call $nodeIndexFromPointer (local.get $node)))
@@ -547,6 +604,107 @@
     (if (i32.eqz (local.get $root)) (then (return (i32.const 1))))
     (call $computedInvalidateTreeElements (call $scopeNode (local.get $root)))
     (i32.const 0))
+  ;; Whether $parent or an ancestor is an option or a textarea, whose text
+  ;; can decide a control's value and so the validity of other elements.
+  (func $recordsFormText (param $parent i32) (result i32)
+    (loop $ancestors
+      (if (i32.ne (i32.load (local.get $parent)) (i32.const 1)) (then (return (i32.const 0))))
+      (if (i32.or
+            (call $stringsEqual (i32.load offset=52 (local.get $parent)) (i32.load offset=56 (local.get $parent)) (i32.const 0x036e580d) (i32.const 6))
+            (call $stringsEqual (i32.load offset=52 (local.get $parent)) (i32.load offset=56 (local.get $parent)) (i32.const 0x036e5814) (i32.const 8)))
+        (then (return (i32.const 1))))
+      (if (i32.eqz (i32.load offset=16 (local.get $parent))) (then (return (i32.const 0))))
+      (local.set $parent (call $scopeNode (i32.load offset=16 (local.get $parent))))
+      (br $ancestors))
+    (unreachable))
+  ;; A change of $node that a :has() match read when the node has one of
+  ;; the marks $bits (selectors.watpart $selectorTreeReadTable): its
+  ;; attributes (HAS_READ), its state or its text (HAS_STATE), or its child
+  ;; list (HAS_READ, HAS_SIBLINGS or a mark of an anchor). The anchors of
+  ;; those matches resolve again ($recordsHasAnchors). With $form the change
+  ;; can also decide the form state of an element elsewhere in the tree
+  ;; (HAS_TREE), which no mark of $node tells: then as $recordsShapeWhole.
+  ;; Answers 1 when the change takes the whole cascade.
+  (func $recordsHasChanged (param $node i32) (param $bits i32) (param $form i32) (result i32)
+    (local $index i32)
+    (if (i32.eqz (call $computedTreeSelects (local.get $node) (i32.const 64))) (then (return (i32.const 0))))
+    (local.set $index (call $nodeIndexFromPointer (local.get $node)))
+    (if (if (result i32) (local.get $form)
+          (then (call $selectorRead
+            (if (result i32) (i32.eq (i32.load (local.get $node)) (i32.const 11))
+              (then (local.get $index)) (else (call $scopeRootIndex (local.get $index))))
+            (global.get $SELECTOR_READ_HAS_TREE)))
+          (else (i32.const 0)))
+      (then (return (call $recordsShapeWhole (local.get $node) (i32.const 64)))))
+    (if (call $selectorRead (local.get $index) (local.get $bits))
+      (then (call $recordsHasAnchors (local.get $node) (local.get $index)
+        (i32.and (local.get $bits) (global.get $SELECTOR_READ_HAS_SIBLINGS)))))
+    (i32.const 0))
+  ;; Marks stale what the :has() anchors that can read $node hold: its
+  ;; ancestors, and under HAS_SIBLINGS the preceding siblings of it and of
+  ;; its ancestors; for its child list ($children) also $node and, under
+  ;; HAS_SIBLINGS, its children. A HAS_OWN anchor resolves its own record
+  ;; again; a HAS_INSIDE anchor its subtree, one time for the outermost of
+  ;; the ancestors; a HAS_OTHER anchor its subtree and, under a sibling
+  ;; combinator, its following siblings. Of the HAS_OTHER anchors only the outermost is
+  ;; marked, last: each is the anchor before, one of its ancestors, or a
+  ;; preceding sibling of one, so its subtree and following siblings hold
+  ;; all that the ones before reach. HAS_SIBLINGS comes from a :has( with a
+  ;; sibling combinator, which sets shape flag 1.
+  (func $recordsHasAnchors (param $node i32) (param $index i32) (param $children i32)
+    (local $sibling i32) (local $outer i32) (local $inside i32)
+    (if (local.get $children)
+      (then
+        (if (call $selectorRead (local.get $index) (global.get $SELECTOR_READ_HAS_SIBLINGS))
+          (then
+            (local.set $sibling (i32.load offset=20 (local.get $node)))
+            (block $done (loop $siblings
+              (br_if $done (i32.eqz (local.get $sibling)))
+              (local.set $outer (call $recordsHasAnchor (local.get $sibling) (local.get $outer)))
+              (br_if $done (local.get $outer))
+              (call $recordsHasInside (local.get $sibling))
+              (local.set $sibling (i32.load offset=32 (call $scopeNode (local.get $sibling))))
+              (br $siblings)))))
+        (local.set $outer (call $recordsHasAnchor (local.get $index) (local.get $outer)))
+        (if (call $selectorRead (local.get $index) (global.get $SELECTOR_READ_HAS_INSIDE))
+          (then (local.set $inside (local.get $index))))))
+    (block $root (loop $ancestors
+      (local.set $index (i32.load offset=16 (local.get $node)))
+      (br_if $root (i32.eqz (local.get $index)))
+      (if (call $selectorRead (local.get $index) (global.get $SELECTOR_READ_HAS_SIBLINGS))
+        (then
+          (local.set $sibling (i32.load offset=28 (local.get $node)))
+          (block $done (loop $siblings
+            (br_if $done (i32.eqz (local.get $sibling)))
+            (local.set $outer (call $recordsHasAnchor (local.get $sibling) (local.get $outer)))
+            (call $recordsHasInside (local.get $sibling))
+            (local.set $sibling (i32.load offset=28 (call $scopeNode (local.get $sibling))))
+            (br $siblings)))))
+      (local.set $node (call $scopeNode (local.get $index)))
+      (br_if $root (i32.ne (i32.load (local.get $node)) (i32.const 1)))
+      (local.set $outer (call $recordsHasAnchor (local.get $index) (local.get $outer)))
+      (if (call $selectorRead (local.get $index) (global.get $SELECTOR_READ_HAS_INSIDE))
+        (then (local.set $inside (local.get $index))))
+      (br $ancestors)))
+    (if (local.get $inside) (then (call $computedInvalidateSubtree (call $scopeNode (local.get $inside)))))
+    (if (local.get $outer)
+      (then
+        (local.set $node (call $scopeNode (local.get $outer)))
+        (call $computedInvalidateSubtree (local.get $node))
+        (if (call $computedSelects (local.get $node) (i32.const 1))
+          (then (call $computedInvalidateFollowingSiblings (local.get $node)))))))
+  ;; A sibling of the $recordsHasAnchors walk: the subtree of a HAS_INSIDE
+  ;; anchor.
+  (func $recordsHasInside (param $index i32)
+    (if (call $selectorRead (local.get $index) (global.get $SELECTOR_READ_HAS_INSIDE))
+      (then (call $computedInvalidateSubtree (call $scopeNode (local.get $index))))))
+  ;; One node of the $recordsHasAnchors walk: answers $index for a HAS_OTHER
+  ;; anchor, else $outer after marking a HAS_OWN anchor's record.
+  (func $recordsHasAnchor (param $index i32) (param $outer i32) (result i32)
+    (if (call $selectorRead (local.get $index) (global.get $SELECTOR_READ_HAS_OTHER)) (then (return (local.get $index))))
+    (if (call $selectorRead (local.get $index) (global.get $SELECTOR_READ_HAS_OWN))
+      (then (call $computedInvalidateOwn (call $scopeNode (local.get $index)))))
+    (local.get $outer))
   (func $appendInvalidationRecordRaw (param $target i64) (param $kind i32)
     (call $computedBumpHandle (local.get $target))
     (call $appendCallbackRecord

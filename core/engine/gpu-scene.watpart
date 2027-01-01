@@ -2,7 +2,7 @@
   ;; height16, format20, instances24, fullTarget28, lastRect32, lastShadow36,
   ;; lastText40, linearSampler44, imageSamplers48..60, pipelines64..103,
   ;; unpremultiply104, resourceEncoder108, groups112, bind entries128..207,
-  ;; uniform scratch208..879.
+  ;; uniform scratch208..879, passes of resourceEncoder880.
   ;; Slot: next0, category4, taken8; buffer blocks16/32/48 (handle, capacity,
   ;; cache pointer, written length); bind64, texture68, sampler72, pipeline76,
   ;; clip80, zeroRecords84. Texture: next0, handle4, width8, height12, format16,
@@ -16,7 +16,7 @@
   (func (export "gpu_scene_create") (param $stream i32) (param $width i32) (param $height i32) (param $format i32)
     (local $scene i32)
     (if (i32.load offset=60 (local.get $stream)) (then (unreachable)))
-    (local.set $scene (call $gpuAllocate (i32.const 880)))
+    (local.set $scene (call $gpuAllocate (i32.const 884)))
     (i32.store offset=60 (local.get $stream) (local.get $scene))
     (i32.store offset=8 (local.get $scene) (i32.const 1))
     (i32.store offset=12 (local.get $scene) (local.get $width))
@@ -202,6 +202,7 @@
     (memory.fill (i32.add (local.get $scene) (i32.const 32)) (i32.const 0) (i32.const 12))
     (i32.store offset=44 (local.get $stream) (i32.const 0))
     (i32.store offset=108 (local.get $scene) (i32.const 0))
+    (i32.store offset=880 (local.get $scene) (i32.const 0))
     (local.set $slot (i32.load (local.get $scene)))
     (block $done (loop $slots (br_if $done (i32.eqz (local.get $slot)))
       (i32.store offset=8 (local.get $slot) (i32.const 0))
@@ -542,6 +543,21 @@
     (call $gpuDraw (local.get $stream) (local.get $pass) (i32.const 1))
     (call $gpuEndPass (local.get $stream) (local.get $pass))
     (call $gpuDestroy (local.get $stream) (local.get $group)))
+  ;; The passes that the resource encoder of a frame takes before the frame
+  ;; submits it and goes on with another. wgpu gives each pass a command
+  ;; buffer of its own, and its Metal queue holds 2048 that are not
+  ;; committed: a frame whose first images need more conversion and mip
+  ;; passes in one submission loses the device. The passes of the scene read
+  ;; the images in queue order, whichever submission made them.
+  (global $GPU_RESOURCE_PASSES_PER_SUBMISSION i32 (i32.const 512))
+  ;; Counts $passes more in the resource encoder, and submits it when it is
+  ;; full.
+  (func $gpuResourcePasses (param $stream i32) (param $scene i32) (param $passes i32)
+    (i32.store offset=880 (local.get $scene) (i32.add (i32.load offset=880 (local.get $scene)) (local.get $passes)))
+    (if (i32.lt_u (i32.load offset=880 (local.get $scene)) (global.get $GPU_RESOURCE_PASSES_PER_SUBMISSION)) (then (return)))
+    (call $gpuSubmitCopies (local.get $stream) (i32.load offset=108 (local.get $scene)))
+    (i32.store offset=108 (local.get $scene) (i32.const 0))
+    (i32.store offset=880 (local.get $scene) (i32.const 0)))
   ;; Image transport descriptor: flags0 (GPU1, glyph2, opaque4, retained8,
   ;; pixelated16), width4, height8, format12, sourceHandle16, identity20,
   ;; bytes24, byteLength28, rowBytes32, uniform36, instances40, count44,
@@ -604,6 +620,7 @@
       (local.set $group (call $gpuGroup (local.get $stream) (local.get $pipeline) (local.get $entries) (i32.const 2)))
       (call $gpuImagePass (local.get $stream) (local.get $encoder) (local.get $target) (local.get $level) (local.get $pipeline) (local.get $group) (i32.load offset=56 (local.get $input)))
       (local.set $level (i32.add (local.get $level) (i32.const 1))) (br $mips)))
+    (call $gpuResourcePasses (local.get $stream) (local.get $scene) (local.get $mips))
     (i32.store offset=48 (local.get $texture) (i32.const 1))
     (local.get $target))
   (func $gpuSceneResourceEncoder (export "gpu_scene_resource_encoder") (param $stream i32) (result i32)

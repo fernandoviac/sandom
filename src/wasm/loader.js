@@ -135,7 +135,7 @@ function trapMessage(name, site, observed, limit) {
 
 function attributeEngineTraps(exports) {
   const attributed = { ...exports };
-  for (const name of ["layout", "emit_commands", "frame_commands", "scene_layout", "scene_emit_commands", "page_advance"]) {
+  for (const name of ["layout", "emit_commands", "frame_commands", "scene_layout", "scene_emit_commands", "page_advance", "page_revisit"]) {
     const call = exports[name];
     attributed[name] = function () {
       try {

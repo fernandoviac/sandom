@@ -4,18 +4,22 @@
   ;; order, with its glyphs in visual order. Coordinates are CSS px, as the
   ;; engine lays out.
   ;;
-  ;; Operation record (80 bytes): u32 source row (the prepared run's source
+  ;; Operation record (TEXT_CAPTURE_OPERATION_SIZE bytes): u32 source row (the prepared run's source
   ;; id; the emitted row for a row without a run), u32 first glyph, u32
   ;; glyph count, u32 1 for a right-to-left run, then f64 x, y, width and
   ;; height of its line rectangle, then u64 its owner node's handle and u32
   ;; its owner kind (geometry_text_capture), u32 the emitted row, then f64
-  ;; top and height of its text box (a query emit's; 0 otherwise).
+  ;; top and height of its text box (a query emit's; 0 otherwise), then six
+  ;; f64 of a query emit: the affine from the space of its rectangles to the
+  ;; user space of its SVG text content element (a place on a textPath's
+  ;; path), the identity for other text.
   ;; Glyph record (24 bytes): f64 x, f64 width, u32 source start, u32 source
   ;; end, in UTF-16 code units of the owner text node's data as the
   ;; publication holds it, for a run whose owner is a text node (the
   ;; prepared run's source offsets, result offset 36), and of the prepared
   ;; run otherwise. Adjacent glyphs that one scalar of the node's data gave
   ;; (the two S of an uppercase ß) are one glyph record, as in Blink.
+  (global $TEXT_CAPTURE_OPERATION_SIZE i32 (i32.const 128))
   (global $textCaptureOperations (mut i32) (i32.const 0))
   (global $textCaptureOperationCapacity (mut i32) (i32.const 0))
   (global $textCaptureOperationCount (mut i32) (i32.const 0))
@@ -247,10 +251,13 @@
                 (then
                   (local.set $mapping (i32.load offset=36 (local.get $result)))
                   (local.set $preparedLength (local.get $runLength)))
-                (else (if (global.get $textCaptureQuery) (then (local.set $table (i32.const 0))))))))
+                ;; A text control's offsets are UTF-16 offsets of its value;
+                ;; generated text of a query needs none.
+                (else (if (i32.and (global.get $textCaptureQuery) (i32.ne (local.get $ownerKind) (i32.const 1)))
+                  (then (local.set $table (i32.const 0))))))))
           ;; Grow the operation and glyph stores.
           (call $textCaptureGrow (global.get $textCaptureOperations) (global.get $textCaptureOperationCapacity)
-            (i32.add (global.get $textCaptureOperationCount) (i32.const 1)) (i32.const 80))
+            (i32.add (global.get $textCaptureOperationCount) (i32.const 1)) (global.get $TEXT_CAPTURE_OPERATION_SIZE))
           (local.set $capacity) (local.set $grown)
           (if (i32.eqz (local.get $grown)) (then (call $resourceError) (return (i32.const -1))))
           (global.set $textCaptureOperations (local.get $grown))
@@ -270,7 +277,7 @@
           (local.set $x (f64.add (local.get $stickyX)
             (f64.promote_f32 (f32.load (i32.add (local.get $command) (global.get $renderer_engine_CMD_TEXT_OFFSET_X))))))
           (local.set $width (f64.const 0))
-          (local.set $operation (i32.add (global.get $textCaptureOperations) (i32.mul (global.get $textCaptureOperationCount) (i32.const 80))))
+          (local.set $operation (i32.add (global.get $textCaptureOperations) (i32.mul (global.get $textCaptureOperationCount) (global.get $TEXT_CAPTURE_OPERATION_SIZE))))
           (i32.store (local.get $operation) (local.get $source))
           (i32.store offset=4 (local.get $operation) (global.get $textCaptureGlyphCount))
           (i32.store offset=8 (local.get $operation) (local.get $glyphCount))
@@ -449,7 +456,8 @@
               (local.set $ascent (f64.promote_f32 (call $renderer_engine_textFontExtent (local.get $row) (i32.const 0))))
               (local.set $descent (f64.promote_f32 (call $renderer_engine_textFontExtent (local.get $row) (i32.const 1))))
               (f64.store offset=64 (local.get $operation) (f64.sub (local.get $baseline) (local.get $ascent)))
-              (f64.store offset=72 (local.get $operation) (f64.add (local.get $ascent) (local.get $descent)))))
+              (f64.store offset=72 (local.get $operation) (f64.add (local.get $ascent) (local.get $descent)))
+              (call $textCaptureSvg (local.get $operation) (local.get $row))))
           (global.set $textCaptureGlyphCount (i32.add (global.get $textCaptureGlyphCount) (local.get $written)))
           (global.set $textCaptureOperationCount (i32.add (global.get $textCaptureOperationCount) (i32.const 1)))))
       (local.set $offset (i32.add (local.get $offset) (local.get $size)))
@@ -465,6 +473,38 @@
         (local.set $hasRow (i32.const 0))
         (br $streams))))
     (global.get $textCaptureOperationCount))
+
+  ;; The SVG part of query operation $operation of emitted row $row: the
+  ;; affine at 80, and for SVG text the text box that getBBox measures
+  ;; ($geometrySvgTextBox), whose ascent and descent round at the text's
+  ;; screen scale.
+  ;; The parent rows ($svgRowParents) of a query's scan, once it met SVG
+  ;; text; 0 before.
+  (global $textCaptureParents (mut i32) (i32.const 0))
+  (func $textCaptureSvg (param $operation i32) (param $row i32)
+    (local $record i32) (local $affine i32) (local $box i32) (local $index i32)
+    (local.set $affine (i32.add (local.get $operation) (i32.const 80)))
+    (memory.fill (local.get $affine) (i32.const 0) (i32.const 48))
+    (f64.store (local.get $affine) (f64.const 1))
+    (f64.store offset=24 (local.get $affine) (f64.const 1))
+    (local.set $record (call $renderer_engine_nodePtrOf (local.get $row)))
+    (if (i32.eqz (call $geometrySvgText (local.get $record))) (then (return)))
+    (if (i32.eqz (global.get $textCaptureParents)) (then (global.set $textCaptureParents (call $svgRowParents))))
+    (if (i32.eqz (global.get $textCaptureParents)) (then (return)))
+    (local.set $box (call $allocateTransient (i32.const 32)))
+    (if (call $geometrySvgTextBox (local.get $row) (local.get $box)
+          (call $svgTextScreenScale (local.get $row) (global.get $textCaptureParents)))
+      (then
+        (f64.store offset=64 (local.get $operation) (f64.load offset=8 (local.get $box)))
+        (f64.store offset=72 (local.get $operation) (f64.sub (f64.load offset=24 (local.get $box)) (f64.load offset=8 (local.get $box))))))
+    (if (i32.eqz (call $renderer_engine_svgTextOnPath (local.get $record))) (then (return)))
+    (block $done (loop $values
+      (br_if $done (i32.ge_u (local.get $index) (i32.const 6)))
+      (f64.store (i32.add (local.get $affine) (i32.shl (local.get $index) (i32.const 3)))
+        (f64.promote_f32 (f32.load (i32.add (i32.add (local.get $record) (global.get $ENGINE_LAYOUT_NODE_OFFSET_TRANSFORM))
+          (i32.shl (local.get $index) (i32.const 2))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $values))))
 
   ;; The grapheme cluster boundaries (UAX #29) of the prepared run at $bytes
   ;; ($length bytes) in $textCaptureBoundaries: byte $i is 1 when prepared
@@ -527,7 +567,10 @@
   ;; (2) rows name a node. A first line's text (24) is its original's
   ;; (its owner row), whose node's data its offset map names. Its kind: 1
   ;; for an input or textarea element, 2 for a text node of non-generated
-  ;; text, 0 for no owner.
+  ;; text, 0 for no owner. A query's SVG text of character data alone
+  ;; ($sceneSvgTextLeaf) has its first text node with data as its owner; the
+  ;; offsets of its glyphs count in the data of its text nodes one after
+  ;; another.
   (func $textCaptureOwner (param $publication i32) (param $row i32) (result i64 i32)
     (local $identity i32) (local $kind i32) (local $owner i32) (local $generated i32) (local $node i32) (local $handle i64)
     (if (i32.or (i32.eqz (local.get $publication)) (i32.ge_u (local.get $row) (i32.load offset=4 (local.get $publication))))
@@ -566,6 +609,11 @@
               (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)) (i32.const 0x036e5800) (i32.const 5))
               (call $stringsEqual (i32.load offset=52 (local.get $node)) (i32.load offset=56 (local.get $node)) (i32.const 0x036e5814) (i32.const 8)))
           (then (return (local.get $handle) (i32.const 1))))
+        (if (i32.and (global.get $textCaptureQuery)
+              (i32.and (i32.eqz (local.get $generated)) (i32.eq (call $sceneSvgTag (local.get $node)) (i32.const 9))))
+          (then
+            (local.set $owner (call $svgTextLeafFirst (local.get $node)))
+            (if (local.get $owner) (then (return (call $handleForIndex (local.get $owner)) (i32.const 2))))))
         (return (i64.const 0) (i32.const 0))))
     (if (i32.and (i32.eq (i32.load (local.get $node)) (i32.const 3)) (i32.eqz (local.get $generated)))
       (then (return (local.get $handle) (i32.const 2))))
@@ -599,7 +647,7 @@
     (local $block i32) (local $operations i32) (local $glyphs i32) (local $index i32)
     (local $operation i32) (local $kind i32) (local $handle i64)
     (local.set $block (call $tryAllocate (i32.const 24)))
-    (local.set $operations (call $tryAllocate (select (i32.mul (local.get $count) (i32.const 80)) (i32.const 1) (local.get $count))))
+    (local.set $operations (call $tryAllocate (select (i32.mul (local.get $count) (global.get $TEXT_CAPTURE_OPERATION_SIZE)) (i32.const 1) (local.get $count))))
     (local.set $glyphs (call $tryAllocate (select (i32.mul (global.get $textCaptureGlyphCount) (i32.const 24)) (i32.const 1)
       (global.get $textCaptureGlyphCount))))
     (if (i32.or (i32.eqz (local.get $block)) (i32.or (i32.eqz (local.get $operations)) (i32.eqz (local.get $glyphs))))
@@ -608,11 +656,11 @@
         (if (local.get $operations) (then (call $free (local.get $operations))))
         (if (local.get $glyphs) (then (call $free (local.get $glyphs))))
         (call $resourceError) (return (i32.const 0))))
-    (memory.copy (local.get $operations) (global.get $textCaptureOperations) (i32.mul (local.get $count) (i32.const 80)))
+    (memory.copy (local.get $operations) (global.get $textCaptureOperations) (i32.mul (local.get $count) (global.get $TEXT_CAPTURE_OPERATION_SIZE)))
     (memory.copy (local.get $glyphs) (global.get $textCaptureGlyphs) (i32.mul (global.get $textCaptureGlyphCount) (i32.const 24)))
     (block $owned (loop $owners
       (br_if $owned (i32.ge_u (local.get $index) (local.get $count)))
-      (local.set $operation (i32.add (local.get $operations) (i32.mul (local.get $index) (i32.const 80))))
+      (local.set $operation (i32.add (local.get $operations) (i32.mul (local.get $index) (global.get $TEXT_CAPTURE_OPERATION_SIZE))))
       (call $textCaptureOwner (local.get $publication) (i32.load (local.get $operation)))
       (local.set $kind)
       (local.set $handle)
@@ -633,39 +681,61 @@
   ;; publication $publicationHandle's, moved by $dx and $dy (the place of a
   ;; page laid out in its own coordinates in the space of a paged surface;
   ;; 0 and 0 for the page shown): its line rectangles and text tops by the
-  ;; offsets, its glyphs by $dx. The caller owns the capture
+  ;; offsets, its glyphs by $dx. SVG text stays in its user space, whose
+  ;; place the geometry record of its element holds. The caller owns the capture
   ;; (geometry_text_store_of_query or geometry_text_release). 0 after an
   ;; error.
   (func (export "geometry_text_query_capture") (param $bytes i32) (param $results i32) (param $publicationHandle i32)
     (param $dx f64) (param $dy f64) (result i32)
     (local $count i32) (local $publication i32) (local $capture i32) (local $index i32) (local $at i32)
+    (local $glyph i32) (local $end i32)
     (call $beginOperation)
     (local.set $publication (call $publicationFind (local.get $publicationHandle)))
     (if (i32.eqz (local.get $publication)) (then (call $resourceError) (return (i32.const 0))))
     (global.set $textCaptureQuery (i32.const 1))
+    (global.set $textCaptureParents (i32.const 0))
     (global.set $textCapturePublication (local.get $publication))
     (local.set $count (call $textCaptureScan (local.get $bytes) (local.get $results)))
+    (if (i32.ge_s (local.get $count) (i32.const 0))
+      (then (local.set $capture (call $textCaptureBlock (local.get $count) (local.get $publication)))))
     (global.set $textCaptureQuery (i32.const 0))
     (global.set $textCapturePublication (i32.const 0))
-    (if (i32.lt_s (local.get $count) (i32.const 0)) (then (return (i32.const 0))))
-    (local.set $capture (call $textCaptureBlock (local.get $count) (local.get $publication)))
     (if (i32.eqz (local.get $capture)) (then (return (i32.const 0))))
     (block $operationsDone (loop $operations
       (br_if $operationsDone (i32.ge_u (local.get $index) (local.get $count)))
-      (local.set $at (i32.add (i32.load offset=12 (local.get $capture)) (i32.mul (local.get $index) (i32.const 80))))
+      (local.set $at (i32.add (i32.load offset=12 (local.get $capture)) (i32.mul (local.get $index) (global.get $TEXT_CAPTURE_OPERATION_SIZE))))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br_if $operations (call $geometrySvgText (call $renderer_engine_nodePtrOf (i32.load offset=60 (local.get $at)))))
       (f64.store offset=16 (local.get $at) (f64.add (f64.load offset=16 (local.get $at)) (local.get $dx)))
       (f64.store offset=24 (local.get $at) (f64.add (f64.load offset=24 (local.get $at)) (local.get $dy)))
       (f64.store offset=64 (local.get $at) (f64.add (f64.load offset=64 (local.get $at)) (local.get $dy)))
-      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (local.set $glyph (i32.add (i32.load offset=16 (local.get $capture)) (i32.mul (i32.load offset=4 (local.get $at)) (i32.const 24))))
+      (local.set $end (i32.add (local.get $glyph) (i32.mul (i32.load offset=8 (local.get $at)) (i32.const 24))))
+      (block $glyphsDone (loop $glyphs
+        (br_if $glyphsDone (i32.ge_u (local.get $glyph) (local.get $end)))
+        (f64.store (local.get $glyph) (f64.add (f64.load (local.get $glyph)) (local.get $dx)))
+        (local.set $glyph (i32.add (local.get $glyph) (i32.const 24)))
+        (br $glyphs)))
       (br $operations)))
-    (local.set $index (i32.const 0))
-    (block $glyphsDone (loop $glyphs
-      (br_if $glyphsDone (i32.ge_u (local.get $index) (i32.load offset=8 (local.get $capture))))
-      (local.set $at (i32.add (i32.load offset=16 (local.get $capture)) (i32.mul (local.get $index) (i32.const 24))))
-      (f64.store (local.get $at) (f64.add (f64.load (local.get $at)) (local.get $dx)))
-      (local.set $index (i32.add (local.get $index) (i32.const 1)))
-      (br $glyphs)))
     (local.get $capture))
+
+  ;; The index of the first text node with data of SVG text $node, when the
+  ;; text is of character data alone; else 0.
+  (func $svgTextLeafFirst (param $node i32) (result i32)
+    (if (i32.eqz (call $sceneSvgTextLeaf (local.get $node))) (then (return (i32.const 0))))
+    (call $svgTextDataNode (i32.load offset=20 (local.get $node))))
+  ;; The first text node with data among node index $index and its next
+  ;; siblings, or 0.
+  (func $svgTextDataNode (param $index i32) (result i32)
+    (local $node i32)
+    (block $found (loop $siblings
+      (br_if $found (i32.eqz (local.get $index)))
+      (local.set $node (call $scopeNode (local.get $index)))
+      (br_if $found (i32.and (i32.or (i32.eq (i32.load (local.get $node)) (i32.const 3)) (i32.eq (i32.load (local.get $node)) (i32.const 4)))
+        (i32.ne (i32.load offset=80 (local.get $node)) (i32.const 0))))
+      (local.set $index (i32.load offset=32 (local.get $node)))
+      (br $siblings)))
+    (local.get $index))
 
   (func $textCaptureLive (param $block i32) (result i32)
     (i32.and (i32.ne (local.get $block) (i32.const 0))
@@ -685,7 +755,7 @@
     (local.set $firstGlyphs (i32.load offset=8 (local.get $first)))
     (local.set $secondGlyphs (i32.load offset=8 (local.get $second)))
     (local.set $block (call $tryAllocate (i32.const 24)))
-    (local.set $operations (call $tryAllocate (i32.add (i32.mul (i32.add (local.get $firstCount) (local.get $secondCount)) (i32.const 80)) (i32.const 1))))
+    (local.set $operations (call $tryAllocate (i32.add (i32.mul (i32.add (local.get $firstCount) (local.get $secondCount)) (global.get $TEXT_CAPTURE_OPERATION_SIZE)) (i32.const 1))))
     (local.set $glyphs (call $tryAllocate (i32.add (i32.mul (i32.add (local.get $firstGlyphs) (local.get $secondGlyphs)) (i32.const 24)) (i32.const 1))))
     (if (i32.or (i32.eqz (local.get $block)) (i32.or (i32.eqz (local.get $operations)) (i32.eqz (local.get $glyphs))))
       (then
@@ -693,12 +763,12 @@
         (if (local.get $operations) (then (call $free (local.get $operations))))
         (if (local.get $glyphs) (then (call $free (local.get $glyphs))))
         (call $resourceError) (return (i32.const 0))))
-    (memory.copy (local.get $operations) (i32.load offset=12 (local.get $first)) (i32.mul (local.get $firstCount) (i32.const 80)))
-    (memory.copy (i32.add (local.get $operations) (i32.mul (local.get $firstCount) (i32.const 80)))
-      (i32.load offset=12 (local.get $second)) (i32.mul (local.get $secondCount) (i32.const 80)))
+    (memory.copy (local.get $operations) (i32.load offset=12 (local.get $first)) (i32.mul (local.get $firstCount) (global.get $TEXT_CAPTURE_OPERATION_SIZE)))
+    (memory.copy (i32.add (local.get $operations) (i32.mul (local.get $firstCount) (global.get $TEXT_CAPTURE_OPERATION_SIZE)))
+      (i32.load offset=12 (local.get $second)) (i32.mul (local.get $secondCount) (global.get $TEXT_CAPTURE_OPERATION_SIZE)))
     (block $moved (loop $operationsOfSecond
       (br_if $moved (i32.ge_u (local.get $index) (local.get $secondCount)))
-      (local.set $at (i32.add (local.get $operations) (i32.mul (i32.add (local.get $firstCount) (local.get $index)) (i32.const 80))))
+      (local.set $at (i32.add (local.get $operations) (i32.mul (i32.add (local.get $firstCount) (local.get $index)) (global.get $TEXT_CAPTURE_OPERATION_SIZE))))
       (i32.store offset=4 (local.get $at) (i32.add (i32.load offset=4 (local.get $at)) (local.get $firstGlyphs)))
       (local.set $index (i32.add (local.get $index) (i32.const 1)))
       (br $operationsOfSecond)))
@@ -716,7 +786,7 @@
     (local.get $block))
 
   ;; The text geometry store of query capture $capture
-  ;; (geometry_text_query_capture): one entry per text node, its glyphs on
+  ;; (geometry_text_query_capture): one entry per text node and per text control, its glyphs on
   ;; its text boxes and its caret stops on its line boxes, at UTF-16
   ;; offsets of the node's data, in scroll space with no translation.
   ;; Takes the capture; the caller owns the store

@@ -20,7 +20,7 @@ export const HOST_ERROR_CODES = Object.freeze([
   "response-media-type",
   "resource-unavailable",
   "resource-limit",
-  "sandsurf-fetch-failure",
+  "network-fetch-failure",
   "module-resolution-failure",
   "module-evaluation-failure",
   "stale-resource-generation",

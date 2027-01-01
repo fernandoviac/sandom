@@ -1341,18 +1341,19 @@
   ;; $inputEditPrepare): a value, a file list (input-file.watpart), or a
   ;; cancel. One request is open at a time; a new one replaces it.
   ;;
-  ;; The kinds table at 0x036d5700: $HOST_PICKER_CAPACITY entries of 16
-  ;; bytes, the document's handle (i64) and its kinds (i32).
+  ;; The kinds table: $hostPickerDocuments entries of 16 bytes, the
+  ;; document's handle (i64) and its kinds (i32). An entry goes with its
+  ;; document, or when its host draws no picker.
   (global $HOST_PICKER_DATE i32 (i32.const 1)) (; host ;)
   (global $HOST_PICKER_COLOR i32 (i32.const 2)) (; host ;)
   (global $HOST_PICKER_FILE i32 (i32.const 4)) (; host ;)
-  (global $HOST_PICKER_CAPACITY i32 (i32.const 64)) (; host ;)
   (global $HOST_PICKER_REPLY i32 (i32.const 1)) (; host ;)
   (global $HOST_PICKER_CANCEL i32 (i32.const 2)) (; host ;)
+  (global $hostPickerTable (mut i32) (i32.const 0))
+  (global $hostPickerCapacity (mut i32) (i32.const 0))
   (global $hostPickerDocuments (mut i32) (i32.const 0))
   (global $hostPickerField (mut i64) (i64.const 0))
   (global $hostPickerPending (mut i32) (i32.const 0))
-  (data (i32.const 0x036d5b00) "host pickers: more than 64 documents give pickers")
   (data (i32.const 0x036d5b40) "the host answered a picker that is not open for this field")
   (data (i32.const 0x036d5b80) "the host picker answered no valid value of the input type")
   (data (i32.const 0x036d5bc0) "the host picker answered no CSS colour")
@@ -1362,7 +1363,7 @@
     (local $at i32) (local $entry i32)
     (block $done (loop $each
       (br_if $done (i32.ge_u (local.get $at) (global.get $hostPickerDocuments)))
-      (local.set $entry (i32.add (i32.const 0x036d5700) (i32.shl (local.get $at) (i32.const 4))))
+      (local.set $entry (i32.add (global.get $hostPickerTable) (i32.shl (local.get $at) (i32.const 4))))
       (if (i64.eq (i64.load (local.get $entry)) (local.get $document)) (then (return (local.get $entry))))
       (local.set $at (i32.add (local.get $at) (i32.const 1)))
       (br $each)))
@@ -1374,18 +1375,35 @@
     (local.set $entry (call $hostPickerEntry (local.get $document)))
     (if (result i32) (local.get $entry) (then (i32.load offset=8 (local.get $entry))) (else (i32.const 0))))
 
+  ;; Removes the entry of document $document, if any.
+  (func $hostPickerForget (param $document i64)
+    (local $entry i32)
+    (local.set $entry (call $hostPickerEntry (local.get $document)))
+    (if (i32.eqz (local.get $entry)) (then (return)))
+    (global.set $hostPickerDocuments (i32.sub (global.get $hostPickerDocuments) (i32.const 1)))
+    (memory.copy (local.get $entry)
+      (i32.add (global.get $hostPickerTable) (i32.shl (global.get $hostPickerDocuments) (i32.const 4))) (i32.const 16)))
+
   ;; Document $document's host draws the pickers of kinds $kinds (0 none).
   (func (export "picker_host_set") (param $document i64) (param $kinds i32) (result i32)
-    (local $entry i32)
+    (local $entry i32) (local $table i32)
     (call $beginOperation)
     (if (i32.eqz (call $requireNode (local.get $document))) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $kinds)) (then (call $hostPickerForget (local.get $document)) (return (i32.const 1))))
     (local.set $entry (call $hostPickerEntry (local.get $document)))
     (if (i32.eqz (local.get $entry))
       (then
-        (if (i32.ge_u (global.get $hostPickerDocuments) (global.get $HOST_PICKER_CAPACITY))
-          (then (call $setError (global.get $ERROR_KIND_LIMIT_EXCEEDED) (i32.const 0x036d5b00) (i32.const 49)
-            (global.get $hostPickerDocuments) (global.get $HOST_PICKER_CAPACITY)) (return (i32.const 0))))
-        (local.set $entry (i32.add (i32.const 0x036d5700) (i32.shl (global.get $hostPickerDocuments) (i32.const 4))))
+        (if (i32.ge_u (global.get $hostPickerDocuments) (global.get $hostPickerCapacity))
+          (then
+            (global.set $hostPickerCapacity (select (i32.const 8) (i32.shl (global.get $hostPickerCapacity) (i32.const 1))
+              (i32.eqz (global.get $hostPickerCapacity))))
+            (local.set $table (call $allocate (i32.shl (global.get $hostPickerCapacity) (i32.const 4))))
+            (if (global.get $hostPickerTable)
+              (then
+                (memory.copy (local.get $table) (global.get $hostPickerTable) (i32.shl (global.get $hostPickerDocuments) (i32.const 4)))
+                (call $free (global.get $hostPickerTable))))
+            (global.set $hostPickerTable (local.get $table))))
+        (local.set $entry (i32.add (global.get $hostPickerTable) (i32.shl (global.get $hostPickerDocuments) (i32.const 4))))
         (global.set $hostPickerDocuments (i32.add (global.get $hostPickerDocuments) (i32.const 1)))
         (i64.store (local.get $entry) (local.get $document))))
     (i32.store offset=8 (local.get $entry) (local.get $kinds))

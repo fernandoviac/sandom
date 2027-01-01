@@ -53,7 +53,7 @@ function supportedNames(elements) {
   return [...names];
 }
 
-function stateOf(collection) {
+export function stateOf(collection) {
   const state = states.get(collection);
   if (!state) throw new TypeError("Illegal invocation");
   return state;
@@ -129,7 +129,8 @@ const collectionTraps = {
 };
 
 // A live collection: `items()` gives its elements in order, `named(name)`
-// its named property (null for none), or no `named` for a NodeList;
+// its named property (null for none), or no `named` for a list without
+// named properties (NodeList, DOMRectList);
 // `count()` and `at(index)` optionally answer length and index reads.
 export function liveCollection(prototype, state) {
   const target = Object.create(prototype);
